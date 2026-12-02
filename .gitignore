@@ -10,3 +10,7 @@ web/.vercel/
 web/*.tsbuildinfo
 generate_ios_secrets.py
 anki-bridge/bridge.log
+desktop/node_modules/
+desktop/dist/
+desktop/backups/
+desktop/.env

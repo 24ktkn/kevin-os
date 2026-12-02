@@ -31,13 +31,19 @@ import { CalendarName } from '@/types/task';
 interface CommandPaletteProps {
   isOpen: boolean;
   onClose: () => void;
+  onAskGemini?: (prompt: string) => void;
 }
 
 const PAGES = [
   { name: 'Home Dashboard', href: '/', icon: Home, keywords: 'home overview morning brief readiness' },
   { name: 'Mission Control (Tasks)', href: '/tasks', icon: Rocket, keywords: 'tasks calendar schedule todo' },
-  { name: 'School Sync (Elentra)', href: '/school', icon: GraduationCap, keywords: 'school modules lectures elentra schulich' },
-  { name: 'Anki Command Center', href: '/anki', icon: Brain, keywords: 'anki cards flashcards review leeches exam pacing' },
+  { name: 'Med School Command Center', href: '/school', icon: GraduationCap, keywords: 'school modules lectures elentra schulich planner' },
+  { name: 'Lecture Notebooks & Slides', href: '/school?tab=notebooks', icon: BookOpen, keywords: 'notebooks slides panopto notes onenote' },
+  { name: 'DSSG & ISGL Prep Studio', href: '/school?tab=assignments', icon: Sparkles, keywords: 'dssg isgl case of the week cow assignments' },
+  { name: 'Question Bank & Weak Spots', href: '/school?tab=qbank', icon: Brain, keywords: 'qbank practice questions nbme errata weak spots' },
+  { name: 'Anki Studio & Slide Auditor', href: '/school?tab=anki', icon: Brain, keywords: 'anki cards flashcards review leeches audit inbox' },
+  { name: 'Clerkship Knowledge Vault', href: '/school?tab=vault', icon: Search, keywords: 'vault ocr search clerkship mcc approaches' },
+  { name: 'AI Med Tutor & TOSCE', href: '/school?tab=tutor', icon: Bot, keywords: 'tutor quiz socratic teach back tosce osce' },
   { name: 'Email Command Center', href: '/email', icon: Mail, keywords: 'email inbox spark gmail hotmail outlook uwo school thunderbird draft send' },
   { name: 'Weekly Executive Review', href: '/review', icon: BarChart3, keywords: 'sunday weekly review executive digest grade' },
   { name: 'CaRMS Med School Portfolio', href: '/portfolio', icon: Award, keywords: 'carms cv portfolio canmeds research shadowing volunteering' },
@@ -51,13 +57,16 @@ const PAGES = [
 
 type PaletteTab = 'search' | 'task' | 'log';
 
-export default function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
+export default function CommandPalette({ isOpen, onClose, onAskGemini }: CommandPaletteProps) {
   const router = useRouter();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [tab, setTab] = useState<PaletteTab>('search');
   const [query, setQuery] = useState('');
 
-  // Inline Anki search results
+  // Live Clerkship Vault + Anki search results
+  const [vaultResults, setVaultResults] = useState<
+    Array<{ id: string; title: string; subtitle: string; source_type: string; content: string; slide_number?: number | null }>
+  >([]);
   const [ankiResults, setAnkiResults] = useState<
     Array<{ card_id: number; deck_name: string; front_text: string; suspended: boolean }>
   >([]);
@@ -91,21 +100,27 @@ export default function CommandPalette({ isOpen, onClose }: CommandPaletteProps)
     const timer = setTimeout(async () => {
       if (trimmed.length < 3) {
         setAnkiResults([]);
+        setVaultResults([]);
         return;
       }
       setSearchingAnki(true);
       try {
-        const res = await fetch(`/api/anki/cards?q=${encodeURIComponent(trimmed)}&limit=6`);
-        const data = await res.json();
-        if (data.success && Array.isArray(data.cards)) {
-          setAnkiResults(data.cards);
+        const [aRes, vRes] = await Promise.all([
+          fetch(`/api/anki/cards?q=${encodeURIComponent(trimmed)}&limit=5`).then((r) => r.json()).catch(() => null),
+          fetch(`/api/school/vault/search?q=${encodeURIComponent(trimmed)}&limit=5`).then((r) => r.json()).catch(() => null),
+        ]);
+        if (aRes?.success && Array.isArray(aRes.cards)) {
+          setAnkiResults(aRes.cards);
+        }
+        if (vRes?.success && Array.isArray(vRes.hits)) {
+          setVaultResults(vRes.hits);
         }
       } catch {
         // ignore
       } finally {
         setSearchingAnki(false);
       }
-    }, 240);
+    }, 260);
     return () => clearTimeout(timer);
   }, [query, isOpen, tab]);
 
@@ -173,7 +188,12 @@ export default function CommandPalette({ isOpen, onClose }: CommandPaletteProps)
       const res = await fetch('/api/health/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ date: getTodayDateStr(), weight: w, timezone: 'America/New_York' }),
+        body: JSON.stringify({
+          date: getTodayDateStr(),
+          weight: w,
+          timezone: 'America/New_York',
+          manualOverride: true,
+        }),
       });
       const data = await res.json();
       if (data.success) {
@@ -334,7 +354,49 @@ export default function CommandPalette({ isOpen, onClose }: CommandPaletteProps)
               )}
 
               {query.trim().length >= 3 && (
-                <div className="space-y-1.5 pt-1 border-t border-zinc-800/80">
+                <div className="space-y-2.5 pt-1 border-t border-zinc-800/80">
+                  {onAskGemini && (
+                    <button
+                      onClick={() => {
+                        const q = query.trim();
+                        onClose();
+                        setQuery('');
+                        onAskGemini(q);
+                      }}
+                      className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl bg-gradient-to-r from-indigo-500/20 to-cyan-500/20 hover:from-indigo-500/30 hover:to-cyan-500/30 border border-cyan-500/40 text-xs text-white font-semibold transition cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2 truncate">
+                        <Bot className="h-4 w-4 text-cyan-300 shrink-0" />
+                        <span className="truncate">Ask Gemini Assistant: &ldquo;{query.trim()}&rdquo;</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-cyan-300 shrink-0">⌘J →</span>
+                    </button>
+                  )}
+
+                  {vaultResults.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] uppercase tracking-wider font-bold text-emerald-400 px-2">
+                        Clerkship Knowledge Vault (Slides, Notes &amp; Panopto)
+                      </div>
+                      <div className="space-y-1.5">
+                        {vaultResults.map((v) => (
+                          <button
+                            key={v.id}
+                            onClick={() => navigate('/school?tab=vault')}
+                            className="w-full text-left p-2.5 rounded-xl bg-[#0D1418] hover:bg-zinc-900 border border-zinc-800 hover:border-emerald-500/40 transition cursor-pointer"
+                          >
+                            <div className="flex items-center gap-2 text-[10px] mb-0.5">
+                              <span className="font-mono uppercase text-emerald-300">{v.source_type}</span>
+                              <span className="text-zinc-400 truncate">{v.title}</span>
+                              {v.slide_number && <span className="font-mono text-zinc-500">p.{v.slide_number}</span>}
+                            </div>
+                            <div className="text-xs text-zinc-300 line-clamp-2">{v.content}</div>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   <div className="flex items-center justify-between px-2">
                     <span className="text-[10px] uppercase tracking-wider font-bold text-indigo-400">
                       Live Anki Card Matches
@@ -350,7 +412,7 @@ export default function CommandPalette({ isOpen, onClose }: CommandPaletteProps)
                       {ankiResults.map((c) => (
                         <button
                           key={c.card_id}
-                          onClick={() => navigate('/anki')}
+                          onClick={() => navigate('/school?tab=anki')}
                           className="w-full text-left p-2.5 rounded-xl bg-[#0D101A] hover:bg-zinc-900 border border-zinc-800 hover:border-indigo-500/40 transition cursor-pointer"
                         >
                           <div className="flex items-center gap-2 text-[10px] mb-0.5">

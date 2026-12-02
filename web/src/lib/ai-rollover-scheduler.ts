@@ -4,6 +4,7 @@ import {
   parseTimeToHoursMinutes,
   format24hTo12h,
 } from '@/lib/date-utils';
+import { runGeminiInteraction } from '@/lib/gemini-client';
 
 export interface BusyInterval {
   id?: string;
@@ -32,11 +33,10 @@ export interface AssignedRolloverSlot {
   reasoning: string;
 }
 
-const GEMINI_MODELS = ['gemini-flash-lite-latest', 'gemini-3.5-flash', 'gemini-flash-latest'];
-const GEMINI_TIMEOUT_MS = 8_000;
-const DAY_START_MINS = 8 * 60; // 08:00 AM (480)
-const DAY_END_MINS = 22 * 60;  // 10:00 PM (1320)
-const BUFFER_MINS = 5;         // Minimum 5-minute buffer around busy blocks
+const GEMINI_TIMEOUT_MS = 10_000;
+const DAY_START_MINS = 7 * 60;  // 07:00 AM (420) — Protected sleep ends 7:00 AM
+const DAY_END_MINS = 23 * 60;   // 11:00 PM (1380) — Protected sleep begins 11:00 PM
+const BUFFER_MINS = 5;          // Minimum 5-minute buffer around busy blocks
 
 function minsTo24h(totalMins: number): string {
   const clamped = Math.max(0, Math.min(1439, Math.round(totalMins)));
@@ -129,13 +129,13 @@ export function findFirstEmptySlot(
     }
   }
 
-  // 4. Try with 0 buffer in fine 5-minute increments if day is tightly packed (e.g. :20/:50 class transitions)
-  for (let cand = scanStart; cand + safeDuration <= 23 * 60 + 45; cand += 5) {
+  // 4. Try with 0 buffer in fine 5-minute increments while strictly respecting 11:00 PM protected sleep
+  for (let cand = scanStart; cand + safeDuration <= DAY_END_MINS; cand += 5) {
     if (!hasIntervalConflict(cand, cand + safeDuration, occupied, 0)) {
       return cand;
     }
   }
-  for (let cand = DAY_START_MINS; cand < scanStart && cand + safeDuration <= 23 * 60 + 45; cand += 5) {
+  for (let cand = DAY_START_MINS; cand < scanStart && cand + safeDuration <= DAY_END_MINS; cand += 5) {
     if (!hasIntervalConflict(cand, cand + safeDuration, occupied, 0)) {
       return cand;
     }
@@ -144,37 +144,23 @@ export function findFirstEmptySlot(
   return DAY_START_MINS;
 }
 
-async function callGeminiForRollover(prompt: string, apiKey: string): Promise<string | null> {
-  for (const model of GEMINI_MODELS) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
-    try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0.15,
-            responseMimeType: 'application/json',
-          },
-        }),
-        signal: controller.signal,
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text) return text;
-      }
-    } catch {
-      // Fallback to next model
-    } finally {
-      clearTimeout(timer);
-    }
+async function callGeminiForRollover(prompt: string): Promise<string | null> {
+  try {
+    const res = await Promise.race([
+      runGeminiInteraction({
+        tier: 'in_app',
+        input: prompt,
+        temperature: 0.15,
+        jsonMode: true,
+      }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Gemini rollover timeout')), GEMINI_TIMEOUT_MS)
+      ),
+    ]);
+    return res.text || null;
+  } catch {
+    return null;
   }
-  return null;
 }
 
 /**
@@ -238,7 +224,7 @@ export async function planRolloverTimeSlotsWithAI(
       const prompt = `You are the AI Calendar Scheduler for Kevin-OS, an academic and productivity operating system for a medical student.
 
 TARGET DATE: ${targetDate}
-ACTIVE SCHEDULING WINDOW: ${minsTo24h(earliestStartMins)} (${minsTo12h(earliestStartMins)}) to 22:00 (10:00 PM)
+ACTIVE SCHEDULING WINDOW: ${minsTo24h(earliestStartMins)} (${minsTo12h(earliestStartMins)}) to 23:00 (11:00 PM) — NEVER schedule during protected sleep (23:00–07:00)
 
 EXISTING BUSY CALENDAR EVENTS ON ${targetDate} (DO NOT OVERLAP):
 ${busyText}
@@ -248,7 +234,7 @@ ${tasksText}
 
 SCHEDULING RULES:
 1. Every task MUST keep its exact predetermined Duration (in minutes) from initial scheduling.
-2. Place each task into an EMPTY time slot on ${targetDate} between ${minsTo24h(earliestStartMins)} and 22:00 that does NOT overlap with any Existing Busy Calendar Event or with any other task you are scheduling.
+2. Place each task into an EMPTY time slot on ${targetDate} between ${minsTo24h(earliestStartMins)} and 23:00 that does NOT overlap with any Existing Busy Calendar Event or with any other task you are scheduling.
 3. Leave at least a 5 to 10 minute buffer between consecutive events/tasks whenever possible.
 4. Use clean 15-minute or 5-minute boundaries (e.g. 09:00, 10:15, 13:30, 15:00).
 5. Return ONLY a raw JSON array matching this exact schema:
@@ -260,7 +246,7 @@ SCHEDULING RULES:
   }
 ]`;
 
-      const rawResponse = await callGeminiForRollover(prompt, apiKey);
+      const rawResponse = await callGeminiForRollover(prompt);
       if (rawResponse) {
         const cleaned = rawResponse.replace(/```json\s*/g, '').replace(/```\s*/g, '').trim();
         const parsed = JSON.parse(cleaned);
@@ -295,7 +281,7 @@ SCHEDULING RULES:
     if (aiPick) {
       const proposedStart = aiPick.startMins;
       const proposedEnd = proposedStart + safeDuration;
-      const withinWindow = proposedStart >= earliestStartMins && proposedEnd <= 23 * 60 + 30;
+      const withinWindow = proposedStart >= earliestStartMins && proposedEnd <= DAY_END_MINS;
       if (withinWindow && !hasIntervalConflict(proposedStart, proposedEnd, occupied)) {
         chosenStartMins = proposedStart;
         reasoning = aiPick.reasoning;

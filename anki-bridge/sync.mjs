@@ -661,6 +661,70 @@ async function executeQueuedAction(action) {
     return { noteId };
   }
 
+  if (type === 'store_media_file') {
+    const filename = String(payload.filename || '').trim();
+    let dataBase64 = String(payload.dataBase64 || '').replace(/^data:[^;]+;base64,/, '');
+    if (!dataBase64 && payload.url) {
+      const r = await fetch(String(payload.url));
+      if (r.ok) dataBase64 = Buffer.from(await r.arrayBuffer()).toString('base64');
+    }
+    if (!filename || !dataBase64) throw new Error('filename and dataBase64/url required');
+    const storedName = await ankiInvoke('storeMediaFile', { filename, data: dataBase64 }, 25_000);
+    return { filename: storedName || filename };
+  }
+
+  if (type === 'edit_note_full') {
+    const noteId = Number(payload.noteId);
+    if (!Number.isFinite(noteId) || noteId <= 0) throw new Error('Invalid noteId');
+    let attachedImgTag = '';
+    if (payload.slideImageUrl || payload.slideImageBase64) {
+      const safeName = String(payload.slideFilename || `kevinos_slide_${noteId}_${Date.now()}.jpg`).replace(/[^a-zA-Z0-9._-]/g, '_');
+      let b64 = String(payload.slideImageBase64 || '').replace(/^data:[^;]+;base64,/, '');
+      if (!b64 && payload.slideImageUrl) {
+        const r = await fetch(String(payload.slideImageUrl));
+        if (r.ok) b64 = Buffer.from(await r.arrayBuffer()).toString('base64');
+      }
+      if (b64) {
+        await ankiInvoke('storeMediaFile', { filename: safeName, data: b64 }, 25_000);
+        const lbl = payload.slideLabel ? `<div style="font-size:11px;opacity:.75;">${payload.slideLabel}</div>` : '';
+        attachedImgTag = `<div style="margin-top:8px;">${lbl}<img src="${safeName}" style="max-width:100%;border-radius:6px;" /></div>`;
+      }
+    }
+    const notes = await ankiInvoke('notesInfo', { notes: [noteId] });
+    const note = Array.isArray(notes) ? notes[0] : null;
+    if (!note || !note.fields) throw new Error(`Note ${noteId} not found in Anki`);
+    const fieldNames = Object.keys(note.fields);
+    const frontField = fieldNames.find((f) => /^(text|front|question)$/i.test(f)) || fieldNames[0];
+    const extraField = fieldNames.find((f) => /back extra|extra|notes|lecture/i.test(f) && f !== frontField) || fieldNames[1] || fieldNames[0];
+    const updates = {};
+    if (typeof payload.front === 'string' && payload.front.trim()) updates[frontField] = payload.front;
+    if (typeof payload.extra === 'string' || attachedImgTag) {
+      const base = typeof payload.extra === 'string' ? payload.extra : String(note.fields[extraField]?.value || '');
+      updates[extraField] = attachedImgTag ? `${base}${base ? '<br>' : ''}${attachedImgTag}` : base;
+    }
+    if (Object.keys(updates).length > 0) {
+      await ankiInvoke('updateNoteFields', { note: { id: noteId, fields: updates } });
+    }
+    if (payload.addTags) await ankiInvoke('addTags', { notes: [noteId], tags: String(payload.addTags) });
+    return { noteId, updatedFields: Object.keys(updates) };
+  }
+
+  if (type === 'delete_notes') {
+    const noteIds = (Array.isArray(payload.noteIds) ? payload.noteIds : []).map(Number).filter((n) => n > 0);
+    if (noteIds.length === 0) return { deleted: 0 };
+    await ankiInvoke('deleteNotes', { notes: noteIds });
+    return { deleted: noteIds.length };
+  }
+
+  if (type === 'change_deck') {
+    const cardIds = (Array.isArray(payload.cardIds) ? payload.cardIds : []).map(Number).filter((n) => n > 0);
+    const deckName = String(payload.deckName || '').trim();
+    if (!deckName || cardIds.length === 0) return { moved: 0 };
+    await ankiInvoke('createDeck', { deck: deckName });
+    await ankiInvoke('changeDeck', { cards: cardIds, deck: deckName });
+    return { moved: cardIds.length, deckName };
+  }
+
   if (type === 'trigger_sync') {
     await ankiInvoke('sync', {}, 30_000);
     return { synced: true };

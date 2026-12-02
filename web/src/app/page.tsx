@@ -60,6 +60,12 @@ interface HealthData {
   bodyweight: number;
   workout_calories: number;
   workout_duration: number;
+  spo2_pct?: number | null;
+  skin_temp_delta_c?: number | null;
+  flights_climbed?: number | null;
+  hr_drift_alert?: boolean;
+  bicep_calibration_ratio?: number | null;
+  sources_used?: Record<string, unknown>;
   readiness?: ReadinessResult;
 }
 
@@ -604,6 +610,20 @@ export default function HomePage() {
               <span className="text-[11px] font-mono text-zinc-400 px-2 py-0.5 rounded-md bg-zinc-900 border border-zinc-800">
                 {health.date}
               </span>
+            )}
+            {health?.spo2_pct != null && health.spo2_pct > 0 && (
+              <span className="hidden sm:inline-flex items-center text-[10px] font-mono text-cyan-300 px-2 py-0.5 rounded-md bg-cyan-500/10 border border-cyan-500/25">
+                SpO2 {health.spo2_pct}%
+              </span>
+            )}
+            {health?.hr_drift_alert && (
+              <Link
+                href="/health"
+                className="inline-flex items-center text-[10px] font-mono text-amber-300 px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/30 hover:bg-amber-500/20 transition"
+                title="Heart rate diverged >= 12 bpm between Balance 2 and Fitbit Air on an overlapping workout"
+              >
+                HR Drift Alert
+              </Link>
             )}
           </div>
           <div className="flex items-center gap-3">

@@ -1,0 +1,48 @@
+{
+  "name": "kevin-os-desktop",
+  "version": "1.0.0",
+  "description": "Kevin-OS Desktop Companion for Schulich Medicine — Persistent Elentra/Panopto SSO Sync, OneDrive Watcher, Slide Processor & Embedded AnkiConnect v2 Bridge",
+  "main": "src/main.mjs",
+  "type": "module",
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron . --dev",
+    "build:win": "electron-builder --win"
+  },
+  "dependencies": {
+    "chokidar": "^4.0.3",
+    "jszip": "^3.10.1",
+    "mammoth": "^1.8.0",
+    "pdf-parse": "^1.1.1",
+    "pdfjs-dist": "^4.10.38"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.kevinnguyen.kevinos.desktop",
+    "productName": "Kevin-OS Desktop",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
+  }
+}

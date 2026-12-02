@@ -6,9 +6,8 @@ import {
   formatDisplayTime as baseFormatTime,
   getCalendarDateString,
 } from '@/lib/date-utils';
-import { fetchGoogleHealthDailyRecords } from '@/lib/google-health';
+import { syncAndReconcileGoogleHealth } from '@/lib/health-reconciler';
 import { computeDailyReadiness } from '@/lib/readiness';
-import { processBiometricRecord } from './sync/route';
 
 export const dynamic = 'force-dynamic';
 
@@ -59,7 +58,8 @@ export async function GET(req: NextRequest) {
           query = query.order('date', { ascending: false }).limit(1);
         }
 
-        let { data: records, error } = await query;
+        const { data: initialRecords, error } = await query;
+        let records = initialRecords;
         const firstRow = !error && records && records.length > 0 ? records[0] : null;
         const needsMorningGoogleSync =
           !requestedDate &&
@@ -69,28 +69,8 @@ export async function GET(req: NextRequest) {
 
         if (needsMorningGoogleSync) {
           try {
-            const { records: ghRecords } = await fetchGoogleHealthDailyRecords(2);
-            for (const rec of ghRecords) {
-              await processBiometricRecord(
-                {
-                  date: rec.date,
-                  steps: rec.steps,
-                  overwriteSteps: true,
-                  rhr: rec.rhr,
-                  hrv: rec.hrv,
-                  weight: rec.weight,
-                  sleep: rec.sleep,
-                  sleepTime: rec.sleepTime,
-                  wakeTime: rec.wakeTime,
-                  workoutCalories: rec.workoutCalories,
-                  workoutDuration: rec.workoutDuration,
-                  timezone: 'America/New_York',
-                },
-                sb,
-                ghRecords.length > 1
-              );
-            }
-            if (ghRecords.length > 0) {
+            const syncRes = await syncAndReconcileGoogleHealth(3);
+            if (syncRes.syncedCount > 0) {
               const refreshed = await sb
                 .from('biometrics')
                 .select('*')
@@ -176,6 +156,19 @@ export async function GET(req: NextRequest) {
               bodyweight,
               workout_calories: Math.round(workoutCal),
               workout_duration: Math.round(workoutDur),
+              deep_sleep_mins: target.deep_sleep_mins != null ? Math.round(Number(target.deep_sleep_mins)) : null,
+              rem_sleep_mins: target.rem_sleep_mins != null ? Math.round(Number(target.rem_sleep_mins)) : null,
+              light_sleep_mins: target.light_sleep_mins != null ? Math.round(Number(target.light_sleep_mins)) : null,
+              awake_sleep_mins: target.awake_sleep_mins != null ? Math.round(Number(target.awake_sleep_mins)) : null,
+              sleep_efficiency: target.sleep_efficiency != null ? Number(target.sleep_efficiency) : null,
+              spo2_pct: target.spo2_pct != null ? Number(target.spo2_pct) : null,
+              skin_temp_delta_c: target.skin_temp_delta_c != null ? Number(target.skin_temp_delta_c) : null,
+              flights_climbed: target.flights_climbed != null ? Number(target.flights_climbed) : null,
+              workout_count: Number(target.workout_count || 0),
+              bicep_calibration_ratio:
+                target.bicep_calibration_ratio != null ? Number(target.bicep_calibration_ratio) : null,
+              hr_drift_alert: Boolean(target.hr_drift_alert),
+              sources_used: target.sources_used || {},
               readiness,
             },
             readiness,

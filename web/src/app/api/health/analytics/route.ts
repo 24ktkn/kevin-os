@@ -2,6 +2,12 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getGoogleSheetsClient, SPREADSHEET_ID } from '@/lib/google-sheets';
 import { supabase, supabaseAdmin } from '@/lib/supabase';
 import { addDaysToDateStr } from '@/lib/date-utils';
+import { isMissingSchemaError, HEALTH_PRIORITY_CONFIG } from '@/lib/health-reconciler';
+import {
+  BicepCalibrationAudit,
+  CanonicalWorkoutRow,
+  SourcesUsedMap,
+} from '@/lib/health-types';
 import { parseSleepDuration, formatDisplayTime } from '../route';
 
 export const dynamic = 'force-dynamic';
@@ -22,6 +28,19 @@ export interface DayMetricPoint {
   bodyweight: number;
   workoutCalories: number;
   workoutDuration: number;
+  // Extended dual-device fields (nullable for pre-dual-device historical days)
+  deepSleepMins: number | null;
+  remSleepMins: number | null;
+  lightSleepMins: number | null;
+  awakeSleepMins: number | null;
+  sleepEfficiency: number | null;
+  spo2Pct: number | null;
+  skinTempDeltaC: number | null;
+  flightsClimbed: number | null;
+  workoutCount: number;
+  bicepCalibrationRatio: number | null;
+  hrDriftAlert: boolean;
+  sourcesUsed: SourcesUsedMap;
 }
 
 export interface MonthRollup {
@@ -50,8 +69,11 @@ export interface AnalyticsSummary {
   sleepTrackedDays: number;
   targetSleepHours: number;
   sleepDebtHours: number;
+  avgDeepSleepMins: number | null;
+  avgRemSleepMins: number | null;
+  avgSleepEfficiency: number | null;
 
-  // Cardiovascular
+  // Cardiovascular & Recovery Extras
   avgRhr: number;
   minRhr: number;
   maxRhr: number;
@@ -59,12 +81,15 @@ export interface AnalyticsSummary {
   avgHrv: number;
   maxHrv: number;
   hrvTrackedDays: number;
+  avgSpo2Pct: number | null;
+  latestSkinTempDeltaC: number | null;
 
   // Activity & Movement
   avgSteps: number;
   totalSteps: number;
   stepGoalHitRate: number;
   daysOver10k: number;
+  avgFlightsClimbed: number | null;
 
   // Workout & Training
   totalWorkoutCalories: number;
@@ -72,6 +97,7 @@ export interface AnalyticsSummary {
   totalWorkoutHours: number;
   activeWorkoutDays: number;
   avgWorkoutDurationOnActiveDays: number;
+  hrDriftAlertCount: number;
 
   // Body Composition
   currentWeight: number;
@@ -81,6 +107,12 @@ export interface AnalyticsSummary {
   maxWeight: number;
 }
 
+function toNullableNum(val: unknown): number | null {
+  if (val === null || val === undefined || val === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
 export async function GET(req: NextRequest) {
   try {
     const url = new URL(req.url);
@@ -88,8 +120,11 @@ export async function GET(req: NextRequest) {
 
     const sb = supabaseAdmin || supabase;
     let rawRecords: Record<string, unknown>[] = [];
+    let recentWorkouts: CanonicalWorkoutRow[] = [];
+    let bicepAudit: BicepCalibrationAudit | null = null;
+    let needsMigration = false;
 
-    // 1. Primary: Load all biometrics from Supabase
+    // 1. Primary: Load all biometrics + canonical workouts + bicep calibration buckets from Supabase
     if (sb) {
       const { data, error } = await sb
         .from('biometrics')
@@ -153,6 +188,9 @@ export async function GET(req: NextRequest) {
         summary: null,
         days: [],
         months: [],
+        recentWorkouts: [],
+        bicepAudit: null,
+        needsMigration: false,
         message: 'No biometrics data available',
       });
     }
@@ -167,8 +205,74 @@ export async function GET(req: NextRequest) {
       startCutoffStr = addDaysToDateStr(latestDateStr, -6);
     } else if (timeframe === 'month') {
       startCutoffStr = addDaysToDateStr(latestDateStr, -29);
+    } else if (timeframe === 'quarter') {
+      startCutoffStr = addDaysToDateStr(latestDateStr, -89);
     } else if (timeframe === 'year') {
       startCutoffStr = addDaysToDateStr(latestDateStr, -365);
+    }
+
+    // Load canonical workouts & 7-day bicep calibration buckets in parallel (graceful if migration not yet run)
+    if (sb) {
+      const calMinDate = addDaysToDateStr(latestDateStr, -HEALTH_PRIORITY_CONFIG.calibrationLookbackDays);
+      const [cwRes, bucketRes] = await Promise.all([
+        sb
+          .from('canonical_workouts')
+          .select('*')
+          .gte('local_date', startCutoffStr)
+          .order('start_time', { ascending: false })
+          .limit(40),
+        sb
+          .from('canonical_step_buckets')
+          .select('local_date,chosen_source,amazfit_steps,fitbit_raw_steps,is_calibration_bucket')
+          .gte('local_date', calMinDate)
+          .limit(2000),
+      ]);
+
+      if (isMissingSchemaError(cwRes.error) || isMissingSchemaError(bucketRes.error)) {
+        needsMigration = true;
+      } else {
+        if (!cwRes.error && Array.isArray(cwRes.data)) {
+          recentWorkouts = cwRes.data as CanonicalWorkoutRow[];
+        }
+        if (!bucketRes.error && Array.isArray(bucketRes.data)) {
+          const rows = bucketRes.data;
+          let sumAmazfit = 0;
+          let sumFitbit = 0;
+          let calCount = 0;
+          let amazfitPrimaryBuckets = 0;
+          let iphoneFallbackBuckets = 0;
+          let fitbitFallbackBuckets = 0;
+
+          for (const b of rows) {
+            if (b.chosen_source === 'amazfit_balance_2') amazfitPrimaryBuckets += 1;
+            else if (b.chosen_source === 'iphone') iphoneFallbackBuckets += 1;
+            else if (b.chosen_source === 'fitbit_air') fitbitFallbackBuckets += 1;
+
+            if (b.is_calibration_bucket && Number(b.amazfit_steps) > 0 && Number(b.fitbit_raw_steps) > 0) {
+              sumAmazfit += Number(b.amazfit_steps);
+              sumFitbit += Number(b.fitbit_raw_steps);
+              calCount += 1;
+            }
+          }
+
+          const [minC, maxC] = HEALTH_PRIORITY_CONFIG.calibrationClamp;
+          const ratio =
+            sumFitbit >= HEALTH_PRIORITY_CONFIG.minRollingCalibrationFitbitSteps
+              ? Math.round(Math.max(minC, Math.min(maxC, sumAmazfit / sumFitbit)) * 1000) / 1000
+              : null;
+
+          bicepAudit = {
+            ratio,
+            calibrationBuckets: calCount,
+            fitbitFallbackBuckets,
+            amazfitPrimaryBuckets,
+            iphoneFallbackBuckets,
+            totalAmazfitCalSteps: Math.round(sumAmazfit),
+            totalFitbitCalSteps: Math.round(sumFitbit),
+            multiplierEnabled: HEALTH_PRIORITY_CONFIG.applyBicepMultiplier,
+          };
+        }
+      }
     }
 
     // Single-pass normalization across all rawRecords (builds both `days` and `monthMap`)
@@ -260,6 +364,18 @@ export async function GET(req: NextRequest) {
           bodyweight: lastValidWeight,
           workoutCalories,
           workoutDuration,
+          deepSleepMins: toNullableNum(rec.deep_sleep_mins),
+          remSleepMins: toNullableNum(rec.rem_sleep_mins),
+          lightSleepMins: toNullableNum(rec.light_sleep_mins),
+          awakeSleepMins: toNullableNum(rec.awake_sleep_mins),
+          sleepEfficiency: toNullableNum(rec.sleep_efficiency),
+          spo2Pct: toNullableNum(rec.spo2_pct),
+          skinTempDeltaC: toNullableNum(rec.skin_temp_delta_c),
+          flightsClimbed: toNullableNum(rec.flights_climbed),
+          workoutCount: parseInt(String(rec.workout_count || '0'), 10) || 0,
+          bicepCalibrationRatio: toNullableNum(rec.bicep_calibration_ratio),
+          hrDriftAlert: Boolean(rec.hr_drift_alert),
+          sourcesUsed: (rec.sources_used as SourcesUsedMap) || {},
         });
       }
     }
@@ -274,6 +390,24 @@ export async function GET(req: NextRequest) {
     const avgH = Math.floor(avgSleepHours);
     const avgM = Math.round((avgSleepHours - avgH) * 60);
     const avgSleepText = avgSleepHours > 0 ? `${avgH}h ${avgM}m` : '0h';
+
+    const avgNullable = (vals: Array<number | null>, decimals = 1): number | null => {
+      const valid = vals.filter((v): v is number => v !== null && Number.isFinite(v));
+      if (valid.length === 0) return null;
+      const factor = Math.pow(10, decimals);
+      return Math.round((valid.reduce((s, n) => s + n, 0) / valid.length) * factor) / factor;
+    };
+
+    const avgDeepSleepMins = avgNullable(days.map((d) => d.deepSleepMins), 0);
+    const avgRemSleepMins = avgNullable(days.map((d) => d.remSleepMins), 0);
+    const avgSleepEfficiency = avgNullable(days.map((d) => d.sleepEfficiency), 1);
+    const avgSpo2Pct = avgNullable(days.map((d) => d.spo2Pct), 1);
+    const avgFlightsClimbed = avgNullable(
+      days.map((d) => (d.flightsClimbed && d.flightsClimbed > 0 ? d.flightsClimbed : null)),
+      1
+    );
+    const latestSkinTempDeltaC =
+      [...days].reverse().find((d) => d.skinTempDeltaC !== null)?.skinTempDeltaC ?? null;
 
     const validRhr = days.filter((d) => d.rhr > 30);
     const avgRhr =
@@ -301,6 +435,7 @@ export async function GET(req: NextRequest) {
     const activeWorkoutDays = days.filter((d) => d.workoutDuration > 0 || d.workoutCalories >= 50).length;
     const avgWorkoutDurationOnActiveDays =
       activeWorkoutDays > 0 ? Math.round(totalWorkoutMinutes / activeWorkoutDays) : 0;
+    const hrDriftAlertCount = recentWorkouts.filter((w) => w.hr_drift_flag).length;
 
     const weights = days.map((d) => d.bodyweight).filter((w) => w > 50);
     const currentWeight = weights.length > 0 ? weights[weights.length - 1] : lastValidWeight;
@@ -317,9 +452,11 @@ export async function GET(req: NextRequest) {
           ? 'Last 7 Days'
           : timeframe === 'month'
             ? 'Last 30 Days'
-            : timeframe === 'year'
-              ? 'Last 12 Months'
-              : 'All-Time Longitudinal',
+            : timeframe === 'quarter'
+              ? 'Last 90 Days'
+              : timeframe === 'year'
+                ? 'Last 12 Months'
+                : 'All-Time Longitudinal',
       totalDays: days.length,
       trackedDays: days.filter((d) => d.steps > 0 || d.sleepHours > 0 || d.hrv > 0).length,
       avgSleepHours,
@@ -327,6 +464,9 @@ export async function GET(req: NextRequest) {
       sleepTrackedDays: validSleep.length,
       targetSleepHours: 8.0,
       sleepDebtHours,
+      avgDeepSleepMins,
+      avgRemSleepMins,
+      avgSleepEfficiency,
       avgRhr,
       minRhr,
       maxRhr,
@@ -334,15 +474,19 @@ export async function GET(req: NextRequest) {
       avgHrv,
       maxHrv,
       hrvTrackedDays: validHrv.length,
+      avgSpo2Pct,
+      latestSkinTempDeltaC,
       avgSteps,
       totalSteps,
       stepGoalHitRate,
       daysOver10k,
+      avgFlightsClimbed,
       totalWorkoutCalories,
       totalWorkoutMinutes,
       totalWorkoutHours,
       activeWorkoutDays,
       avgWorkoutDurationOnActiveDays,
+      hrDriftAlertCount,
       currentWeight,
       startWeight,
       weightDelta,
@@ -406,9 +550,12 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({
       success: true,
       timeframe,
+      needsMigration,
       summary,
       days,
       months,
+      recentWorkouts,
+      bicepAudit,
     });
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : 'Unknown error';

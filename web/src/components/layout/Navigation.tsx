@@ -8,7 +8,6 @@ import {
   BarChart3,
   BookOpen,
   Bot,
-  Brain,
   Dumbbell,
   Flame,
   GraduationCap,
@@ -23,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import CommandPalette from '@/components/layout/CommandPalette';
+import GlobalGeminiAssistant from '@/components/layout/GlobalGeminiAssistant';
 
 interface NavItem {
   name: string;
@@ -36,8 +36,7 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   { name: 'Home', href: '/', icon: Home, activeMatch: (p) => p === '/', group: 'Core' },
   { name: 'Mission Control', shortName: 'Tasks', href: '/tasks', icon: Rocket, activeMatch: (p) => p.startsWith('/tasks'), group: 'Core' },
-  { name: 'School Sync', shortName: 'School', href: '/school', icon: GraduationCap, activeMatch: (p) => p.startsWith('/school'), group: 'Core' },
-  { name: 'Anki', href: '/anki', icon: Brain, activeMatch: (p) => p.startsWith('/anki'), group: 'Core' },
+  { name: 'Med School & Anki', shortName: 'School', href: '/school', icon: GraduationCap, activeMatch: (p) => p.startsWith('/school') || p.startsWith('/anki'), group: 'Core' },
   { name: 'Email Hub', shortName: 'Email', href: '/email', icon: Mail, activeMatch: (p) => p.startsWith('/email'), group: 'Core' },
   { name: 'AI Scheduler', shortName: 'AI Plan', href: '/ai', icon: Bot, activeMatch: (p) => p.startsWith('/ai'), group: 'Core' },
 
@@ -51,11 +50,13 @@ const NAV_ITEMS: NavItem[] = [
   { name: 'CaRMS Portfolio', shortName: 'CaRMS', href: '/portfolio', icon: Award, activeMatch: (p) => p.startsWith('/portfolio'), group: 'Strategy' },
 ];
 
-const MOBILE_PRIMARY_HREFS = ['/', '/tasks', '/school', '/anki'];
+const MOBILE_PRIMARY_HREFS = ['/', '/tasks', '/school', '/ai'];
 
 export default function Navigation({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  const [assistantSeedPrompt, setAssistantSeedPrompt] = useState<string | undefined>(undefined);
   const [moreSheetOpen, setMoreSheetOpen] = useState(false);
 
   // Register lightweight PWA service worker once on mount
@@ -65,14 +66,18 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
     }
   }, []);
 
-  // Global Cmd+K / Ctrl+K Command Palette shortcut
+  // Global Cmd+K / Ctrl+K Search & Cmd+J / Ctrl+J Gemini Assistant shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setPaletteOpen((v) => !v);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        setAssistantOpen((v) => !v);
       } else if (e.key === 'Escape') {
         setPaletteOpen(false);
+        setAssistantOpen(false);
         setMoreSheetOpen(false);
       }
     };
@@ -101,20 +106,36 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
             </div>
           </div>
 
-          {/* Global Cmd+K Trigger */}
-          <button
-            type="button"
-            onClick={() => setPaletteOpen(true)}
-            className="w-full flex items-center justify-between px-3 py-2 rounded-xl bg-[#0A0B10] border border-zinc-800 hover:border-cyan-500/40 text-xs text-zinc-400 hover:text-zinc-200 transition cursor-pointer"
-          >
-            <span className="flex items-center gap-2">
-              <Search className="h-3.5 w-3.5 text-cyan-400" />
-              <span>Quick Capture / Jump</span>
-            </span>
-            <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-400">
-              ⌘K
-            </kbd>
-          </button>
+          {/* Global Cmd+K Search & Cmd+J Gemini Assistant Triggers */}
+          <div className="space-y-1.5">
+            <button
+              type="button"
+              onClick={() => setPaletteOpen(true)}
+              className="w-full flex items-center justify-between px-3 py-2 rounded-xl bg-[#0A0B10] border border-zinc-800 hover:border-cyan-500/40 text-xs text-zinc-400 hover:text-zinc-200 transition cursor-pointer"
+            >
+              <span className="flex items-center gap-2">
+                <Search className="h-3.5 w-3.5 text-cyan-400" />
+                <span>Search Vault &amp; OS</span>
+              </span>
+              <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-400">
+                ⌘K
+              </kbd>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setAssistantOpen(true)}
+              className="w-full flex items-center justify-between px-3 py-2 rounded-xl bg-gradient-to-r from-indigo-500/15 to-cyan-500/15 border border-indigo-500/35 hover:border-cyan-400/50 text-xs text-cyan-200 hover:text-white transition cursor-pointer"
+            >
+              <span className="flex items-center gap-2 font-medium">
+                <Bot className="h-3.5 w-3.5 text-cyan-300" />
+                <span>Ask Gemini Assistant</span>
+              </span>
+              <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-950/80 border border-indigo-500/40 text-indigo-200">
+                ⌘J
+              </kbd>
+            </button>
+          </div>
         </div>
 
         {/* Grouped Navigation Links */}
@@ -260,8 +281,35 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
         </div>
       )}
 
+      {/* Floating Gemini Assistant Quick Button (Mobile & Desktop) */}
+      {!assistantOpen && (
+        <button
+          type="button"
+          onClick={() => setAssistantOpen(true)}
+          title="Open Kevin-OS Gemini Assistant (⌘J)"
+          className="fixed bottom-20 md:bottom-6 right-4 md:right-6 z-40 h-11 w-11 rounded-2xl bg-gradient-to-tr from-cyan-500 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-white shadow-xl shadow-cyan-950/50 flex items-center justify-center transition cursor-pointer"
+        >
+          <Bot className="h-5 w-5" />
+        </button>
+      )}
+
       {/* Global Command Palette Modal */}
-      <CommandPalette isOpen={paletteOpen} onClose={() => setPaletteOpen(false)} />
+      <CommandPalette
+        isOpen={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        onAskGemini={(prompt) => {
+          setAssistantSeedPrompt(prompt);
+          setAssistantOpen(true);
+        }}
+      />
+
+      {/* Global Page-Aware Gemini Assistant Drawer */}
+      <GlobalGeminiAssistant
+        isOpen={assistantOpen}
+        onClose={() => setAssistantOpen(false)}
+        initialPrompt={assistantSeedPrompt}
+        onConsumedInitialPrompt={() => setAssistantSeedPrompt(undefined)}
+      />
     </div>
   );
 }

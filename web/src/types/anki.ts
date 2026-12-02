@@ -76,6 +76,10 @@ export type AnkiActionType =
   | 'answer_card'
   | 'update_tags'
   | 'edit_note'
+  | 'edit_note_full'
+  | 'delete_notes'
+  | 'store_media_file'
+  | 'change_deck'
   | 'trigger_sync';
 
 export interface AnkiActionItem {
@@ -97,6 +101,9 @@ export interface StagedNewCardDraft {
   back: string;
   extra?: string;
   tags?: string[];
+  slideNumber?: number;
+  slideImageUrl?: string;
+  slideLabel?: string;
   duplicateWarning?: string | null;
 }
 
@@ -110,9 +117,40 @@ export interface StagedCardMatchRef {
   matchedTerms?: string[];
 }
 
+export interface StagedCardEditDiff {
+  cardId: number;
+  noteId: number;
+  deckName: string;
+  beforeFront: string;
+  afterFront: string;
+  beforeExtra?: string;
+  afterExtra?: string;
+  reason: string;
+  addTags?: string;
+  slideNumber?: number;
+  slideImageUrl?: string;
+  slideLabel?: string;
+}
+
+export interface StagedOutdatedCardRef {
+  cardId: number;
+  noteId: number;
+  deckName: string;
+  frontSnippet: string;
+  reason: string;
+  suggestedTag: 'not_this_year' | 'low_yield';
+  defaultAction: 'suspend' | 'delete';
+}
+
 export interface AnkiProposal {
   id: string;
-  proposal_type: 'new_cards' | 'unsuspend_cards' | 'suspend_cards';
+  proposal_type:
+    | 'new_cards'
+    | 'unsuspend_cards'
+    | 'suspend_cards'
+    | 'deck_audit'
+    | 'edit_cards'
+    | 'delete_cards';
   title: string;
   source_label: string;
   deck_name: string;
@@ -120,6 +158,9 @@ export interface AnkiProposal {
     cards?: StagedNewCardDraft[];
     cardIds?: number[];
     matches?: StagedCardMatchRef[];
+    edits?: StagedCardEditDiff[];
+    outdated?: StagedOutdatedCardRef[];
+    sessionTitle?: string;
   };
   reasoning: string;
   status: 'pending' | 'approved' | 'rejected';

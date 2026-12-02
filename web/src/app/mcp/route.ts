@@ -28,6 +28,8 @@ import {
   getPortfolioEntries,
   getScheduleAndTasks,
   getSchoolModules,
+  getSchoolSessionsAndMaterials,
+  getWeakSpotsAndErrata,
   getWeeklyExecutiveReviewData,
   getWorkoutsData,
   logHabit,
@@ -35,13 +37,17 @@ import {
   queryKevinOsTable,
   readEmail,
   rescheduleTask,
+  saveAssignmentDraft,
   saveJournalEntry,
+  saveLectureNotebook,
   scheduleAnkiTodayTimeblock,
   scheduleItem,
   scheduleWeekModules,
   searchAnkiCards,
+  searchClerkshipVault,
   searchEmails,
   sendEmail,
+  stageAnkiDeckAudit,
   suspendAnkiCards,
   toggleGroceryItem,
   triageEmails,
@@ -77,9 +83,9 @@ function createKevinOsMcpServer(): McpServer {
         'You are connected to Kevin-OS, Kevin Nguyen’s personal productivity, medical school (Schulich UWO), Anki spaced repetition, health biometrics, habits, workouts, daily journal, and meal prep system. ' +
         'All dates use America/New_York (Eastern Time) in YYYY-MM-DD format. ' +
         'ONLINE MODULE DURATION RULE: For every online school module with a bracketed duration (e.g. "(45 min) ..."), always add 20 minutes and round UP to the nearest 30 minutes (e.g. 45m -> 65m -> 90m, 20m -> 40m -> 60m, 57m -> 77m -> 90m). ' +
-        'ANKI APPROVAL INBOX RULE (STRICT): Whenever calling add_anki_notes, unsuspend_anki_cards, or suspend_anki_cards, ALWAYS default to requireApproval: true so proposals go to Kevin’s 1-click Approval Inbox on /anki. ONLY set requireApproval: false when Kevin EXPLICITLY says in his current prompt to add/unsuspend/suspend immediately without inbox approval — never choose immediate commit on your own. ' +
-        'ANKI CHECK-IN RULE: During daily/evening check-ins (get_kevin_os_overview or get_anki_overview), always flag if Kevin still has Anki review/learning cards due today (dueCardsAlert === true). ' +
-        'NOTEBOOKLM -> ANKI WORKFLOW: When Kevin references a NotebookLM source (@Gemini Notebook), first call match_suspended_anki_cards with the lecture concepts/summary to find matching suspended cards to unsuspend, and call search_anki_cards to avoid duplicates before proposing new atomic Cloze ({{c1::...}}) or Basic cards via add_anki_notes.',
+        'PROTECTED SLEEP RULE: Never schedule study or school blocks between 11:00 PM and 7:00 AM Eastern Time (23:00-07:00). ' +
+        'ANKI APPROVAL INBOX RULE (STRICT): Whenever calling add_anki_notes, unsuspend_anki_cards, suspend_anki_cards, or stage_anki_deck_audit, ALWAYS route changes through Kevin’s 1-click Approval Inbox on /school?tab=anki (requireApproval: true). Never bypass the Approval Inbox unless Kevin explicitly says so in his current prompt. ' +
+        'MED SCHOOL STUDY ENGINE WORKFLOW: You can read Schulich sessions & slide/Panopto materials (get_school_sessions_and_materials), search Kevin’s Clerkship Knowledge Vault (search_clerkship_vault), write comprehensive editable lecture notebooks (save_lecture_notebook), save formatted DSSG/ISGL prep with bolded key terms & clickable citations (save_assignment_draft), inspect Q-bank weak spots & faculty answer-key errata (get_weak_spots_and_errata), and stage in-house Schulich Anki deck slide audits (stage_anki_deck_audit).',
     }
   );
 
@@ -1073,6 +1079,242 @@ function createKevinOsMcpServer(): McpServer {
     async (args) => {
       try {
         return jsonToolResult(await sendEmail(args));
+      } catch (err) {
+        return jsonToolResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    }
+  );
+
+  // 34. Clerkship Knowledge Vault Hybrid Search (Slides + OCR + Notes + Panopto + DSSG/ISGL + Anki + Q-Bank)
+  server.registerTool(
+    'search_clerkship_vault',
+    {
+      title: 'Search Clerkship Knowledge Vault & MCC Approaches',
+      description:
+        'Searches Kevin’s indexed Schulich med school knowledge base using hybrid keyword + multimodal embedding search across slide OCR, Panopto transcripts, structured & personal lecture notebooks, DSSG/ISGL prep, Anki cards, and Q-Bank items. Set mode="approaches" to browse the MCC Clinical Presentations directory.',
+      inputSchema: {
+        query: z.string().optional().describe('Medical concept, drug, presentation, enzyme, or keyword to search.'),
+        onlyCompleted: z
+          .boolean()
+          .optional()
+          .describe('If true, return only materials/notes from sessions Kevin has completed.'),
+        sourceType: z
+          .enum(['all', 'slide', 'transcript', 'notebook', 'user_note', 'assignment', 'anki_card', 'question'])
+          .optional()
+          .describe('Filter by source category (default: "all").'),
+        mode: z
+          .enum(['search', 'approaches'])
+          .optional()
+          .describe('"search" for hybrid search (default), or "approaches" for the MCC Presentations directory.'),
+        limit: z.number().int().min(1).max(60).optional().describe('Max hits to return (default: 30).'),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        return jsonToolResult(await searchClerkshipVault(args));
+      } catch (err) {
+        return jsonToolResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    }
+  );
+
+  // 35. Schulich Sessions & Attached Slides/Transcripts
+  server.registerTool(
+    'get_school_sessions_and_materials',
+    {
+      title: 'Get Med School Sessions, Slides & Panopto Transcripts',
+      description:
+        'Lists Schulich sessions in a date range or fetches a specific session’s attached slide decks, Vision OCR text, and Panopto [mm:ss] transcripts.',
+      inputSchema: {
+        startDate: z.string().optional().describe('Start date YYYY-MM-DD.'),
+        endDate: z.string().optional().describe('End date YYYY-MM-DD.'),
+        blockId: z.string().optional().describe('Optional Schulich block ID filter.'),
+        sessionId: z.string().optional().describe('Fetch a specific session and all its attached materials.'),
+        includeMaterialText: z
+          .boolean()
+          .optional()
+          .describe('Include full extracted slide text & Panopto transcript segments (default: false).'),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        return jsonToolResult(await getSchoolSessionsAndMaterials(args));
+      } catch (err) {
+        return jsonToolResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    }
+  );
+
+  // 36. Save Frontier-Generated Lecture Notebook directly into Kevin-OS
+  server.registerTool(
+    'save_lecture_notebook',
+    {
+      title: 'Save Structured Lecture Notebook into Kevin-OS',
+      description:
+        'Saves a comprehensive structured Lecture Notebook (objectives, big_picture, eli5, terms, dont_confuse, said_in_lecture, blocks, tables) and/or personal notes for a Schulich session into Supabase and auto-indexes it into the Clerkship Knowledge Vault.',
+      inputSchema: {
+        sessionId: z.string().min(1).describe('Target school_sessions.id.'),
+        blockId: z.string().nullable().optional().describe('Optional school_blocks.id.'),
+        title: z.string().optional().describe('Lecture notebook title.'),
+        aiGeneratedJson: z
+          .record(z.string(), z.unknown())
+          .optional()
+          .describe('Structured NotebookStructuredJson object (meta, objectives, big_picture, eli5, terms, dont_confuse, said_in_lecture, blocks, tables).'),
+        userNotesMarkdown: z.string().optional().describe('Optional personal markdown notes.'),
+        slideAnnotations: z.record(z.string(), z.string()).optional().describe('Optional slide/block annotations map.'),
+        isCompleted: z.boolean().optional().describe('Mark session/notebook completed.'),
+        mccApproaches: z.array(z.string()).optional().describe('MCC Clinical Presentation / Approach tags.'),
+        modelUsed: z.string().optional().describe('Model identifier (default: "antigravity-frontier").'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        return jsonToolResult(
+          await saveLectureNotebook({
+            ...args,
+            aiGeneratedJson: args.aiGeneratedJson as Parameters<typeof saveLectureNotebook>[0]['aiGeneratedJson'],
+          })
+        );
+      } catch (err) {
+        return jsonToolResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    }
+  );
+
+  // 37. Save Frontier-Generated DSSG / ISGL / Clinical Skills Draft
+  server.registerTool(
+    'save_assignment_draft',
+    {
+      title: 'Save DSSG / ISGL Assignment Prep Draft',
+      description:
+        'Saves a formatted DSSG, ISGL, Clinical Skills, or Anatomy prep draft (headings, bulleted form, bolded key terms, slide citations & verified clickable web source links) into Kevin-OS and indexes it into the Clerkship Knowledge Vault.',
+      inputSchema: {
+        id: z.string().optional().describe('Existing school_assignments.id to update (omit to create new).'),
+        sessionId: z.string().nullable().optional(),
+        blockId: z.string().nullable().optional(),
+        title: z.string().min(1).describe('Assignment title (e.g. "Week 4 DSSG — Chest Pain").'),
+        assignmentType: z
+          .enum(['dssg', 'isgl', 'clinical_skills', 'anatomy_lab', 'other'])
+          .optional()
+          .describe('Assignment type (default: "dssg").'),
+        dueDate: z.string().nullable().optional().describe('Due date YYYY-MM-DD.'),
+        promptText: z.string().optional().describe('Original prompt / case stem text.'),
+        draftMarkdown: z.string().min(1).describe('Formatted Markdown answers with headings, bullets, **bolded key terms**, and [source links](url).'),
+        userEditedMarkdown: z.string().optional().describe('Optional edited copy (defaults to draftMarkdown).'),
+        citations: z
+          .array(
+            z.object({
+              label: z.string(),
+              url: z.string().optional(),
+              slideRef: z.string().optional(),
+              type: z.enum(['slide', 'web', 'guideline', 'textbook']),
+            })
+          )
+          .optional(),
+        status: z.enum(['pending', 'drafted', 'reviewed', 'submitted']).optional(),
+        modelUsed: z.string().optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        return jsonToolResult(await saveAssignmentDraft(args));
+      } catch (err) {
+        return jsonToolResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    }
+  );
+
+  // 38. Q-Bank Weak Spots & Faculty Errata
+  server.registerTool(
+    'get_weak_spots_and_errata',
+    {
+      title: 'Get Q-Bank Weak Spots & Answer-Key Errata',
+      description:
+        'Returns Kevin’s Q-Bank topic accuracy breakdown sorted weakest-first alongside all independently flagged faculty answer-key errata.',
+      inputSchema: {
+        topic: z.string().optional().describe('Optional topic filter.'),
+        source: z.string().optional().describe('Optional source filter (faculty, oc_generated, nbme_generated, past_exam).'),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        return jsonToolResult(await getWeakSpotsAndErrata(args));
+      } catch (err) {
+        return jsonToolResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    }
+  );
+
+  // 39. Stage In-House Schulich Anki Deck Audit into 1-Click Approval Inbox
+  server.registerTool(
+    'stage_anki_deck_audit',
+    {
+      title: 'Stage In-House Schulich Anki Deck Audit (Approval Inbox)',
+      description:
+        'Stages an in-house Schulich deck slide audit (Before/After card edits with optional cropped slide JPEGs, outdated/not-tested cards with Suspend/Delete options, and new gap cards) into Kevin-OS /school?tab=anki 1-Click Approval Inbox. Never mutates Anki directly.',
+      inputSchema: {
+        title: z.string().min(1).describe('Audit title (e.g. "Audit: Week 3 Heart Failure Slides vs CLim").'),
+        deckName: z.string().min(1).describe('Target in-house deck name (e.g. "FoM::CLim" or "PoM::Daniel Li").'),
+        sourceLabel: z.string().optional(),
+        sessionTitle: z.string().optional(),
+        reasoning: z.string().optional(),
+        edits: z
+          .array(
+            z.object({
+              cardId: z.number().int().positive(),
+              noteId: z.number().int().positive(),
+              deckName: z.string(),
+              beforeFront: z.string(),
+              afterFront: z.string(),
+              beforeExtra: z.string().optional(),
+              afterExtra: z.string().optional(),
+              reason: z.string(),
+              addTags: z.string().optional(),
+              slideNumber: z.number().int().positive().optional(),
+              slideImageUrl: z.string().optional(),
+              slideLabel: z.string().optional(),
+            })
+          )
+          .optional(),
+        outdated: z
+          .array(
+            z.object({
+              cardId: z.number().int().positive(),
+              noteId: z.number().int().positive(),
+              deckName: z.string(),
+              frontSnippet: z.string(),
+              reason: z.string(),
+              suggestedTag: z.enum(['not_this_year', 'low_yield']),
+              defaultAction: z.enum(['suspend', 'delete']),
+            })
+          )
+          .optional(),
+        newCards: z
+          .array(
+            z.object({
+              deckName: z.string(),
+              modelName: z.string(),
+              front: z.string(),
+              back: z.string(),
+              extra: z.string().optional(),
+              tags: z.array(z.string()).optional(),
+              slideNumber: z.number().int().positive().optional(),
+              slideImageUrl: z.string().optional(),
+              slideLabel: z.string().optional(),
+            })
+          )
+          .optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        return jsonToolResult(await stageAnkiDeckAudit(args));
       } catch (err) {
         return jsonToolResult({ error: err instanceof Error ? err.message : String(err) }, true);
       }

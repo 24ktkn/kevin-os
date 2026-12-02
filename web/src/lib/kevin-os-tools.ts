@@ -51,6 +51,11 @@ import { GET as ankiLeechesGet } from '@/app/api/anki/leeches/route';
 import { GET as morningBriefGet } from '@/app/api/brief/morning/route';
 import { GET as weeklyReviewGet } from '@/app/api/review/weekly/route';
 import { GET as portfolioGet, POST as portfolioPost } from '@/app/api/portfolio/route';
+import { GET as vaultSearchGet } from '@/app/api/school/vault/search/route';
+import { GET as schoolSessionsGet } from '@/app/api/school/sessions/route';
+import { POST as schoolNotebooksPost } from '@/app/api/school/notebooks/route';
+import { POST as schoolAssignmentsPost } from '@/app/api/school/assignments/route';
+import { GET as schoolQuestionsGet } from '@/app/api/school/questions/route';
 import { getDetectedElentraExams } from '@/lib/elentra-exams';
 import {
   fetchAllAnkiCards,
@@ -58,7 +63,14 @@ import {
   isMissingAnkiTableError,
   stripClozeMarkup,
 } from '@/lib/anki-utils';
-import { AnkiCard, StagedCardMatchRef, StagedNewCardDraft } from '@/types/anki';
+import {
+  AnkiCard,
+  StagedCardEditDiff,
+  StagedCardMatchRef,
+  StagedNewCardDraft,
+  StagedOutdatedCardRef,
+} from '@/types/anki';
+import { AssignmentCitation, NotebookStructuredJson, SchoolAssignment } from '@/types/school';
 import {
   getUnifiedInbox,
   proposeOrExecuteEmailAction,
@@ -73,6 +85,11 @@ const KNOWN_SAFE_TABLES = [
   'school_items',
   'biometrics',
   'health_metrics',
+  'raw_health_samples',
+  'raw_daily_baselines',
+  'raw_workouts',
+  'canonical_step_buckets',
+  'canonical_workouts',
   'habits',
   'workout_logs',
   'journal_entries',
@@ -88,6 +105,16 @@ const KNOWN_SAFE_TABLES = [
   'os_settings',
   'email_messages',
   'email_actions',
+  'school_study_profile',
+  'school_blocks',
+  'school_sessions',
+  'school_materials',
+  'school_notebooks',
+  'school_assignments',
+  'school_questions',
+  'school_question_attempts',
+  'school_knowledge_chunks',
+  'school_weekly_prep_runs',
 ] as const;
 
 const BLOCKED_TABLE_PATTERNS = /auth|token|secret|password|credential|session|oauth|email_accounts|pg_|sql_|storage|vault/i;
@@ -1172,12 +1199,14 @@ export async function getHealthSummary(params: {
     googleSyncResult,
     latestDay: latestJson?.data || null,
     summary: analyticsJson?.summary || null,
+    bicepAudit: analyticsJson?.bicepAudit || null,
+    recentCanonicalWorkouts: (analyticsJson?.recentWorkouts || []).slice(0, 15),
     dailyMetrics:
       params.includeDailyPoints !== false
-        ? (analyticsJson?.dailyPoints || []).slice(-31)
+        ? (analyticsJson?.days || analyticsJson?.dailyPoints || []).slice(-31)
         : undefined,
     monthlyRollups: timeframe === 'quarter' || timeframe === 'year' || timeframe === 'all'
-      ? analyticsJson?.monthlyRollups || []
+      ? analyticsJson?.months || analyticsJson?.monthlyRollups || []
       : undefined,
     habits: Array.isArray(habitsJson?.habits)
       ? habitsJson.habits.map((h: Record<string, unknown>) => ({
@@ -1354,7 +1383,8 @@ export async function queryKevinOsTable(params: {
   }
 
   const tableName = params.table.trim();
-  if (!/^[a-z][a-z0-9_]{1,62}$/.test(tableName) || BLOCKED_TABLE_PATTERNS.test(tableName)) {
+  const isKnownSafe = (KNOWN_SAFE_TABLES as readonly string[]).includes(tableName);
+  if (!/^[a-z][a-z0-9_]{1,62}$/.test(tableName) || (!isKnownSafe && BLOCKED_TABLE_PATTERNS.test(tableName))) {
     return {
       success: false,
       error: `Table "${tableName}" is invalid or restricted for security.`,
@@ -2078,4 +2108,241 @@ export async function sendEmail(params: {
     rationale: params.rationale || 'Send requested via Gemini MCP',
     source: 'gemini_mcp',
   });
+}
+
+/**
+ * 34. Search Clerkship Knowledge Vault (Slides + OCR + Notes + Panopto Transcripts + DSSG/ISGL + Anki + Q-Bank)
+ */
+export async function searchClerkshipVault(params: {
+  query?: string;
+  onlyCompleted?: boolean;
+  sourceType?: 'all' | 'slide' | 'transcript' | 'notebook' | 'user_note' | 'assignment' | 'anki_card' | 'question';
+  mode?: 'search' | 'approaches';
+  limit?: number;
+} = {}) {
+  const sp = new URLSearchParams();
+  if (params.query) sp.set('q', params.query);
+  if (params.onlyCompleted) sp.set('onlyCompleted', 'true');
+  if (params.sourceType && params.sourceType !== 'all') sp.set('sourceType', params.sourceType);
+  if (params.mode) sp.set('mode', params.mode);
+  if (params.limit) sp.set('limit', String(Math.min(60, Math.max(1, params.limit))));
+  const res = await vaultSearchGet(makeInternalReq(`/api/school/vault/search?${sp.toString()}`));
+  return res.json();
+}
+
+/**
+ * 35. Get Schulich Med School Sessions and Attached Materials (Slides, OCR, Panopto Transcripts)
+ */
+export async function getSchoolSessionsAndMaterials(params: {
+  startDate?: string;
+  endDate?: string;
+  blockId?: string;
+  sessionId?: string;
+  includeMaterialText?: boolean;
+} = {}) {
+  const sb = supabaseAdmin || supabase;
+  if (!sb) return { success: false, error: 'Supabase not configured.' };
+
+  if (params.sessionId) {
+    const [sessRes, matsRes, nbRes] = await Promise.all([
+      sb.from('school_sessions').select('*').eq('id', params.sessionId).maybeSingle(),
+      sb
+        .from('school_materials')
+        .select(
+          params.includeMaterialText
+            ? '*'
+            : 'id, session_id, file_name, file_type, page_count, ocr_status, elentra_url, local_path, created_at'
+        )
+        .eq('session_id', params.sessionId)
+        .order('created_at', { ascending: true }),
+      sb
+        .from('school_notebooks')
+        .select('id, title, is_completed, mcc_approaches, model_used, updated_at')
+        .eq('session_id', params.sessionId)
+        .maybeSingle(),
+    ]);
+    return {
+      success: true,
+      session: sessRes.data || null,
+      materials: matsRes.data || [],
+      notebook: nbRes.data || null,
+    };
+  }
+
+  const sp = new URLSearchParams();
+  if (params.startDate) sp.set('startDate', params.startDate);
+  if (params.endDate) sp.set('endDate', params.endDate);
+  if (params.blockId) sp.set('blockId', params.blockId);
+
+  const res = await schoolSessionsGet(makeInternalReq(`/api/school/sessions?${sp.toString()}`));
+  const json = await res.json();
+  if (!json?.success || json?.needsMigration) return json;
+
+  const sessions = Array.isArray(json.sessions) ? json.sessions : [];
+  if (params.includeMaterialText && sessions.length > 0) {
+    const ids = sessions.slice(0, 15).map((s: { id: string }) => s.id);
+    const { data: mats } = await sb
+      .from('school_materials')
+      .select('id, session_id, file_name, file_type, page_count, extracted_text, slides_json, transcript_segments')
+      .in('session_id', ids);
+    return {
+      ...json,
+      materialsBySession: (mats || []).reduce(
+        (acc: Record<string, unknown[]>, m: Record<string, unknown>) => {
+          const sid = String(m.session_id || '');
+          if (!acc[sid]) acc[sid] = [];
+          acc[sid].push(m);
+          return acc;
+        },
+        {}
+      ),
+    };
+  }
+  return json;
+}
+
+/**
+ * 36. Save Frontier-Generated Lecture Notebook directly into Kevin-OS Supabase + Clerkship Vault
+ */
+export async function saveLectureNotebook(params: {
+  sessionId: string;
+  blockId?: string | null;
+  title?: string;
+  aiGeneratedJson?: NotebookStructuredJson;
+  userNotesMarkdown?: string;
+  slideAnnotations?: Record<string, string>;
+  isCompleted?: boolean;
+  mccApproaches?: string[];
+  modelUsed?: string;
+}) {
+  const res = await schoolNotebooksPost(
+    makeInternalReq('/api/school/notebooks', 'POST', {
+      action: 'save',
+      session_id: params.sessionId,
+      block_id: params.blockId,
+      title: params.title,
+      ai_generated_json: params.aiGeneratedJson,
+      user_notes_markdown: params.userNotesMarkdown,
+      slide_annotations: params.slideAnnotations,
+      is_completed: params.isCompleted,
+      mcc_approaches: params.mccApproaches,
+      model_used: params.modelUsed || 'antigravity-frontier',
+    })
+  );
+  return res.json();
+}
+
+/**
+ * 37. Save Frontier-Generated DSSG / ISGL / Clinical Skills Assignment Draft + Source Links
+ */
+export async function saveAssignmentDraft(params: {
+  id?: string;
+  sessionId?: string | null;
+  blockId?: string | null;
+  title: string;
+  assignmentType?: SchoolAssignment['assignment_type'];
+  dueDate?: string | null;
+  promptText?: string;
+  draftMarkdown: string;
+  userEditedMarkdown?: string;
+  citations?: AssignmentCitation[];
+  status?: SchoolAssignment['status'];
+  modelUsed?: string;
+}) {
+  const res = await schoolAssignmentsPost(
+    makeInternalReq('/api/school/assignments', 'POST', {
+      action: 'save',
+      id: params.id,
+      session_id: params.sessionId,
+      block_id: params.blockId,
+      title: params.title,
+      assignment_type: params.assignmentType || 'dssg',
+      due_date: params.dueDate,
+      prompt_text: params.promptText,
+      draft_markdown: params.draftMarkdown,
+      user_edited_markdown: params.userEditedMarkdown ?? params.draftMarkdown,
+      citations: params.citations,
+      status: params.status || 'drafted',
+      model_used: params.modelUsed || 'antigravity-frontier',
+    })
+  );
+  return res.json();
+}
+
+/**
+ * 38. Get Q-Bank Weak Spots (lowest accuracy topics) & Faculty Answer-Key Errata
+ */
+export async function getWeakSpotsAndErrata(params: {
+  topic?: string;
+  source?: string;
+} = {}) {
+  const sp = new URLSearchParams();
+  if (params.topic) sp.set('topic', params.topic);
+  if (params.source) sp.set('source', params.source);
+  const res = await schoolQuestionsGet(makeInternalReq(`/api/school/questions?${sp.toString()}`));
+  const json = await res.json();
+  if (!json?.success) return json;
+  return {
+    success: true,
+    needsMigration: Boolean(json.needsMigration),
+    totalQuestions: Array.isArray(json.questions) ? json.questions.length : 0,
+    weakSpots: json.weakSpots || [],
+    errataQuestions: json.errataQuestions || [],
+  };
+}
+
+/**
+ * 39. Stage an In-House Schulich Anki Deck Audit into Kevin-OS 1-Click Approval Inbox (NEVER auto-mutates!)
+ */
+export async function stageAnkiDeckAudit(params: {
+  title: string;
+  deckName: string;
+  sourceLabel?: string;
+  sessionTitle?: string;
+  reasoning?: string;
+  edits?: StagedCardEditDiff[];
+  outdated?: StagedOutdatedCardRef[];
+  newCards?: StagedNewCardDraft[];
+}) {
+  const sb = supabaseAdmin || supabase;
+  if (!sb) return { success: false, error: 'Supabase not configured.' };
+
+  const edits = Array.isArray(params.edits) ? params.edits : [];
+  const outdated = Array.isArray(params.outdated) ? params.outdated : [];
+  const cards = Array.isArray(params.newCards) ? params.newCards : [];
+
+  if (edits.length === 0 && outdated.length === 0 && cards.length === 0) {
+    return { success: false, error: 'Provide at least one edit, outdated card, or new card to stage.' };
+  }
+
+  const { data: proposal, error } = await sb
+    .from('anki_staged_proposals')
+    .insert({
+      proposal_type: 'deck_audit',
+      title: params.title,
+      source_label: params.sourceLabel || 'Antigravity Frontier Deck Audit',
+      deck_name: params.deckName,
+      payload: {
+        edits,
+        outdated,
+        cards,
+        sessionTitle: params.sessionTitle || params.title,
+      },
+      reasoning:
+        params.reasoning ||
+        `Staged ${edits.length} slide-synced edit(s), ${outdated.length} outdated/not-tested card(s) with Suspend/Delete choices, and ${cards.length} gap card(s) in Kevin-OS /school?tab=anki Approval Inbox.`,
+      status: 'pending',
+    })
+    .select('*')
+    .single();
+
+  if (error) return { success: false, error: error.message };
+
+  return {
+    success: true,
+    stagedInApprovalInbox: true,
+    proposalId: proposal.id,
+    counts: { edits: edits.length, outdated: outdated.length, newCards: cards.length },
+    message: `Staged deck audit "${params.title}" in /school?tab=anki Approval Inbox (requires Kevin's 1-click approval before Anki changes).`,
+  };
 }

@@ -54,6 +54,12 @@ export async function PATCH(req: NextRequest) {
       decision?: 'approve' | 'reject';
       selectedCardIds?: number[];
       editedCards?: StagedNewCardDraft[];
+      // Granular deck_audit approval controls:
+      approvedEditNoteIds?: number[];
+      suspendCardIds?: number[];
+      suspendNoteTags?: Record<string, string>;
+      deleteNoteIds?: number[];
+      approvedNewCardIndices?: number[];
     };
 
     if (!body.id || !body.decision) {
@@ -108,6 +114,7 @@ export async function PATCH(req: NextRequest) {
             back: card.back || '',
             extra: card.extra || '',
             tags,
+            ...(card.slideImageUrl ? { slideImageUrl: card.slideImageUrl, slideLabel: card.slideLabel } : {}),
           },
           status: 'pending',
           source: 'approval_inbox',
@@ -173,6 +180,119 @@ export async function PATCH(req: NextRequest) {
           .in('card_id', validIds);
 
         queuedCount = validIds.length;
+      }
+    } else if (
+      typed.proposal_type === 'deck_audit' ||
+      typed.proposal_type === 'edit_cards' ||
+      typed.proposal_type === 'delete_cards'
+    ) {
+      // 1. Apply approved card edits (with optional cropped slide JPEG upload via AnkiConnect storeMediaFile!)
+      const allEdits = typed.payload?.edits || [];
+      const approvedEditSet = Array.isArray(body.approvedEditNoteIds)
+        ? new Set(body.approvedEditNoteIds.map(Number))
+        : new Set(allEdits.map((e) => Number(e.noteId)));
+
+      for (const ed of allEdits) {
+        if (!approvedEditSet.has(Number(ed.noteId))) continue;
+        await sb.from('anki_action_queue').insert({
+          action_type: 'edit_note_full',
+          payload: {
+            noteId: ed.noteId,
+            front: ed.afterFront,
+            extra: ed.afterExtra,
+            addTags: ed.addTags || 'edited',
+            ...(ed.slideImageUrl
+              ? {
+                  slideImageUrl: ed.slideImageUrl,
+                  slideLabel: ed.slideLabel || (ed.slideNumber ? `Slide ${ed.slideNumber}` : 'Lecture Slide'),
+                }
+              : {}),
+          },
+          status: 'pending',
+          source: 'approval_inbox_audit',
+        });
+        await sb
+          .from('anki_cards')
+          .update({
+            front_html: ed.afterFront,
+            front_text: stripHtml(ed.afterFront),
+            ...(ed.afterExtra ? { extra_text: stripHtml(ed.afterExtra) } : {}),
+            updated_at: nowIso,
+          })
+          .eq('note_id', ed.noteId);
+        queuedCount += 1;
+      }
+
+      // 2. Apply outdated cards chosen for Tag + Suspend
+      const outdatedList = typed.payload?.outdated || [];
+      const suspendIds = Array.isArray(body.suspendCardIds)
+        ? body.suspendCardIds.map(Number).filter((n) => n > 0)
+        : outdatedList.filter((o) => o.defaultAction === 'suspend').map((o) => Number(o.cardId));
+
+      if (suspendIds.length > 0) {
+        const suspendNoteIds = outdatedList
+          .filter((o) => suspendIds.includes(Number(o.cardId)))
+          .map((o) => Number(o.noteId));
+        const primaryTag =
+          outdatedList.find((o) => suspendIds.includes(Number(o.cardId)))?.suggestedTag || 'not_this_year';
+        await sb.from('anki_action_queue').insert({
+          action_type: 'suspend_cards',
+          payload: { cardIds: suspendIds, noteIds: suspendNoteIds, addTags: primaryTag },
+          status: 'pending',
+          source: 'approval_inbox_audit',
+        });
+        await sb
+          .from('anki_cards')
+          .update({ suspended: true, queue: -1, updated_at: nowIso })
+          .in('card_id', suspendIds);
+        queuedCount += suspendIds.length;
+      }
+
+      // 3. Apply outdated cards explicitly chosen for Permanent Deletion (backed up locally before delete!)
+      const deleteIds = Array.isArray(body.deleteNoteIds)
+        ? body.deleteNoteIds.map(Number).filter((n) => n > 0)
+        : outdatedList.filter((o) => o.defaultAction === 'delete').map((o) => Number(o.noteId));
+
+      if (deleteIds.length > 0) {
+        await sb.from('anki_action_queue').insert({
+          action_type: 'delete_notes',
+          payload: { noteIds: deleteIds },
+          status: 'pending',
+          source: 'approval_inbox_audit',
+        });
+        await sb.from('anki_cards').delete().in('note_id', deleteIds);
+        queuedCount += deleteIds.length;
+      }
+
+      // 4. Apply approved new missing gap cards (with optional slide JPEG attachment!)
+      const allNew = typed.payload?.cards || [];
+      const allowedNewIdx = Array.isArray(body.approvedNewCardIndices)
+        ? new Set(body.approvedNewCardIndices.map(Number))
+        : new Set(allNew.map((_, idx) => idx));
+
+      for (let i = 0; i < allNew.length; i += 1) {
+        if (!allowedNewIdx.has(i)) continue;
+        const card = allNew[i];
+        if (!card?.front?.trim()) continue;
+        const deckName = card.deckName || typed.deck_name || 'Schulich';
+        const modelName = card.modelName || (/\{\{c\d+::/.test(card.front) ? 'Cloze' : 'Basic');
+        await sb.from('anki_action_queue').insert({
+          action_type: 'add_note',
+          payload: {
+            deckName,
+            modelName,
+            front: card.front,
+            back: card.back || '',
+            extra: card.extra || '',
+            tags: card.tags || ['new', 'gapfill'],
+            ...(card.slideImageUrl
+              ? { slideImageUrl: card.slideImageUrl, slideLabel: card.slideLabel }
+              : {}),
+          },
+          status: 'pending',
+          source: 'approval_inbox_audit',
+        });
+        queuedCount += 1;
       }
     }
 

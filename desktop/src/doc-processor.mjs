@@ -1,0 +1,239 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import JSZip from 'jszip';
+import mammoth from 'mammoth';
+import { KEVIN_OS_URL } from './config.mjs';
+
+const SUPPORTED_EXTS = new Set(['.pdf', '.pptx', '.docx', '.srt', '.vtt', '.txt']);
+
+export function isSupportedStudyFile(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  return SUPPORTED_EXTS.has(ext);
+}
+
+export function inferCategoryFromPath(filePath) {
+  const norm = filePath.replace(/\\/g, '/').toLowerCase();
+  if (norm.includes('/dssg/') || /\bdssg\b|\bcotw\b|\bcow\b|case_of_the_week/.test(norm)) return 'dssg';
+  if (norm.includes('/isgl/') || /\bisgl\b/.test(norm)) return 'isgl';
+  if (norm.includes('/anatomy/') || /cadaver|lab_\d|gross_body/.test(norm)) return 'anatomy';
+  if (norm.includes('/clinical skills/') || /\bcs1\b|\bcs2\b|interview|tosce/.test(norm)) return 'clinical_skills';
+  if (norm.includes('/practice/') || /qbank|summative|quiz|jeopardy/.test(norm)) return 'practice';
+  if (norm.includes('/readings/')) return 'reading';
+  return 'lecture';
+}
+
+export function inferFileType(filePath, category) {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.srt' || ext === '.vtt') return 'transcript_srt';
+  if (ext === '.txt') return 'transcript_txt';
+  if (ext === '.pptx') return 'pptx';
+  if (ext === '.docx') return category === 'dssg' ? 'dssg_guide' : 'docx';
+  if (category === 'practice') return 'practice_qs';
+  if (category === 'isgl') return 'isgl_module';
+  if (category === 'anatomy') return 'anatomy_lab';
+  if (category === 'reading') return 'reading';
+  return 'slides_pdf';
+}
+
+export function computeFileSha256(filePath) {
+  const buf = fs.readFileSync(filePath);
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+async function extractPptxSlides(filePath) {
+  const buf = fs.readFileSync(filePath);
+  const zip = await JSZip.loadAsync(buf);
+  const slideEntries = Object.keys(zip.files)
+    .filter((k) => /^ppt\/slides\/slide\d+\.xml$/i.test(k))
+    .sort((a, b) => {
+      const na = parseInt(a.match(/slide(\d+)\.xml/i)?.[1] || '0', 10);
+      const nb = parseInt(b.match(/slide(\d+)\.xml/i)?.[1] || '0', 10);
+      return na - nb;
+    });
+
+  const slides = [];
+  for (let i = 0; i < slideEntries.length; i += 1) {
+    const xml = await zip.files[slideEntries[i]].async('string');
+    const texts = [];
+    const regex = /<a:t[^>]*>([\s\S]*?)<\/a:t>/g;
+    let m;
+    while ((m = regex.exec(xml)) !== null) {
+      const t = m[1]
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .trim();
+      if (t) texts.push(t);
+    }
+    slides.push({
+      slideNumber: i + 1,
+      text: texts.join(' '),
+      isDiagram: texts.join(' ').length < 90,
+    });
+  }
+  return slides;
+}
+
+async function extractDocxText(filePath) {
+  const res = await mammoth.extractRawText({ path: filePath });
+  return String(res.value || '').trim();
+}
+
+async function extractPdfTextAndSlides(filePath, pdfRendererFn = null) {
+  const buf = fs.readFileSync(filePath);
+  const slides = [];
+  let fullText = '';
+
+  try {
+    // Dynamic import to avoid pdf-parse's test file side-effect in ESM
+    const pdfParseMod = await import('pdf-parse/lib/pdf-parse.js');
+    const pdfParse = pdfParseMod.default || pdfParseMod;
+    const pages = [];
+    const parsed = await pdfParse(buf, {
+      pagerender: async (pageData) => {
+        const textContent = await pageData.getTextContent();
+        const pageStr = textContent.items.map((it) => it.str).join(' ').replace(/\s+/g, ' ').trim();
+        pages.push(pageStr);
+        return pageStr;
+      },
+    });
+    fullText = String(parsed.text || '').trim();
+    for (let i = 0; i < pages.length; i += 1) {
+      slides.push({
+        slideNumber: i + 1,
+        text: pages[i],
+        isDiagram: pages[i].length < 110,
+      });
+    }
+  } catch (err) {
+    console.warn(`[DocProcessor] PDF text parse warning for ${path.basename(filePath)}:`, err.message);
+  }
+
+  // Optional Electron hidden Chromium PDF -> cropped JPEG slide rendering + yellow-highlight score
+  if (typeof pdfRendererFn === 'function') {
+    try {
+      const rendered = await pdfRendererFn(filePath, Math.min(slides.length || 60, 80));
+      if (Array.isArray(rendered) && rendered.length > 0) {
+        for (const r of rendered) {
+          const existing = slides.find((s) => s.slideNumber === r.slideNumber);
+          if (existing) {
+            existing.imageBase64 = r.imageBase64;
+            existing.highlightScore = r.highlightScore || 0;
+          } else {
+            slides.push({
+              slideNumber: r.slideNumber,
+              text: '',
+              imageBase64: r.imageBase64,
+              highlightScore: r.highlightScore || 0,
+              isDiagram: true,
+            });
+          }
+        }
+      }
+    } catch (err) {
+      console.warn(`[DocProcessor] Slide JPEG render skipped for ${path.basename(filePath)}:`, err.message);
+    }
+  }
+
+  return { fullText, slides };
+}
+
+/**
+ * Cleanly derives a human-readable filename when Elentra downloads cryptic `file-event.php (2).pdf` files.
+ */
+function suggestCleanFileName(originalName, extractedText) {
+  if (!/^file-event\.php/i.test(originalName)) return originalName;
+  const firstLine = (extractedText || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length >= 6 && l.length <= 90 && !/^page\s*\d+/i.test(l));
+  if (!firstLine) return originalName;
+  const slug = firstLine
+    .replace(/[<>:"/\\|?*]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 70);
+  const ext = path.extname(originalName) || '.pdf';
+  return slug ? `${slug}${ext}` : originalName;
+}
+
+export async function ingestLocalStudyFile(filePath, options = {}) {
+  if (!fs.existsSync(filePath) || !isSupportedStudyFile(filePath)) {
+    return { skipped: true, reason: 'Unsupported or missing file' };
+  }
+
+  const originalName = path.basename(filePath);
+  // Ignore temporary Office lock files (`~$...`) and hidden files
+  if (originalName.startsWith('~$') || originalName.startsWith('.')) {
+    return { skipped: true, reason: 'Temp/hidden file' };
+  }
+
+  const sha256 = computeFileSha256(filePath);
+  const category = options.category || inferCategoryFromPath(filePath);
+  const fileType = options.fileType || inferFileType(filePath, category);
+  const ext = path.extname(filePath).toLowerCase();
+
+  let extractedText = '';
+  let rawSrt = '';
+  let slides = [];
+
+  if (ext === '.srt' || ext === '.vtt') {
+    rawSrt = fs.readFileSync(filePath, 'utf8');
+  } else if (ext === '.txt') {
+    extractedText = fs.readFileSync(filePath, 'utf8');
+  } else if (ext === '.docx') {
+    extractedText = await extractDocxText(filePath);
+  } else if (ext === '.pptx') {
+    slides = await extractPptxSlides(filePath);
+    extractedText = slides.map((s) => `=== Slide ${s.slideNumber} ===\n${s.text}`).join('\n\n');
+  } else if (ext === '.pdf') {
+    const res = await extractPdfTextAndSlides(filePath, options.pdfRendererFn);
+    extractedText = res.fullText;
+    slides = res.slides;
+  }
+
+  const cleanFileName = suggestCleanFileName(originalName, extractedText);
+  const sessionTitle =
+    options.sessionTitle ||
+    cleanFileName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
+
+  const res = await fetch(`${KEVIN_OS_URL}/api/school/materials`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      session_id: options.sessionId || null,
+      block_id: options.blockId || null,
+      session_title: sessionTitle,
+      file_name: cleanFileName,
+      original_file_name: originalName,
+      file_type: fileType,
+      category,
+      sha256_hash: sha256,
+      local_path: filePath,
+      extracted_text: extractedText.slice(0, 120_000),
+      raw_srt: rawSrt || undefined,
+      panopto_url: options.panoptoUrl || undefined,
+      panopto_delivery_id: options.panoptoDeliveryId || undefined,
+      slides: slides.slice(0, 80),
+      runVisionOcrOnDiagrams: Boolean(options.runVisionOcrOnDiagrams),
+      indexToVault: true,
+    }),
+  });
+
+  const data = await res.json();
+  if (!res.ok || !data.success) {
+    throw new Error(data.error || `Ingest HTTP ${res.status}`);
+  }
+
+  return {
+    ok: true,
+    cleanFileName,
+    originalName,
+    materialId: data.material?.id,
+    sessionId: data.sessionId,
+    slideCount: data.slideCount,
+    indexedChunks: data.indexedChunks,
+  };
+}

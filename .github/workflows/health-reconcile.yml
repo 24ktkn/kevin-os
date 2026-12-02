@@ -1,0 +1,39 @@
+name: Kevin-OS Dual-Device Health Reconciliation (3-Day Rolling Sync)
+
+on:
+  schedule:
+    # Twice daily in Eastern Time (DST-safe UTC slots):
+    # - 11:20 UTC (7:20 AM EDT) / 12:20 UTC (7:20 AM EST) — right before 7:30 AM Morning Brief
+    # - 02:30 UTC (10:30 PM EDT) / 03:30 UTC (10:30 PM EST) — captures evening gym, hockey & soccer + delayed Zepp syncs
+    - cron: '20 11 * * *'
+    - cron: '20 12 * * *'
+    - cron: '30 2 * * *'
+    - cron: '30 3 * * *'
+  workflow_dispatch:
+
+jobs:
+  reconcile-health:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Eastern Time target window (07:xx or 22:xx ET)
+        id: tz_check
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ET_HOUR=$(TZ="America/New_York" date +%H)
+          echo "Current Eastern hour: $ET_HOUR"
+          if [ "$ET_HOUR" = "07" ] || [ "$ET_HOUR" = "22" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Trigger 3-Day Google Health Raw Ingest & Deduplication
+        if: steps.tz_check.outputs.should_run == 'true'
+        run: |
+          curl -fsS -X POST "https://kevin-os-xr4m.vercel.app/api/health/google-sync?days=3" \
+            -H "Content-Type: application/json" \
+            -H "x-vercel-cron: 1"
+          echo ""

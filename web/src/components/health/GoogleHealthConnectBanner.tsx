@@ -64,9 +64,13 @@ export default function GoogleHealthConnectBanner({
         });
         return;
       }
+      const dedupNote =
+        typeof data.reconciled?.canonicalWorkouts === 'number'
+          ? ` (${data.reconciled.stepBuckets ?? 0} 15m step buckets, ${data.reconciled.canonicalWorkouts} deduped workouts${data.droppedEchoes ? `, ${data.droppedEchoes} echoes stripped` : ''})`
+          : '';
       setStatusMsg({
         type: 'success',
-        text: `Synced ${data.syncedCount ?? 0} day(s) of biometrics, sleep & workouts from Google Health API!`,
+        text: `Synced ${data.syncedCount ?? 0} day(s)${dedupNote}${data.needsMigration ? ' — run SQL migration for raw archive' : ''}`,
       });
       if (onSynced) onSynced();
     } catch (err: unknown) {
@@ -139,7 +143,7 @@ export default function GoogleHealthConnectBanner({
             Google Health API v4 Connected
           </span>
           <span className="text-zinc-400 text-xs hidden md:inline">
-            • Auto-syncing steps, RHR, HRV, bodyweight, sleep & workouts
+            • Dual-device dedup active: Fitbit Air (recovery/watch-off) + Balance 2 (steps/workouts)
           </span>
           {statusMsg && (
             <span

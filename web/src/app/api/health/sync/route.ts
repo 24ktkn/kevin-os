@@ -1,8 +1,10 @@
+import type { SupabaseClient } from '@supabase/supabase-js';
 import { NextRequest, NextResponse } from 'next/server';
 import { getGoogleSheetsClient, SPREADSHEET_ID, mirrorHabitToSheets } from '@/lib/google-sheets';
 import { supabase, supabaseAdmin } from '@/lib/supabase';
 import { getCalendarDateString, parseSleepDuration } from '@/lib/date-utils';
 import { getOsSettings, isWakeTimeOnTime } from '@/lib/habit-automations';
+import { isMissingSchemaError } from '@/lib/health-reconciler';
 
 export const dynamic = 'force-dynamic';
 
@@ -116,16 +118,37 @@ export async function mirrorBiometricsToSheets(updatedRow: string[], targetDate:
   }
 }
 
+interface ExistingBiometricDbRow {
+  steps?: number | null;
+  hrv?: number | null;
+  sleep_duration?: string | null;
+  sleep_hours?: number | null;
+  rhr?: number | null;
+  bodyweight?: number | null;
+  wake_time?: string | null;
+  sleep_time?: string | null;
+  workout_calories?: number | null;
+  workout_duration?: number | null;
+  manual_overrides?: Record<string, boolean> | null;
+}
+
+interface ExistingHabitDbRow {
+  wake_up_on_time?: boolean | null;
+  gym_workout?: boolean | null;
+  journaling?: boolean | null;
+  anki?: boolean | null;
+}
+
 export async function processBiometricRecord(
   body: BiometricInput,
-  sb: ReturnType<typeof createSupabaseTypeHelper>,
+  sb: SupabaseClient | null,
   skipSheetsMirror = false
 ) {
   const targetDate = getCalendarDateString(body.date, body.timezone);
 
   // 1. Fetch existing biometrics row, latest valid bodyweight, and existing habits row in 1 parallel round-trip
-  let existingRecord: Record<string, any> | null = null;
-  let existingHabit: Record<string, any> | null = null;
+  let existingRecord: ExistingBiometricDbRow | null = null;
+  let existingHabit: ExistingHabitDbRow | null = null;
   let latestDbWeight = 175.2;
 
   if (sb) {
@@ -148,10 +171,11 @@ export async function processBiometricRecord(
     }
   }
 
-  // Incoming steps (cumulative within a day unless authoritative overwriteSteps is set)
+  // Incoming steps (explicit manual edits / overwriteSteps can replace an inflated total)
+  const isManualOverride = body.manualOverride === true;
   const incomingSteps = parseInt(String(body.steps ?? body.Steps ?? 0), 10) || 0;
   const finalSteps =
-    body.overwriteSteps && incomingSteps > 0
+    (body.overwriteSteps || (isManualOverride && body.steps !== undefined)) && incomingSteps > 0
       ? incomingSteps
       : Math.max(existingRecord?.steps || 0, incomingSteps);
 
@@ -303,14 +327,40 @@ export async function processBiometricRecord(
   const finalWake = wakeVal && wakeVal !== 'No data' ? wakeVal : (existingRecord?.wake_time || '');
   const finalSleepTime = sleepTimeVal && sleepTimeVal !== 'No data' ? sleepTimeVal : (existingRecord?.sleep_time || '');
 
-  // Workouts (strictly cumulative)
+  // Workouts (allow manual overrides to correct inflated totals)
   const incomingCal = parseFloat(String(body.workoutCalories ?? body.workout_calories ?? 0)) || 0;
   const incomingDur = parseFloat(String(body.workoutDuration ?? body.workout_duration ?? 0)) || 0;
-  const finalCal = Math.max(existingRecord?.workout_calories || 0, incomingCal);
-  const finalDur = Math.max(existingRecord?.workout_duration || 0, incomingDur);
+  const hasExplicitCal = body.workoutCalories !== undefined || body.workout_calories !== undefined;
+  const hasExplicitDur = body.workoutDuration !== undefined || body.workout_duration !== undefined;
+  const finalCal =
+    isManualOverride && hasExplicitCal && incomingCal > 0
+      ? incomingCal
+      : Math.max(existingRecord?.workout_calories || 0, incomingCal);
+  const finalDur =
+    isManualOverride && hasExplicitDur && incomingDur > 0
+      ? incomingDur
+      : Math.max(existingRecord?.workout_duration || 0, incomingDur);
+
+  // Track which fields were manually edited so automated 3-day reconciliations never clobber them
+  const nextOverrides: Record<string, boolean> = {
+    ...((existingRecord?.manual_overrides as Record<string, boolean> | undefined) || {}),
+  };
+  if (isManualOverride) {
+    if (body.steps !== undefined && incomingSteps > 0) nextOverrides.steps = true;
+    if (body.hrv !== undefined && incomingHrv > 0) nextOverrides.hrv = true;
+    if (body.rhr !== undefined && incomingRhr > 0) nextOverrides.rhr = true;
+    if (rawSleep !== undefined && incomingSleep > 0) nextOverrides.sleep = true;
+    if (rawWakeTime && wakeVal && wakeVal !== 'No data') nextOverrides.wake_time = true;
+    if (rawSleepTime && sleepTimeVal && sleepTimeVal !== 'No data') nextOverrides.sleep_time = true;
+    if (rawWeightInput !== undefined && incomingWeight > 50 && incomingWeight < 400) {
+      nextOverrides.bodyweight = true;
+    }
+    if (hasExplicitCal && incomingCal > 0) nextOverrides.workout_calories = true;
+    if (hasExplicitDur && incomingDur > 0) nextOverrides.workout_duration = true;
+  }
 
   const nowIso = new Date().toISOString();
-  const mergedRecord = {
+  const baseMergedRecord = {
     date: targetDate,
     steps: finalSteps,
     hrv: finalHrv,
@@ -324,6 +374,10 @@ export async function processBiometricRecord(
     workout_duration: finalDur,
     updated_at: nowIso,
   };
+  const mergedRecord = {
+    ...baseMergedRecord,
+    manual_overrides: nextOverrides,
+  };
 
   if (sb) {
     // Evaluate both habit automations using configurable os_settings (default: Wake <= 6:00 AM ET, Gym >= 20m or >= 150 kcal)
@@ -336,7 +390,34 @@ export async function processBiometricRecord(
     const needsWakeUpdate = autoWake && (!existingHabit || !existingHabit.wake_up_on_time);
 
     await Promise.all([
-      sb.from('biometrics').upsert(mergedRecord, { onConflict: 'date' }),
+      (async () => {
+        const { error: upErr } = await sb
+          .from('biometrics')
+          .upsert(mergedRecord, { onConflict: 'date' });
+        if (upErr && isMissingSchemaError(upErr)) {
+          await sb.from('biometrics').upsert(baseMergedRecord, { onConflict: 'date' });
+        }
+      })(),
+
+      // Also persist manual bodyweight to raw_daily_baselines when migrated
+      (async () => {
+        if (isManualOverride && incomingWeight > 50 && incomingWeight < 400) {
+          await sb
+            .from('raw_daily_baselines')
+            .upsert(
+              {
+                local_date: targetDate,
+                ingest_origin: 'manual',
+                source_device: 'manual',
+                metric_type: 'bodyweight_lbs',
+                value: Math.round(incomingWeight * 10) / 10,
+                metadata: { source_app: 'kevin_os_manual' },
+              },
+              { onConflict: 'local_date,metric_type,source_device,ingest_origin' }
+            )
+            .then(() => {}, () => {});
+        }
+      })(),
 
       (async () => {
         if (!needsGymUpdate && !needsWakeUpdate) return;
@@ -351,7 +432,8 @@ export async function processBiometricRecord(
 
         const { error: hErr } = await sb.from('habits').upsert(habitPayload, { onConflict: 'date' });
         if (hErr && hErr.code === '42703') {
-          const { anki: _omit, ...fallbackPayload } = habitPayload;
+          const fallbackPayload = { ...habitPayload };
+          delete fallbackPayload.anki;
           await sb.from('habits').upsert(fallbackPayload, { onConflict: 'date' });
         }
 
@@ -379,10 +461,6 @@ export async function processBiometricRecord(
   }
 
   return { mergedRecord, sheetsRow, targetDate };
-}
-
-function createSupabaseTypeHelper() {
-  return supabaseAdmin || supabase;
 }
 
 export async function POST(req: NextRequest) {

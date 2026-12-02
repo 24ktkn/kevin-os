@@ -1,15 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { supabase, supabaseAdmin } from '@/lib/supabase';
-import {
-  fetchGoogleHealthDailyRecords,
-  getGoogleHealthAccessTokenAsync,
-} from '@/lib/google-health';
-import {
-  mirrorBiometricsToSheets,
-  processBiometricRecord,
-} from '@/app/api/health/sync/route';
+import { getGoogleHealthAccessTokenAsync } from '@/lib/google-health';
+import { syncAndReconcileGoogleHealth } from '@/lib/health-reconciler';
+import { mirrorBiometricsToSheets } from '@/app/api/health/sync/route';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 async function handleGoogleHealthSync(req: NextRequest) {
   try {
@@ -27,48 +22,40 @@ async function handleGoogleHealthSync(req: NextRequest) {
       });
     }
 
-    const { records, diagnostics } = await fetchGoogleHealthDailyRecords(daysBack);
-    const sb = supabaseAdmin || supabase;
+    const result = await syncAndReconcileGoogleHealth(daysBack);
 
-    const syncedMetrics = [];
-    let lastProcessed: { sheetsRow: string[]; targetDate: string } | null = null;
-
-    for (const rec of records) {
-      const { mergedRecord, sheetsRow, targetDate } = await processBiometricRecord(
-        {
-          date: rec.date,
-          steps: rec.steps,
-          overwriteSteps: true,
-          rhr: rec.rhr,
-          hrv: rec.hrv,
-          weight: rec.weight,
-          sleep: rec.sleep,
-          sleepTime: rec.sleepTime,
-          wakeTime: rec.wakeTime,
-          workoutCalories: rec.workoutCalories,
-          workoutDuration: rec.workoutDuration,
-          timezone: 'America/New_York',
-        },
-        sb,
-        records.length > 1
-      );
-      syncedMetrics.push(mergedRecord);
-      lastProcessed = { sheetsRow, targetDate };
-    }
-
-    if (records.length > 1 && lastProcessed) {
-      mirrorBiometricsToSheets(lastProcessed.sheetsRow, lastProcessed.targetDate).catch(
-        () => {}
-      );
+    // Non-blocking Google Sheets mirror of the newest synced day
+    if (result.metrics.length > 0) {
+      const latest = result.metrics[result.metrics.length - 1];
+      const sheetsRow = [
+        latest.date,
+        String(latest.steps),
+        String(Math.round(latest.hrv)),
+        String(latest.sleep_hours.toFixed(1)),
+        String(Math.round(latest.rhr)),
+        String(latest.bodyweight.toFixed(1)),
+        latest.wake_time,
+        latest.sleep_time,
+        String(Math.round(latest.workout_calories)),
+        String(Math.round(latest.workout_duration)),
+      ];
+      mirrorBiometricsToSheets(sheetsRow, latest.date).catch(() => {});
     }
 
     return NextResponse.json({
       success: true,
       connected: true,
       daysBack,
-      syncedCount: syncedMetrics.length,
-      metrics: syncedMetrics,
-      diagnostics,
+      needsMigration: result.needsMigration,
+      syncedCount: result.syncedCount,
+      droppedEchoes: result.droppedEchoes,
+      rawIngested: result.rawIngested,
+      reconciled: result.reconciled,
+      bicepAudit: result.bicepAudit,
+      metrics: result.metrics,
+      workouts: result.workouts,
+      dataSourcesSeen: result.dataSourcesSeen,
+      diagnostics: result.diagnostics,
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);

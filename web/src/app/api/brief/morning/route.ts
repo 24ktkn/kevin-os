@@ -8,6 +8,7 @@ import { isMissingAnkiTableError, verifyAnkiBridgeRequest } from '@/lib/anki-uti
 import { GET as healthGet } from '@/app/api/health/route';
 import { GET as habitsGet } from '@/app/api/habits/route';
 import { GET as ankiStatsGet } from '@/app/api/anki/stats/route';
+import { syncAndReconcileGoogleHealth } from '@/lib/health-reconciler';
 import { MorningBriefPayload } from '@/types/digests';
 
 export const dynamic = 'force-dynamic';
@@ -111,6 +112,12 @@ async function buildMorningBrief(): Promise<MorningBriefPayload> {
   const todayStr = getTodayDateStr();
   const sb = supabaseAdmin || supabase;
   const settings = await getOsSettings();
+
+  // Run a rolling 3-day dual-device reconciliation before generating the brief
+  // so overnight Fitbit Air sleep/HRV and delayed Zepp syncs are always fresh.
+  await syncAndReconcileGoogleHealth(3).catch((err) => {
+    console.warn('Morning brief pre-sync health warning (non-fatal):', err);
+  });
 
   const [healthRes, habitsRes, ankiRes, classesToday, taperStatus, tasksRes] = await Promise.all([
     healthGet(new NextRequest('http://localhost/api/health'))

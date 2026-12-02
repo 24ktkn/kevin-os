@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import Link from 'next/link';
 import {
   HeartPulse,
   Moon,
@@ -10,23 +9,32 @@ import {
   Flame,
   TrendingUp,
   RefreshCw,
-  Clock,
-  ArrowRight,
-  Sparkles,
   Calendar,
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
   Scale,
   Zap,
   BarChart3,
   ListFilter,
-  ChevronDown,
   Sliders,
   X,
   Save,
+  Droplets,
+  Thermometer,
+  Watch,
+  ShieldCheck,
+  Navigation,
+  Cpu,
 } from 'lucide-react';
 import { AnalyticsSummary, DayMetricPoint, MonthRollup } from '../api/health/analytics/route';
 import { getTodayDateStr } from '@/lib/date-utils';
+import {
+  BicepCalibrationAudit,
+  CanonicalWorkoutRow,
+  formatActivityLabel,
+  formatDeviceLabel,
+} from '@/lib/health-types';
 import GoogleHealthConnectBanner from '@/components/health/GoogleHealthConnectBanner';
 
 type Timeframe = 'week' | 'month' | 'year';
@@ -36,6 +44,9 @@ export default function HealthTrackerPage() {
   const [summary, setSummary] = useState<AnalyticsSummary | null>(null);
   const [days, setDays] = useState<DayMetricPoint[]>([]);
   const [months, setMonths] = useState<MonthRollup[]>([]);
+  const [recentWorkouts, setRecentWorkouts] = useState<CanonicalWorkoutRow[]>([]);
+  const [bicepAudit, setBicepAudit] = useState<BicepCalibrationAudit | null>(null);
+  const [needsMigration, setNeedsMigration] = useState(false);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [activeMetricTab, setActiveMetricTab] = useState<'sleep' | 'cardio' | 'steps' | 'workout' | 'weight'>('sleep');
@@ -87,6 +98,7 @@ export default function HealthTrackerPage() {
       const payload: Record<string, unknown> = {
         date: editFormData.date,
         timezone: 'America/New_York',
+        manualOverride: true,
       };
       if (editFormData.sleep) payload.sleep = editFormData.sleep;
       if (editFormData.sleepTime) payload.sleepTime = editFormData.sleepTime;
@@ -122,6 +134,9 @@ export default function HealthTrackerPage() {
         setSummary(json.summary);
         setDays(json.days || []);
         setMonths(json.months || []);
+        setRecentWorkouts(json.recentWorkouts || []);
+        setBicepAudit(json.bicepAudit || null);
+        setNeedsMigration(Boolean(json.needsMigration));
       }
     } catch (err) {
       console.error('Failed to load health analytics:', err);
@@ -132,8 +147,11 @@ export default function HealthTrackerPage() {
   }, []);
 
   useEffect(() => {
-    setLoading(true);
-    fetchAnalytics(timeframe);
+    const t = setTimeout(() => {
+      setLoading(true);
+      void fetchAnalytics(timeframe);
+    }, 0);
+    return () => clearTimeout(t);
   }, [timeframe, fetchAnalytics]);
 
   // Background Google Health sync on mount & tab focus
@@ -281,6 +299,22 @@ export default function HealthTrackerPage() {
       {/* Google Health API v4 Connection & Auto-Sync Banner */}
       <GoogleHealthConnectBanner onSynced={() => fetchAnalytics(timeframe)} />
 
+      {/* One-time SQL Migration Hint (non-blocking; in-memory dedup is already active) */}
+      {needsMigration && (
+        <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+          <div className="flex items-start sm:items-center gap-2 text-amber-200">
+            <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
+            <span>
+              In-memory dual-device deduplication is active. Run{' '}
+              <code className="px-1.5 py-0.5 rounded bg-zinc-950/80 text-amber-300 font-mono">
+                web/supabase_migrations/add_dual_wearable_health_pipeline.sql
+              </code>{' '}
+              in Supabase once to unlock the immutable raw archive, 15-min bicep calibration audit, SpO2/sleep stages, and deduplicated workout ledger.
+            </span>
+          </div>
+        </div>
+      )}
+
       {loading ? (
         <div className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
@@ -425,7 +459,7 @@ export default function HealthTrackerPage() {
                 <span className="font-semibold uppercase tracking-wider text-[10px] flex items-center gap-1.5 text-amber-400">
                   <Flame className="h-3.5 w-3.5" /> Workout Output
                 </span>
-                <span className="text-[10px] text-zinc-500 font-mono">Apple Watch</span>
+                <span className="text-[10px] text-zinc-500 font-mono">Balance 2 + Air</span>
               </div>
               <div>
                 <div className="text-2xl font-black text-amber-400 flex items-baseline gap-1.5">
@@ -434,14 +468,125 @@ export default function HealthTrackerPage() {
                 </div>
                 <div className="text-[11px] text-zinc-400 mt-1 flex items-center gap-1">
                   <span>{summary.totalWorkoutHours} hrs active</span>
-                  <span className="text-zinc-500 font-mono">• {summary.activeWorkoutDays} sessions</span>
+                  <span className="text-zinc-500 font-mono">• {summary.activeWorkoutDays} active days</span>
                 </div>
               </div>
               <div className="w-full bg-zinc-800/80 h-1.5 rounded-full overflow-hidden">
                 <div
                   className="bg-gradient-to-r from-amber-500 to-orange-400 h-full rounded-full transition-all duration-500"
-                  style={{ width: `${Math.min(100, Math.round((summary.activeWorkoutDays / summary.totalDays) * 100))}%` }}
+                  style={{ width: `${Math.min(100, Math.round((summary.activeWorkoutDays / Math.max(1, summary.totalDays)) * 100))}%` }}
                 />
+              </div>
+            </div>
+          </section>
+
+          {/* SECTION 1B: DUAL-DEVICE RECOVERY & SENSOR AUDIT STRIP */}
+          <section className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+            {/* Sleep Stages & Efficiency */}
+            <div className="p-3.5 rounded-2xl bg-[#121219] border border-zinc-800/80 flex flex-col justify-between space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-300 flex items-center gap-1">
+                  <Moon className="h-3 w-3" /> Sleep Stages
+                </span>
+                <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
+                  Fitbit Air
+                </span>
+              </div>
+              <div className="text-sm font-black text-white font-mono">
+                {summary.avgDeepSleepMins != null || summary.avgRemSleepMins != null
+                  ? `Deep ${summary.avgDeepSleepMins ?? '—'}m · REM ${summary.avgRemSleepMins ?? '—'}m`
+                  : 'Awaiting sync'}
+              </div>
+              <div className="text-[10px] text-zinc-400 font-mono">
+                {summary.avgSleepEfficiency != null
+                  ? `Efficiency: ${summary.avgSleepEfficiency}% avg`
+                  : 'Primary: Fitbit Air → Balance 2'}
+              </div>
+            </div>
+
+            {/* SpO2 Blood Oxygen */}
+            <div className="p-3.5 rounded-2xl bg-[#121219] border border-zinc-800/80 flex flex-col justify-between space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-cyan-300 flex items-center gap-1">
+                  <Droplets className="h-3 w-3" /> SpO2 Oxygen
+                </span>
+                <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
+                  Fitbit Air
+                </span>
+              </div>
+              <div className="text-lg font-black text-cyan-300 font-mono">
+                {summary.avgSpo2Pct != null ? `${summary.avgSpo2Pct}%` : '—'}
+              </div>
+              <div className="text-[10px] text-zinc-400">
+                {summary.avgSpo2Pct != null
+                  ? summary.avgSpo2Pct >= 95
+                    ? 'Healthy overnight saturation'
+                    : 'Watch overnight dip'
+                  : 'Nightly average SpO2'}
+              </div>
+            </div>
+
+            {/* Skin Temp Delta */}
+            <div className="p-3.5 rounded-2xl bg-[#121219] border border-zinc-800/80 flex flex-col justify-between space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-rose-300 flex items-center gap-1">
+                  <Thermometer className="h-3 w-3" /> Skin Temp Δ
+                </span>
+                <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
+                  Fitbit Air
+                </span>
+              </div>
+              <div className="text-lg font-black text-rose-300 font-mono">
+                {summary.latestSkinTempDeltaC != null
+                  ? `${summary.latestSkinTempDeltaC > 0 ? '+' : ''}${summary.latestSkinTempDeltaC.toFixed(1)}°C`
+                  : 'Calibrating'}
+              </div>
+              <div className="text-[10px] text-zinc-400">
+                {summary.latestSkinTempDeltaC != null
+                  ? 'Relative to 30-day baseline'
+                  : 'Unlocks after ~3 nights on Air'}
+              </div>
+            </div>
+
+            {/* Flights Climbed */}
+            <div className="p-3.5 rounded-2xl bg-[#121219] border border-zinc-800/80 flex flex-col justify-between space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300 flex items-center gap-1">
+                  <TrendingUp className="h-3 w-3" /> Flights Climbed
+                </span>
+                <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 border border-zinc-700">
+                  iPhone
+                </span>
+              </div>
+              <div className="text-lg font-black text-amber-300 font-mono">
+                {summary.avgFlightsClimbed != null ? `${summary.avgFlightsClimbed} / day` : '—'}
+              </div>
+              <div className="text-[10px] text-zinc-400">Barometer floors climbed</div>
+            </div>
+
+            {/* Bicep Calibration & Drift Audit */}
+            <div className="col-span-2 lg:col-span-1 p-3.5 rounded-2xl bg-[#121219] border border-zinc-800/80 flex flex-col justify-between space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-teal-300 flex items-center gap-1">
+                  <Cpu className="h-3 w-3" /> Bicep Audit
+                </span>
+                {summary.hrDriftAlertCount > 0 ? (
+                  <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                    {summary.hrDriftAlertCount} HR drift
+                  </span>
+                ) : (
+                  <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-teal-500/10 text-teal-300 border border-teal-500/20 flex items-center gap-0.5">
+                    <ShieldCheck className="h-2.5 w-2.5" /> Clean
+                  </span>
+                )}
+              </div>
+              <div className="text-lg font-black text-teal-300 font-mono">
+                {bicepAudit?.ratio != null ? `${bicepAudit.ratio.toFixed(2)}×` : 'Learning'}
+              </div>
+              <div className="text-[10px] text-zinc-400 font-mono">
+                {bicepAudit
+                  ? `${bicepAudit.calibrationBuckets} cal · ${bicepAudit.amazfitPrimaryBuckets} B2 / ${bicepAudit.fitbitFallbackBuckets} Air`
+                  : '15-min bucket overlap audit'}
               </div>
             </div>
           </section>
@@ -958,6 +1103,119 @@ export default function HealthTrackerPage() {
             </section>
           )}
 
+          {/* SECTION 3B: DEDUPLICATED WEARABLE WORKOUTS (BALANCE 2 + FITBIT AIR) */}
+          {recentWorkouts.length > 0 && (
+            <section className="p-6 rounded-2xl bg-[#121218] border border-zinc-800/90 shadow-xl space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-base font-bold text-white flex items-center gap-2">
+                    <Watch className="h-4 w-4 text-amber-400" /> Deduplicated Wearable Workouts
+                  </h3>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Overlapping sessions (≥30% overlap) automatically prioritize Balance 2 over Fitbit Air &amp; Hevy while preserving watch-off hockey/soccer games.
+                  </p>
+                </div>
+                <span className="text-xs font-mono text-zinc-500">
+                  {recentWorkouts.length} canonical session{recentWorkouts.length === 1 ? '' : 's'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {recentWorkouts.slice(0, 12).map((w) => {
+                  const durMins = Math.max(1, Math.round((w.duration_sec || 0) / 60));
+                  const startLabel = (() => {
+                    try {
+                      return new Date(w.start_time).toLocaleTimeString('en-US', {
+                        hour: 'numeric',
+                        minute: '2-digit',
+                        hour12: true,
+                        timeZone: 'America/New_York',
+                      });
+                    } catch {
+                      return '';
+                    }
+                  })();
+                  const sourceBadgeStyle =
+                    w.primary_source === 'amazfit_balance_2'
+                      ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
+                      : w.primary_source === 'fitbit_air'
+                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                        : 'bg-zinc-800 text-zinc-300 border-zinc-700';
+
+                  return (
+                    <div
+                      key={w.canonical_key}
+                      className={`p-3.5 rounded-xl bg-[#171721] border transition space-y-2 ${
+                        w.hr_drift_flag
+                          ? 'border-amber-500/50 shadow-md shadow-amber-500/5'
+                          : 'border-zinc-800/90 hover:border-zinc-700'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="text-sm font-bold text-white flex items-center gap-2">
+                            <span>{formatActivityLabel(w.activity_type, w.display_name)}</span>
+                            {w.has_gps && (
+                              <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-300 border border-blue-500/30 flex items-center gap-0.5">
+                                <Navigation className="h-2.5 w-2.5" /> GPS
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-zinc-400 font-mono">
+                            {w.local_date} {startLabel ? `• ${startLabel}` : ''}
+                          </div>
+                        </div>
+
+                        <span
+                          className={`text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full border shrink-0 ${sourceBadgeStyle}`}
+                        >
+                          {formatDeviceLabel(w.primary_source)}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
+                        <span className="text-zinc-200">{durMins} min</span>
+                        {w.active_kcal != null && w.active_kcal > 0 && (
+                          <span className="text-amber-400">{Math.round(w.active_kcal)} kcal</span>
+                        )}
+                        {w.avg_hr != null && w.avg_hr > 0 && (
+                          <span className="text-rose-400">
+                            ♥ {Math.round(w.avg_hr)} bpm
+                            {w.hr_source && w.hr_source !== w.primary_source && (
+                              <span className="text-[10px] text-zinc-400 ml-1">
+                                ({formatDeviceLabel(w.hr_source)})
+                              </span>
+                            )}
+                          </span>
+                        )}
+                        {w.distance_m != null && w.distance_m >= 100 && (
+                          <span className="text-cyan-300">
+                            {(w.distance_m / 1000).toFixed(2)} km
+                          </span>
+                        )}
+                      </div>
+
+                      {(w.duplicate_sources?.length > 0 || w.hr_drift_flag) && (
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-zinc-800/70">
+                          {w.duplicate_sources?.length > 0 && (
+                            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-zinc-900 text-zinc-400 border border-zinc-800">
+                              Deduped: {w.duplicate_sources.map((s) => formatDeviceLabel(s)).join(', ')}
+                            </span>
+                          )}
+                          {w.hr_drift_flag && w.hr_drift_bpm != null && (
+                            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 flex items-center gap-1">
+                              <AlertTriangle className="h-3 w-3" /> HR Drift Δ{w.hr_drift_bpm} bpm (check BLE/strap)
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
           {/* SECTION 4: HISTORICAL DATA TABLE */}
           <section className="p-6 rounded-2xl bg-[#121218] border border-zinc-800/90 shadow-xl space-y-4">
             <div className="flex items-center justify-between">
@@ -966,7 +1224,7 @@ export default function HealthTrackerPage() {
                   <ListFilter className="h-4 w-4 text-cyan-400" /> Historical Biometric Ledger
                 </h3>
                 <p className="text-xs text-zinc-400 mt-0.5">
-                  Detailed day-by-day records collected from Apple Health for {summary.periodLabel}.
+                  Deduplicated day-by-day biometrics (Fitbit Air + Balance 2 + iPhone) for {summary.periodLabel}.
                 </p>
               </div>
               <span className="text-xs font-mono text-zinc-500">{days.length} total entries</span>
@@ -980,19 +1238,33 @@ export default function HealthTrackerPage() {
                     <th className="py-3 px-4">Sleep</th>
                     <th className="py-3 px-4">Resting HR</th>
                     <th className="py-3 px-4">HRV</th>
+                    <th className="py-3 px-4">SpO2</th>
                     <th className="py-3 px-4">Steps</th>
                     <th className="py-3 px-4">Workout</th>
                     <th className="py-3 px-4">Weight</th>
+                    <th className="py-3 px-4">Sources</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-800/60">
-                  {recentDaysTable.map((d) => (
+                  {recentDaysTable.map((d) => {
+                    const stepSources = Array.isArray(d.sourcesUsed?.steps)
+                      ? (d.sourcesUsed.steps as string[])
+                      : [];
+                    const recSource =
+                      (d.sourcesUsed?.sleep as string | undefined) ||
+                      (d.sourcesUsed?.hrv as string | undefined) ||
+                      (d.sourcesUsed?.rhr as string | undefined);
+                    const uniqueDevices = Array.from(
+                      new Set([...(recSource ? [recSource] : []), ...stepSources])
+                    );
+
+                    return (
                       <tr key={d.date} className="hover:bg-zinc-900/40 transition">
-                        <td className="py-2.5 px-4 font-mono font-medium text-white">
+                        <td className="py-2.5 px-4 font-mono font-medium text-white whitespace-nowrap">
                           {d.date}{' '}
                           <span className="text-[10px] text-zinc-500 font-normal">({d.weekday})</span>
                         </td>
-                        <td className="py-2.5 px-4">
+                        <td className="py-2.5 px-4 whitespace-nowrap">
                           <span
                             className={`font-mono font-bold ${
                               d.sleepHours >= 7 ? 'text-indigo-300' : d.sleepHours > 0 ? 'text-purple-400' : 'text-zinc-600'
@@ -1000,18 +1272,28 @@ export default function HealthTrackerPage() {
                           >
                             {d.sleepDuration}
                           </span>
+                          {d.deepSleepMins != null && d.remSleepMins != null && (
+                            <span className="block text-[9px] text-zinc-500 font-mono">
+                              D {Math.round(d.deepSleepMins)}m · R {Math.round(d.remSleepMins)}m
+                            </span>
+                          )}
                         </td>
-                        <td className="py-2.5 px-4">
+                        <td className="py-2.5 px-4 whitespace-nowrap">
                           <span className="font-mono font-bold text-rose-400">
                             {d.rhr > 0 ? `${d.rhr} bpm` : '—'}
                           </span>
                         </td>
-                        <td className="py-2.5 px-4">
+                        <td className="py-2.5 px-4 whitespace-nowrap">
                           <span className="font-mono font-bold text-cyan-400">
                             {d.hrv > 0 ? `${d.hrv} ms` : '—'}
                           </span>
                         </td>
-                        <td className="py-2.5 px-4">
+                        <td className="py-2.5 px-4 whitespace-nowrap">
+                          <span className="font-mono text-sky-300">
+                            {d.spo2Pct != null ? `${d.spo2Pct}%` : '—'}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-4 whitespace-nowrap">
                           <span
                             className={`font-mono font-bold ${
                               d.steps >= 10000 ? 'text-emerald-400' : 'text-zinc-300'
@@ -1020,16 +1302,43 @@ export default function HealthTrackerPage() {
                             {d.steps.toLocaleString()}
                           </span>
                         </td>
-                        <td className="py-2.5 px-4">
+                        <td className="py-2.5 px-4 whitespace-nowrap">
                           <span className="font-mono text-amber-400">
-                            {d.workoutCalories > 0 ? `${d.workoutCalories} cals` : '—'}
+                            {d.workoutCalories > 0
+                              ? `${d.workoutCalories} cals`
+                              : d.workoutDuration > 0
+                                ? `${d.workoutDuration}m`
+                                : '—'}
                           </span>
                         </td>
-                        <td className="py-2.5 px-4 font-mono text-zinc-400">
+                        <td className="py-2.5 px-4 font-mono text-zinc-400 whitespace-nowrap">
                           {d.bodyweight} lbs
                         </td>
+                        <td className="py-2.5 px-4">
+                          {uniqueDevices.length > 0 ? (
+                            <div className="flex flex-wrap gap-1">
+                              {uniqueDevices.map((dev) => (
+                                <span
+                                  key={dev}
+                                  className={`text-[9px] font-mono px-1.5 py-0.5 rounded border ${
+                                    dev === 'fitbit_air'
+                                      ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
+                                      : dev === 'amazfit_balance_2'
+                                        ? 'bg-cyan-500/10 text-cyan-300 border-cyan-500/25'
+                                        : 'bg-zinc-900 text-zinc-400 border-zinc-800'
+                                  }`}
+                                >
+                                  {formatDeviceLabel(dev)}
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="text-[10px] text-zinc-600 font-mono">—</span>
+                          )}
+                        </td>
                       </tr>
-                    ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1040,7 +1349,7 @@ export default function HealthTrackerPage() {
           <AlertCircle className="h-8 w-8 text-amber-400 mx-auto" />
           <h3 className="text-sm font-bold text-white">No Biometrics Recorded Yet</h3>
           <p className="text-xs text-zinc-400">
-            Ensure your Apple Health shortcut is active and syncing to Kevin-OS.
+            Connect Google Health API v4 above to sync your Fitbit Air &amp; Amazfit Balance 2 data.
           </p>
         </div>
       )}
