@@ -49,21 +49,14 @@ async function reportDesktopHeartbeat() {
 }
 
 function createTrayIcon() {
-  // Crisp minimal 16x16 cyan/indigo icon SVG encoded as data URL so zero missing asset issues
-  const svg = `
-    <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
-      <defs>
-        <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stop-color="#06b6d4"/>
-          <stop offset="100%" stop-color="#6366f1"/>
-        </linearGradient>
-      </defs>
-      <rect width="32" height="32" rx="8" fill="url(#g)"/>
-      <text x="16" y="22" font-family="Segoe UI, Arial" font-weight="bold" font-size="16" text-anchor="middle" fill="#ffffff">K</text>
-    </svg>
-  `.trim();
-  const dataUrl = `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`;
-  return nativeImage.createFromDataURL(dataUrl);
+  const trayPath = path.join(__dirname, 'tray-icon.png');
+  const img = nativeImage.createFromPath(trayPath);
+  if (!img.isEmpty()) return img;
+  return nativeImage.createFromPath(path.join(__dirname, 'icon.png')).resize({ width: 32, height: 32 });
+}
+
+function getAppIconPath() {
+  return path.join(__dirname, 'icon.png');
 }
 
 function refreshTrayMenu() {
@@ -127,13 +120,28 @@ function createMainWindow() {
     minWidth: 1024,
     minHeight: 700,
     backgroundColor: '#0A0A0D',
+    icon: getAppIconPath(),
     title: 'Kevin-OS · Schulich Med School Command Center',
+    show: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
     },
+  });
+
+  mainWindow.once('ready-to-show', () => {
+    mainWindow?.show();
+    mainWindow?.focus();
+  });
+
+  mainWindow.webContents.on('did-finish-load', () => {
+    console.log(`[Desktop] Window loaded: ${mainWindow?.webContents.getURL()}`);
+  });
+
+  mainWindow.webContents.on('did-fail-load', (_e, code, desc, url) => {
+    console.error(`[Desktop] Failed to load ${url} (${code}): ${desc}`);
   });
 
   mainWindow.on('close', (e) => {
@@ -214,8 +222,14 @@ if (!gotLock) {
   app.on('second-instance', () => showMainWindow('/school'));
 
   app.whenReady().then(async () => {
+    if (process.platform === 'win32') {
+      app.setAppUserModelId('com.kevinnguyen.kevinos.desktop');
+    }
     registerIpcHandlers();
-    tray = new Tray(createTrayIcon());
+    const trayImg = createTrayIcon();
+    console.log(`[Desktop] Tray icon loaded: ${trayImg.isEmpty() ? 'EMPTY' : 'OK'} (${trayImg.getSize().width}x${trayImg.getSize().height})`);
+    tray = new Tray(trayImg);
+    tray.on('click', () => showMainWindow('/school'));
     tray.on('double-click', () => showMainWindow('/school'));
     refreshTrayMenu();
 
