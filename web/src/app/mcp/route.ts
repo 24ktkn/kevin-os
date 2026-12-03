@@ -261,7 +261,9 @@ function createKevinOsMcpServer(): McpServer {
           .max(480)
           .optional()
           .describe('Duration in minutes (default: 60).'),
-        calendar: CALENDAR_ENUM.optional().describe('Calendar category (default: "School").'),
+        calendar: CALENDAR_ENUM.optional().describe(
+          'Calendar category (default: "School" for med school tasks; use "Kevin Nguyen" for personal events/meetings).'
+        ),
         autoFindEmptySlot: z
           .boolean()
           .optional()
@@ -269,7 +271,9 @@ function createKevinOsMcpServer(): McpServer {
         isStandaloneEvent: z
           .boolean()
           .optional()
-          .describe('Set true for a standalone calendar event (no Google Task checklist).'),
+          .describe(
+            'Set true for calendar events, meetings, appointments, or social plans (creates a clean Google Calendar event without a "[Task]" prefix or Google Task checklist). Leave false only for actionable todo/study tasks.'
+          ),
         skipCalendar: z
           .boolean()
           .optional()

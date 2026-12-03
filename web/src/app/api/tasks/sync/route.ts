@@ -1,9 +1,10 @@
 import { NextResponse } from 'next/server';
-import { tasks_v1 } from 'googleapis';
+import { calendar_v3, tasks_v1 } from 'googleapis';
 import { supabase, supabaseAdmin } from '@/lib/supabase';
 import {
   isEventPast,
   getTodayDateStr,
+  addDaysToDateStr,
   isTaskEventTitle,
   isCompletedCalendarTitle,
   stripTaskEventPrefix,
@@ -113,6 +114,40 @@ async function listAllGoogleTasks(tasksApi: tasks_v1.Tasks, listId: string) {
   return allItems;
 }
 
+async function listAllCalendarEvents(
+  calendarApi: calendar_v3.Calendar,
+  calendarId: string,
+  timeMin: string,
+  timeMax: string
+): Promise<calendar_v3.Schema$Event[]> {
+  const allEvents: calendar_v3.Schema$Event[] = [];
+  let pageToken: string | undefined;
+  let pages = 0;
+
+  do {
+    const res = await calendarApi.events.list({
+      calendarId,
+      timeMin,
+      timeMax,
+      singleEvents: true,
+      orderBy: 'startTime',
+      maxResults: 250,
+      ...(pageToken ? { pageToken } : {}),
+    });
+    if (res.data.items) allEvents.push(...res.data.items);
+    pageToken = res.data.nextPageToken || undefined;
+    pages++;
+  } while (pageToken && pages < 10);
+
+  return allEvents;
+}
+
+function getHttpStatusCode(err: unknown): number | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const e = err as { code?: number; status?: number; response?: { status?: number } };
+  return e.code ?? e.status ?? e.response?.status;
+}
+
 function resolveTaskCompletion(params: {
   existingEv?: PreCleanedEventRow;
   matchedTask?: PreCleanedTaskRow;
@@ -195,7 +230,9 @@ export async function GET() {
 
   const syncResults = {
     calendarEventsSynced: 0,
+    calendarEventsPruned: 0,
     tasksSynced: 0,
+    tasksPruned: 0,
     aiRolloverRescheduled: 0,
     errors: [] as string[],
   };
@@ -220,6 +257,7 @@ export async function GET() {
   const tasksByCalEventId = new Map<string, PreCleanedTaskRow>();
 
   const prefetchedTasklists = new Map<string, tasks_v1.Schema$Task[]>();
+  const fetchedTasklistsOk = new Set<string>();
   const gTaskById = new Map<string, IndexedGTask>();
   let indexedGTasks: IndexedGTask[] = [];
 
@@ -378,7 +416,9 @@ export async function GET() {
 
         gTaskById.clear();
         indexedGTasks = [];
-        for (const { calName, listId, items } of freshLists) {
+        fetchedTasklistsOk.clear();
+        for (const { calName, listId, items, ok } of freshLists) {
+          if (ok) fetchedTasklistsOk.add(calName);
           prefetchedTasklists.set(calName, items);
           for (const item of items) {
             if (!item.title) continue;
@@ -410,29 +450,32 @@ export async function GET() {
       const timeMin = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
       const timeMax = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString();
 
-      // Fetch all 4 calendars + Elentra timed classes for today in parallel
+      // Fetch all 4 calendars (paginated) + Elentra timed classes for today in parallel
       const [calendarResponses, elentraBusyToday] = await Promise.all([
         Promise.all(
           Object.entries(CALENDAR_MAP).map(async ([calName, calId]) => {
             try {
-              const res = await calendarApi.events.list({
-                calendarId: calId,
-                timeMin,
-                timeMax,
-                singleEvents: true,
-                orderBy: 'startTime',
-                maxResults: 150,
-              });
-              return { calName, calId, events: res.data.items || [] };
+              const events = await listAllCalendarEvents(calendarApi, calId, timeMin, timeMax);
+              return { calName, calId, events, ok: true };
             } catch (err: unknown) {
               const msg = err instanceof Error ? err.message : String(err);
               syncResults.errors.push(`Calendar ${calName}: ${msg}`);
-              return { calName, calId, events: [] };
+              return { calName, calId, events: [] as calendar_v3.Schema$Event[], ok: false };
             }
           })
         ),
         getElentraBusyBlocksForDate(todayStr),
       ]);
+
+      const fetchedCalendarsOk = new Set<string>();
+      const seenLiveCalendarEventIds = new Set<string>();
+      for (const { calName, events, ok } of calendarResponses) {
+        if (ok) fetchedCalendarsOk.add(calName);
+        for (const ev of events) {
+          if (ev.id) seenLiveCalendarEventIds.add(ev.id);
+          if (ev.recurringEventId) seenLiveCalendarEventIds.add(ev.recurringEventId);
+        }
+      }
 
       const duplicateEventIdsToDelete: string[] = [];
 
@@ -1139,6 +1182,163 @@ export async function GET() {
       if (sb && duplicateEventIdsToDelete.length > 0) {
         await sb.from('tasks').delete().in('id', duplicateEventIdsToDelete);
       }
+
+      // 1b. Prune Events deleted externally on Google Calendar (verified via events.get so moved-outside-window events are never falsely deleted)
+      if (sb && fetchedCalendarsOk.size > 0) {
+        const pruneWindowMin = addDaysToDateStr(todayStr, -6);
+        const pruneWindowMax = addDaysToDateStr(todayStr, 29);
+
+        const vanishedCandidates = allDbEvents.filter((ev) => {
+          if (!ev.calendar_event_id) return false;
+          if (!fetchedCalendarsOk.has(ev.calendar_name)) return false;
+          if (!ev.due_date || ev.due_date < pruneWindowMin || ev.due_date > pruneWindowMax) {
+            return false;
+          }
+          if (seenLiveCalendarEventIds.has(ev.calendar_event_id)) return false;
+          return true;
+        });
+
+        if (vanishedCandidates.length > 0) {
+          const confirmedDeletedEvents: PreCleanedEventRow[] = [];
+
+          await Promise.all(
+            vanishedCandidates.slice(0, 25).map(async (ev) => {
+              const evId = ev.calendar_event_id;
+              if (!evId) return;
+              const targetCalId = CALENDAR_MAP[ev.calendar_name];
+              if (!targetCalId) return;
+              const isVeryFreshRow = parseIsoMs(ev.updated_at) >= syncStartedAtMs - 10_000;
+
+              try {
+                const liveCheck = await calendarApi.events.get({
+                  calendarId: targetCalId,
+                  eventId: evId,
+                });
+                const liveEv = liveCheck.data;
+
+                if (!liveEv || liveEv.status === 'cancelled') {
+                  confirmedDeletedEvents.push(ev);
+                  return;
+                }
+
+                // Event still exists on Google Calendar (e.g. rescheduled beyond the +30d window):
+                // update its due_date/due_time instead of deleting it!
+                let newDateStr = '';
+                let newTimeStr = '';
+                let newDuration = ev.duration_mins;
+                if (liveEv.start?.dateTime) {
+                  const s = new Date(liveEv.start.dateTime);
+                  newDateStr = s.toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+                  newTimeStr = s.toLocaleTimeString('en-US', {
+                    hour: 'numeric',
+                    minute: '2-digit',
+                    hour12: true,
+                    timeZone: 'America/New_York',
+                  });
+                  if (liveEv.end?.dateTime) {
+                    newDuration = Math.max(
+                      5,
+                      Math.round((new Date(liveEv.end.dateTime).getTime() - s.getTime()) / 60000)
+                    );
+                  }
+                } else if (liveEv.start?.date) {
+                  newDateStr = liveEv.start.date;
+                }
+
+                if (
+                  newDateStr &&
+                  (newDateStr !== ev.due_date ||
+                    newTimeStr !== ev.due_time ||
+                    newDuration !== ev.duration_mins)
+                ) {
+                  const nowIso = new Date().toISOString();
+                  await sb
+                    .from('tasks')
+                    .update({
+                      due_date: newDateStr,
+                      due_time: newTimeStr,
+                      duration_mins: newDuration,
+                      updated_at: nowIso,
+                    })
+                    .eq('id', ev.id);
+                  ev.due_date = newDateStr;
+                  ev.due_time = newTimeStr;
+                  ev.duration_mins = newDuration;
+                }
+              } catch (getErr: unknown) {
+                const status = getHttpStatusCode(getErr);
+                if ((status === 404 || status === 410) && !isVeryFreshRow) {
+                  confirmedDeletedEvents.push(ev);
+                }
+                // Any transient 5xx/network error fails safe (does not delete)
+              }
+            })
+          );
+
+          if (confirmedDeletedEvents.length > 0) {
+            const deletedIds = confirmedDeletedEvents.map((e) => e.id);
+            const deletedIdSet = new Set(deletedIds);
+            await sb.from('tasks').delete().in('id', deletedIds);
+            syncResults.calendarEventsPruned += deletedIds.length;
+
+            // Remove pruned events from in-memory indexes so Google Tasks pass won't touch them
+            allDbEvents = allDbEvents.filter((e) => !deletedIdSet.has(e.id));
+
+            const nowIso = new Date().toISOString();
+            const unscheduleTaskIds: string[] = [];
+            const unscheduleSchoolUids: string[] = [];
+
+            for (const delEv of confirmedDeletedEvents) {
+              if (delEv.calendar_event_id) {
+                eventsByCalEventId.delete(delEv.calendar_event_id);
+                const linkedTask = tasksByCalEventId.get(delEv.calendar_event_id);
+                if (linkedTask) {
+                  tasksByCalEventId.delete(delEv.calendar_event_id);
+                  linkedTask.calendar_event_id = null;
+                  linkedTask.is_scheduled = false;
+                  linkedTask.due_time = '';
+                  unscheduleTaskIds.push(linkedTask.id);
+                }
+              }
+              if (isTaskEventTitle(delEv.title) && delEv.clean) {
+                for (const sc of allSchoolRows) {
+                  if (sc.is_scheduled && titlesMatchClean(sc.clean, delEv.clean)) {
+                    sc.is_scheduled = false;
+                    sc.scheduled_date = null;
+                    sc.scheduled_time = null;
+                    unscheduleSchoolUids.push(sc.uid);
+                  }
+                }
+              }
+            }
+
+            await Promise.all([
+              unscheduleTaskIds.length > 0
+                ? sb
+                    .from('tasks')
+                    .update({
+                      calendar_event_id: null,
+                      is_scheduled: false,
+                      due_time: '',
+                      updated_at: nowIso,
+                    })
+                    .in('id', unscheduleTaskIds)
+                : Promise.resolve(),
+              unscheduleSchoolUids.length > 0
+                ? sb
+                    .from('school_items')
+                    .update({
+                      is_scheduled: false,
+                      scheduled_date: null,
+                      scheduled_time: null,
+                      updated_at: nowIso,
+                    })
+                    .in('uid', unscheduleSchoolUids)
+                : Promise.resolve(),
+            ]);
+          }
+        }
+      }
     } else {
       syncResults.errors.push('Google Calendar credentials missing');
     }
@@ -1562,6 +1762,47 @@ export async function GET() {
             }
           } catch (backfillErr) {
             console.warn(`Failed to backfill Google Task for "${localTask.title}":`, backfillErr);
+          }
+        }
+      }
+
+      // 2c. Prune incomplete Tasks deleted externally in Google Tasks (verified via tasks.get)
+      if (sb && fetchedTasklistsOk.size > 0) {
+        const vanishedTaskCandidates = allDbTasks.filter((t) => {
+          if (t.is_completed) return false; // Never prune completed task history
+          if (!t.google_task_id) return false;
+          if (!fetchedTasklistsOk.has(t.calendar_name)) return false;
+          if (gTaskById.has(t.google_task_id)) return false;
+          if (parseIsoMs(t.updated_at) >= syncStartedAtMs - 10_000) return false;
+          return true;
+        });
+
+        if (vanishedTaskCandidates.length > 0) {
+          const confirmedDeletedTaskIds: string[] = [];
+
+          await Promise.all(
+            vanishedTaskCandidates.slice(0, 20).map(async (tk) => {
+              const gId = tk.google_task_id;
+              if (!gId) return;
+              const listId = TASKLIST_MAP[tk.calendar_name];
+              if (!listId) return;
+              try {
+                const checkRes = await tasksApi.tasks.get({ tasklist: listId, task: gId });
+                if (!checkRes.data || checkRes.data.deleted) {
+                  confirmedDeletedTaskIds.push(tk.id);
+                }
+              } catch (gtErr: unknown) {
+                const status = getHttpStatusCode(gtErr);
+                if (status === 404 || status === 410) {
+                  confirmedDeletedTaskIds.push(tk.id);
+                }
+              }
+            })
+          );
+
+          if (confirmedDeletedTaskIds.length > 0) {
+            await sb.from('tasks').delete().in('id', confirmedDeletedTaskIds);
+            syncResults.tasksPruned += confirmedDeletedTaskIds.length;
           }
         }
       }
