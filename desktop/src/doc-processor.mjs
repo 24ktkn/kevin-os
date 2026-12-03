@@ -3,7 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import JSZip from 'jszip';
 import mammoth from 'mammoth';
-import { KEVIN_OS_URL } from './config.mjs';
+import { KEVIN_OS_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_URL } from './config.mjs';
+import { createDirectSupabaseClient } from './supabase-direct.mjs';
+
+const directSb = createDirectSupabaseClient({
+  supabaseUrl: SUPABASE_URL,
+  serviceRoleKey: SUPABASE_SERVICE_ROLE_KEY,
+});
 
 const SUPPORTED_EXTS = new Set(['.pdf', '.pptx', '.docx', '.srt', '.vtt', '.txt']);
 
@@ -199,6 +205,28 @@ export async function ingestLocalStudyFile(filePath, options = {}) {
     options.sessionTitle ||
     cleanFileName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
 
+  // Offload rendered slide JPEGs directly to Supabase Storage so Vercel Fast Origin Transfer
+  // never pays to proxy multi-megabyte base64 slide payloads!
+  const trimmedSlides = slides.slice(0, 80);
+  if (directSb && trimmedSlides.some((s) => s.imageBase64)) {
+    const prefix = `${options.blockId || 'general'}/${sha256.slice(0, 12)}`;
+    for (let i = 0; i < trimmedSlides.length; i += 1) {
+      const sl = trimmedSlides[i];
+      if (!sl.imageBase64) continue;
+      const slideNum = sl.slideNumber || i + 1;
+      const storagePath = `${prefix}/slide-${String(slideNum).padStart(3, '0')}.jpg`;
+      try {
+        const publicUrl = await directSb.uploadSlideJpegDirect(storagePath, sl.imageBase64);
+        if (publicUrl) {
+          sl.imageUrl = publicUrl;
+          delete sl.imageBase64;
+        }
+      } catch {
+        // fallback: keep base64 if direct storage upload fails
+      }
+    }
+  }
+
   const res = await fetch(`${KEVIN_OS_URL}/api/school/materials`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -216,7 +244,7 @@ export async function ingestLocalStudyFile(filePath, options = {}) {
       raw_srt: rawSrt || undefined,
       panopto_url: options.panoptoUrl || undefined,
       panopto_delivery_id: options.panoptoDeliveryId || undefined,
-      slides: slides.slice(0, 80),
+      slides: trimmedSlides,
       runVisionOcrOnDiagrams: Boolean(options.runVisionOcrOnDiagrams),
       indexToVault: true,
     }),

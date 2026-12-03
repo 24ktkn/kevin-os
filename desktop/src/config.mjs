@@ -56,8 +56,10 @@ export const ELENTRA_BASE_URL = getConfig('ELENTRA_BASE_URL', 'https://elentra.s
 export const PANOPTO_HOST_HINT = getConfig('PANOPTO_HOST_HINT', 'uwo.ca.panopto.com');
 export const ANKICONNECT_URL = getConfig('ANKICONNECT_URL', 'http://127.0.0.1:8765');
 export const DEVICE_ID = `${os.hostname()}-${process.platform}-desktop`;
-export const BRIDGE_VERSION = '2.0.0-desktop';
+export const BRIDGE_VERSION = '2.1.0-desktop-direct';
 export const TIMEZONE = 'America/New_York';
+export const SUPABASE_URL = (getConfig('NEXT_PUBLIC_SUPABASE_URL') || getConfig('SUPABASE_URL')).replace(/\/+$/, '');
+export const SUPABASE_SERVICE_ROLE_KEY = getConfig('SUPABASE_SERVICE_ROLE_KEY');
 
 export function computeBridgeToken() {
   const explicit = getConfig('ANKI_BRIDGE_SECRET').trim();

@@ -252,29 +252,39 @@ export async function POST(req: NextRequest) {
       const rawText = (sl.text || '').trim();
       const needsVisionOcr =
         Boolean(body.runVisionOcrOnDiagrams) &&
-        Boolean(sl.imageBase64) &&
+        Boolean(sl.imageBase64 || imageUrl) &&
         (sl.isDiagram || rawText.length < 120) &&
         i < 12; // Guard per-request latency
 
-      if (needsVisionOcr && sl.imageBase64) {
+      if (needsVisionOcr) {
         try {
-          const cleanB64 = sl.imageBase64.replace(/^data:[^;]+;base64,/, '');
-          const ocrRes = await runGeminiInteraction({
-            tier: 'ocr',
-            input: [
-              {
-                type: 'text',
-                text: 'Extract all medical labels, table values, arrows, diagram annotations, highlighted text, and clinical findings from this lecture slide concisely as plain text.',
-              },
-              {
-                type: 'image',
-                data: cleanB64,
-                mime_type: 'image/jpeg',
-              },
-            ],
-            temperature: 0.1,
-          });
-          ocrText = ocrRes.text.trim();
+          let cleanB64 = sl.imageBase64
+            ? sl.imageBase64.replace(/^data:[^;]+;base64,/, '')
+            : '';
+          if (!cleanB64 && imageUrl) {
+            const imgRes = await fetch(imageUrl);
+            if (imgRes.ok) {
+              cleanB64 = Buffer.from(await imgRes.arrayBuffer()).toString('base64');
+            }
+          }
+          if (cleanB64) {
+            const ocrRes = await runGeminiInteraction({
+              tier: 'ocr',
+              input: [
+                {
+                  type: 'text',
+                  text: 'Extract all medical labels, table values, arrows, diagram annotations, highlighted text, and clinical findings from this lecture slide concisely as plain text.',
+                },
+                {
+                  type: 'image',
+                  data: cleanB64,
+                  mime_type: 'image/jpeg',
+                },
+              ],
+              temperature: 0.1,
+            });
+            ocrText = ocrRes.text.trim();
+          }
         } catch {
           // Non-fatal OCR skip
         }

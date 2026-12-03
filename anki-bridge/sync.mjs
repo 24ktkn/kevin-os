@@ -15,15 +15,25 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  acquireSyncLease,
+  computeStatsFingerprint,
+  createDirectSupabaseClient,
+  diffCardsAgainstCache,
+  loadCardHashCache,
+  releaseSyncLease,
+  saveCardHashCache,
+} from './supabase-direct.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const ANKICONNECT_URL = process.env.ANKICONNECT_URL || 'http://127.0.0.1:8765';
-const POLL_INTERVAL_MS = 20_000;
-const FULL_CARD_SYNC_INTERVAL_MS = 3 * 60_000;
-const ANKIWEB_SYNC_INTERVAL_MS = 5 * 60_000;
-const BRIDGE_VERSION = '1.1.0';
+const POLL_INTERVAL_MS = 25_000;
+const HEARTBEAT_INTERVAL_MS = 3 * 60_000;
+const FULL_CARD_SYNC_INTERVAL_MS = 60 * 60_000; // 60 min incremental delta reconciliation (was 3 min full upload!)
+const ANKIWEB_SYNC_INTERVAL_MS = 10 * 60_000;
+const BRIDGE_VERSION = '2.0.0-direct';
 const DEVICE_ID = `${os.hostname()}-${process.platform}`;
 const TIMEZONE = 'America/New_York';
 
@@ -79,6 +89,10 @@ function computeBridgeToken() {
 }
 
 const BRIDGE_TOKEN = computeBridgeToken();
+const directSb = createDirectSupabaseClient({
+  supabaseUrl: getConfig('NEXT_PUBLIC_SUPABASE_URL') || getConfig('SUPABASE_URL'),
+  serviceRoleKey: getConfig('SUPABASE_SERVICE_ROLE_KEY'),
+});
 
 function log(msg) {
   const ts = new Date().toLocaleTimeString('en-US', { hour12: false });
@@ -735,10 +749,29 @@ async function executeQueuedAction(action) {
 
 let lastFullCardSyncMs = 0;
 let lastAnkiWebSyncMs = 0;
+let lastHeartbeatWriteMs = 0;
+let lastStatsFingerprint = '';
 let lastKnownCardCount = null;
 let ankiWasOffline = false;
+let yieldedToOtherProcess = false;
 
 async function runSyncCycle(forceFull = false) {
+  // 0. Cross-process single-writer lock (prevents double syncing if Kevin-OS Desktop is open)
+  const lease = acquireSyncLease('anki-bridge');
+  if (!lease.acquired) {
+    if (!yieldedToOtherProcess) {
+      log(
+        `Yielding to active ${lease.owner?.source || 'another'} worker (PID ${lease.owner?.pid}) — avoiding duplicate sync.`
+      );
+      yieldedToOtherProcess = true;
+    }
+    return;
+  }
+  if (yieldedToOtherProcess) {
+    log('Re-acquired Anki sync lease.');
+    yieldedToOtherProcess = false;
+  }
+
   // 1. Check AnkiConnect availability
   try {
     await ankiInvoke('version', {}, 4000);
@@ -756,7 +789,7 @@ async function runSyncCycle(forceFull = false) {
 
   const nowMs = Date.now();
 
-  // 2. Periodic official AnkiWeb sync (pulls iPhone AnkiMobile reviews down!)
+  // 2. Periodic official AnkiWeb sync (pulls iPhone AnkiMobile reviews down)
   let didAnkiWebSync = false;
   if (forceFull || nowMs - lastAnkiWebSyncMs >= ANKIWEB_SYNC_INTERVAL_MS) {
     try {
@@ -768,71 +801,141 @@ async function runSyncCycle(forceFull = false) {
     }
   }
 
-  // 2b. Fast card-count check (<30ms) so deleted decks/cards prune from Supabase within 20s instead of waiting 3m
+  // 2b. Fast card-count check (<30ms) so added/deleted cards sync immediately
   let cardCountChanged = false;
   try {
     const liveIds = await ankiInvoke('findCards', { query: 'deck:*' }, 10_000);
     if (Array.isArray(liveIds)) {
       if (lastKnownCardCount !== null && liveIds.length !== lastKnownCardCount) {
         cardCountChanged = true;
-        log(`Card count changed (${lastKnownCardCount} -> ${liveIds.length}) — triggering immediate mirror & deletion prune.`);
+        log(
+          `Card count changed (${lastKnownCardCount} -> ${liveIds.length}) — running incremental delta & deletion prune.`
+        );
       }
     }
   } catch {}
 
-  // 3. Collect stats (+ full card index every 3 min OR immediately when cards/decks were added/deleted)
-  const doFullCards =
+  // 3. Collect stats (+ incremental delta card check every 60 min OR when card count changed)
+  const doCardDeltaCheck =
     forceFull || cardCountChanged || nowMs - lastFullCardSyncMs >= FULL_CARD_SYNC_INTERVAL_MS;
-  const snapshot = await fetchDeckAndCollectionSnapshot(doFullCards);
+  const snapshot = await fetchDeckAndCollectionSnapshot(doCardDeltaCheck);
 
-  // 4. Push stats + historical heatmap days and pull pending cloud actions
-  let syncRes = await postToKevinOs({
-    bridgeVersion: BRIDGE_VERSION,
-    deviceId: DEVICE_ID,
-    ankiWebSynced: didAnkiWebSync,
-    stats: snapshot.stats,
-    ...(snapshot.historyDays ? { historyDays: snapshot.historyDays } : {}),
-  });
+  const statsFp = computeStatsFingerprint(snapshot.stats);
+  const statsChanged = statsFp !== lastStatsFingerprint;
+  const heartbeatDue = nowMs - lastHeartbeatWriteMs >= HEARTBEAT_INTERVAL_MS;
 
-  if (doFullCards && Array.isArray(snapshot.cards)) {
-    const CHUNK_SIZE = 400;
-    const allIds = snapshot.cards.map((c) => c.card_id);
-    let totalPruned = 0;
-    if (snapshot.cards.length === 0) {
-      const pRes = await postToKevinOs({
+  let habitAutoChecked = false;
+  let pending = [];
+
+  if (directSb) {
+    // === DIRECT-TO-SUPABASE PATH (0.00 BYTES ON VERCEL FAST DATA / FAST ORIGIN TRANSFER!) ===
+    if (statsChanged || doCardDeltaCheck) {
+      const statRes = await directSb.upsertDailyStats(snapshot.stats, snapshot.historyDays);
+      habitAutoChecked = Boolean(statRes.habitAutoChecked);
+      lastStatsFingerprint = statsFp;
+    }
+
+    if (doCardDeltaCheck && Array.isArray(snapshot.cards)) {
+      const cache = loadCardHashCache();
+      const { changedCards, deletedCardIds, nextHashes } = diffCardsAgainstCache(
+        snapshot.cards,
+        cache.hashes
+      );
+      const allLiveIds = snapshot.cards.map((c) => c.card_id);
+      const upsertedCount = await directSb.upsertChangedCards(changedCards);
+      const prunedCount = await directSb.pruneDeletedCards(
+        deletedCardIds,
+        allLiveIds,
+        !cache.bootstrapped || cardCountChanged || forceFull
+      );
+      saveCardHashCache(nextHashes);
+      lastKnownCardCount = snapshot.cards.length;
+      lastFullCardSyncMs = Date.now();
+      await directSb.updateSyncState({
         bridgeVersion: BRIDGE_VERSION,
-        deviceId: DEVICE_ID,
-        cards: [],
-        pruneExceptCardIds: [],
         fullSyncComplete: true,
+        ankiWebSynced: didAnkiWebSync,
       });
-      totalPruned = pRes.prunedCardsCount || 0;
-    } else {
-      for (let i = 0; i < snapshot.cards.length; i += CHUNK_SIZE) {
-        const slice = snapshot.cards.slice(i, i + CHUNK_SIZE);
-        const isLast = i + CHUNK_SIZE >= snapshot.cards.length;
-        const chunkRes = await postToKevinOs({
-          bridgeVersion: BRIDGE_VERSION,
-          deviceId: DEVICE_ID,
-          cards: slice,
-          ...(isLast ? { pruneExceptCardIds: allIds, fullSyncComplete: true } : {}),
-        });
-        if (isLast) totalPruned = chunkRes.prunedCardsCount || 0;
+      lastHeartbeatWriteMs = Date.now();
+      log(
+        `Direct Supabase delta sync (0 B Vercel): ${upsertedCount} changed / ${snapshot.cards.length} total cards${prunedCount > 0 ? `, pruned ${prunedCount}` : ''} | today=${snapshot.stats.reviews_today} rev, ${snapshot.stats.total_due_remaining} due${habitAutoChecked ? ' | Anki Habit AUTO-CHECKED ✅' : ''}`
+      );
+    } else if (statsChanged || heartbeatDue || didAnkiWebSync) {
+      await directSb.updateSyncState({
+        bridgeVersion: BRIDGE_VERSION,
+        fullSyncComplete: false,
+        ankiWebSynced: didAnkiWebSync,
+      });
+      lastHeartbeatWriteMs = Date.now();
+      if (statsChanged) {
+        log(
+          `Direct stats update (0 B Vercel): today=${snapshot.stats.reviews_today} rev, ${snapshot.stats.total_due_remaining} due${habitAutoChecked ? ' | Anki Habit AUTO-CHECKED ✅' : ''}`
+        );
       }
     }
-    lastKnownCardCount = snapshot.cards.length;
-    lastFullCardSyncMs = Date.now();
-    log(
-      `Full mirror synced: ${snapshot.cards.length} cards${totalPruned > 0 ? ` (pruned ${totalPruned} deleted)` : ''} | today=${snapshot.stats.reviews_today} rev, ${snapshot.stats.total_due_remaining} due, ${snapshot.stats.retention_pct}% ret${syncRes.habitAutoChecked ? ' | Anki Habit AUTO-CHECKED ✅' : ''}`
-    );
+
+    pending = await directSb.claimPendingActions(DEVICE_ID);
   } else {
-    log(
-      `Stats heartbeat: today=${snapshot.stats.reviews_today} rev, ${snapshot.stats.total_due_remaining} due remaining${syncRes.habitAutoChecked ? ' | Anki Habit AUTO-CHECKED ✅' : ''}`
-    );
+    // === FALLBACK VERCEL PATH (still delta-only & throttled if Supabase env not present) ===
+    let syncRes = { pendingActions: [], habitAutoChecked: false };
+    if (statsChanged || heartbeatDue || doCardDeltaCheck || didAnkiWebSync) {
+      syncRes = await postToKevinOs({
+        bridgeVersion: BRIDGE_VERSION,
+        deviceId: DEVICE_ID,
+        ankiWebSynced: didAnkiWebSync,
+        ...(statsChanged || doCardDeltaCheck ? { stats: snapshot.stats } : {}),
+        ...(snapshot.historyDays ? { historyDays: snapshot.historyDays } : {}),
+      });
+      habitAutoChecked = Boolean(syncRes.habitAutoChecked);
+      lastStatsFingerprint = statsFp;
+      lastHeartbeatWriteMs = Date.now();
+    }
+
+    if (doCardDeltaCheck && Array.isArray(snapshot.cards)) {
+      const cache = loadCardHashCache();
+      const { changedCards, deletedCardIds, nextHashes } = diffCardsAgainstCache(
+        snapshot.cards,
+        cache.hashes
+      );
+      const CHUNK_SIZE = 400;
+      const allIds = snapshot.cards.map((c) => c.card_id);
+      if (changedCards.length > 0 || deletedCardIds.length > 0 || !cache.bootstrapped) {
+        if (changedCards.length === 0) {
+          await postToKevinOs({
+            bridgeVersion: BRIDGE_VERSION,
+            deviceId: DEVICE_ID,
+            cards: [],
+            ...(deletedCardIds.length > 0 ? { pruneExceptCardIds: allIds } : {}),
+            fullSyncComplete: true,
+          });
+        } else {
+          for (let i = 0; i < changedCards.length; i += CHUNK_SIZE) {
+            const slice = changedCards.slice(i, i + CHUNK_SIZE);
+            const isLast = i + CHUNK_SIZE >= changedCards.length;
+            await postToKevinOs({
+              bridgeVersion: BRIDGE_VERSION,
+              deviceId: DEVICE_ID,
+              cards: slice,
+              ...(isLast && (deletedCardIds.length > 0 || !cache.bootstrapped)
+                ? { pruneExceptCardIds: allIds, fullSyncComplete: true }
+                : isLast
+                ? { fullSyncComplete: true }
+                : {}),
+            });
+          }
+        }
+      }
+      saveCardHashCache(nextHashes);
+      lastKnownCardCount = snapshot.cards.length;
+      lastFullCardSyncMs = Date.now();
+      log(
+        `Delta mirror synced: ${changedCards.length} changed / ${snapshot.cards.length} total cards`
+      );
+    }
+    pending = Array.isArray(syncRes.pendingActions) ? syncRes.pendingActions : [];
   }
 
   // 5. Execute any pending cloud actions from Gemini MCP or Kevin-OS /anki UI
-  const pending = Array.isArray(syncRes.pendingActions) ? syncRes.pendingActions : [];
   if (pending.length > 0) {
     log(`Applying ${pending.length} queued cloud action(s) to Anki...`);
     const results = [];
@@ -855,18 +958,40 @@ async function runSyncCycle(forceFull = false) {
       log(`Post-action AnkiWeb sync warning: ${err.message}`);
     }
 
-    // Refresh stats & report action statuses back to Kevin-OS
+    // Refresh stats & report action statuses back
     const postSnap = await fetchDeckAndCollectionSnapshot(false);
-    syncRes = await postToKevinOs({
-      bridgeVersion: BRIDGE_VERSION,
-      ankiWebSynced: true,
-      stats: postSnap.stats,
-      actionResults: results,
-    });
-    // Force full card refresh on next cycle to mirror newly added note IDs/card IDs cleanly
+    if (directSb) {
+      await directSb.reportActionResults(results);
+      await directSb.upsertDailyStats(postSnap.stats);
+      await directSb.updateSyncState({
+        bridgeVersion: BRIDGE_VERSION,
+        ankiWebSynced: true,
+      });
+      lastStatsFingerprint = computeStatsFingerprint(postSnap.stats);
+    } else {
+      await postToKevinOs({
+        bridgeVersion: BRIDGE_VERSION,
+        ankiWebSynced: true,
+        stats: postSnap.stats,
+        actionResults: results,
+      });
+    }
+    // Trigger incremental delta check on next cycle so newly created/edited cards mirror cleanly
     lastFullCardSyncMs = 0;
   }
 }
+
+process.on('SIGINT', () => {
+  releaseSyncLease();
+  process.exit(0);
+});
+process.on('SIGTERM', () => {
+  releaseSyncLease();
+  process.exit(0);
+});
+process.on('exit', () => {
+  releaseSyncLease();
+});
 
 async function main() {
   if (PRINT_TOKEN) {
@@ -874,11 +999,12 @@ async function main() {
     return;
   }
   log(`Starting Kevin-OS Anki Bridge v${BRIDGE_VERSION} (${DEVICE_ID})`);
-  log(`Target Kevin-OS: ${KEVIN_OS_URL}`);
+  log(`Sync Transport: ${directSb ? 'DIRECT Supabase REST (0 bytes Vercel Origin Transfer)' : KEVIN_OS_URL}`);
   log(`Local AnkiConnect: ${ANKICONNECT_URL}`);
 
   if (RUN_ONCE) {
     await runSyncCycle(true);
+    releaseSyncLease();
     return;
   }
 
