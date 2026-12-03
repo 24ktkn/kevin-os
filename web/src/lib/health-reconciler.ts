@@ -176,7 +176,28 @@ export function computeWorkoutOverlapRatio(
   return minDurMs > 0 ? overlapMs / minDurMs : 0;
 }
 
-function compareWorkoutRank(a: RawWorkoutInput, b: RawWorkoutInput): number {
+const OPTICAL_WEARABLE_DEVICES = new Set<HealthSourceDevice>([
+  'amazfit_balance_2',
+  'fitbit_air',
+  'apple_watch',
+]);
+
+function isShortWearableFragment(w: RawWorkoutInput, clusterMaxWearableDurSec: number): boolean {
+  if (!OPTICAL_WEARABLE_DEVICES.has(w.source_device)) return false;
+  return clusterMaxWearableDurSec >= 1200 && (w.duration_sec || 0) <= clusterMaxWearableDurSec / 2;
+}
+
+function compareWorkoutRank(
+  a: RawWorkoutInput,
+  b: RawWorkoutInput,
+  clusterMaxWearableDurSec: number
+): number {
+  // Never let a short wearable auto-walk fragment (e.g. 11m Walk on Balance 2)
+  // swallow a full overlapping sport session (e.g. 70m Table Tennis on Fitbit Air).
+  const aFrag = isShortWearableFragment(a, clusterMaxWearableDurSec) ? 1 : 0;
+  const bFrag = isShortWearableFragment(b, clusterMaxWearableDurSec) ? 1 : 0;
+  if (aFrag !== bFrag) return aFrag - bFrag;
+
   const rankOf = (dev: HealthSourceDevice) => {
     const idx = HEALTH_PRIORITY_CONFIG.workouts.indexOf(dev);
     return idx === -1 ? 99 : idx;
@@ -256,7 +277,16 @@ export function reconcileWorkoutsPure(
   const canonicalRows: CanonicalWorkoutRow[] = [];
 
   for (const cluster of clusterMap.values()) {
-    const ranked = [...cluster].sort(compareWorkoutRank);
+    const clusterMaxWearableDurSec = cluster.reduce(
+      (maxDur, w) =>
+        OPTICAL_WEARABLE_DEVICES.has(w.source_device)
+          ? Math.max(maxDur, w.duration_sec || 0)
+          : maxDur,
+      0
+    );
+    const ranked = [...cluster].sort((a, b) =>
+      compareWorkoutRank(a, b, clusterMaxWearableDurSec)
+    );
     const winner = ranked[0];
     const dupes = ranked.slice(1);
 
@@ -265,10 +295,16 @@ export function reconcileWorkoutsPure(
       continue;
     }
 
-    // Passive sensor audit: check avg HR divergence across distinct overlapping devices
+    // Passive sensor audit: check avg HR divergence across comparable-length overlapping wearables
+    // (excludes short auto-walk fragments so a 10m walk avg HR vs 70m sport avg HR doesn't false-alarm)
     const hrByDevice = new Map<string, number>();
     for (const c of ranked) {
-      if (c.avg_hr != null && c.avg_hr > 30 && !hrByDevice.has(c.source_device)) {
+      if (
+        c.avg_hr != null &&
+        c.avg_hr > 30 &&
+        !isShortWearableFragment(c, clusterMaxWearableDurSec) &&
+        !hrByDevice.has(c.source_device)
+      ) {
         hrByDevice.set(c.source_device, c.avg_hr);
       }
     }
