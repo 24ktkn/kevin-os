@@ -74,14 +74,28 @@ export async function GET() {
             const effectiveVol = isCardio ? 0 : weight === 0 ? 175.2 * reps : weight * reps;
             const muscleGroup = resolveMuscleGroup(exercise);
 
+            const rawSetType = String(r.set_type || 'working');
+            const setType =
+              rawSetType === 'warmup' || rawSetType === 'drop' || rawSetType === 'failure'
+                ? rawSetType
+                : 'working';
+            const rpeVal = r.rpe !== null && r.rpe !== undefined ? Number(r.rpe) : null;
+
             return {
               id: r.id || `${r.date}_${exercise}_${r.set_number}_${i}`,
+              sessionId: r.session_id ? String(r.session_id) : null,
               date: String(r.date).trim(),
               splitDay: r.split_day || 'General Training',
               exercise,
               setNumber: parseInt(String(r.set_number || '1'), 10) || 1,
+              setType,
               weightLbs: weight,
               reps,
+              rpe: rpeVal !== null && !Number.isNaN(rpeVal) ? rpeVal : null,
+              restSecs:
+                r.rest_secs !== null && r.rest_secs !== undefined ? Number(r.rest_secs) : null,
+              isPr: Boolean(r.is_pr),
+              notes: r.notes ? String(r.notes) : null,
               estimated1RM: parseFloat(String(r.estimated_1rm || '0')) || calculateEstimated1RM(weight, reps),
               timestamp: r.timestamp || '',
               durationMins: parseFloat(String(r.duration_mins || '0')) || 0,
@@ -223,13 +237,43 @@ export async function GET() {
       }
     }
 
+    // Optional enrichment from completed `workout_sessions` (wearable HR/kcal, avg RPE, PRs, AI debrief)
+    const sessionMetaById = new Map<string, Record<string, unknown>>();
+    const sessionMetaByDate = new Map<string, Record<string, unknown>>();
+    if (sb) {
+      try {
+        const { data: wsRows, error: wsErr } = await sb
+          .from('workout_sessions')
+          .select(
+            'id, date, title, split_day, avg_rpe, pr_count, readiness_score_at_start, wearable_snapshot, ai_debrief, notes'
+          )
+          .eq('status', 'completed')
+          .order('date', { ascending: false })
+          .limit(30);
+        if (!wsErr && wsRows) {
+          for (const ws of wsRows as Array<Record<string, unknown>>) {
+            if (ws.id) sessionMetaById.set(String(ws.id), ws);
+            const wsDate = String(ws.date || '').slice(0, 10);
+            if (wsDate && !sessionMetaByDate.has(wsDate)) {
+              sessionMetaByDate.set(wsDate, ws);
+            }
+          }
+        }
+      } catch {
+        // Table may not exist yet before migration runs — gracefully skip
+      }
+    }
+
     const totalWorkouts = sessionMap.size;
     let totalVolumeLbs = 0;
     let totalDurationMins = 0;
     const recentSessions: WorkoutSessionSummary[] = [];
 
     for (const [d, sets] of sessionMap.entries()) {
-      const volume = sets.reduce((sum, s) => sum + s.effectiveVolume, 0);
+      const volume = sets.reduce(
+        (sum, s) => sum + (s.setType === 'warmup' ? 0 : s.effectiveVolume),
+        0
+      );
       totalVolumeLbs += volume;
 
       const dur = sets[0]?.gymDurationMins || 60;
@@ -238,14 +282,55 @@ export async function GET() {
       const split = sets[0]?.splitDay || 'General Training';
       const exercises = Array.from(new Set(sets.map((s) => s.exercise)));
 
+      const linkedSessionId = sets.find((s) => s.sessionId)?.sessionId || undefined;
+      const meta =
+        (linkedSessionId ? sessionMetaById.get(linkedSessionId) : undefined) ||
+        sessionMetaByDate.get(d);
+
+      const rpeVals = sets
+        .map((s) => s.rpe)
+        .filter((r): r is number => typeof r === 'number' && !Number.isNaN(r) && r > 0);
+      const computedAvgRpe =
+        rpeVals.length > 0
+          ? Math.round((rpeVals.reduce((a, b) => a + b, 0) / rpeVals.length) * 10) / 10
+          : null;
+      const computedPrCount = sets.filter((s) => s.isPr).length;
+      const rawWearable = meta?.wearable_snapshot as Record<string, unknown> | undefined;
+      const wearable =
+        rawWearable && typeof rawWearable === 'object' && rawWearable.canonicalKey
+          ? (rawWearable as unknown as WorkoutSessionSummary['wearable'])
+          : null;
+      const rawDebrief = meta?.ai_debrief as Record<string, unknown> | undefined;
+      const aiDebrief =
+        rawDebrief && typeof rawDebrief === 'object' && rawDebrief.headline
+          ? (rawDebrief as unknown as WorkoutSessionSummary['aiDebrief'])
+          : null;
+
       recentSessions.push({
+        sessionId: linkedSessionId || (meta?.id ? String(meta.id) : undefined),
         date: d,
         splitDay: split,
+        title: meta?.title ? String(meta.title) : undefined,
         exerciseCount: exercises.length,
         setCount: sets.length,
         totalVolumeLbs: Math.round(volume),
         gymDurationMins: dur,
         exercises,
+        avgRpe:
+          meta?.avg_rpe !== null && meta?.avg_rpe !== undefined
+            ? Number(meta.avg_rpe)
+            : computedAvgRpe,
+        prCount:
+          meta?.pr_count !== null && meta?.pr_count !== undefined
+            ? Number(meta.pr_count)
+            : computedPrCount,
+        readinessScoreAtStart:
+          meta?.readiness_score_at_start !== null && meta?.readiness_score_at_start !== undefined
+            ? Number(meta.readiness_score_at_start)
+            : null,
+        wearable,
+        aiDebrief,
+        notes: meta?.notes ? String(meta.notes) : null,
       });
     }
 

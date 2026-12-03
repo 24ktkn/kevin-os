@@ -31,12 +31,14 @@ import {
   getSchoolSessionsAndMaterials,
   getWeakSpotsAndErrata,
   getWeeklyExecutiveReviewData,
+  getWorkoutTemplatesAndProgression,
   getWorkoutsData,
   logHabit,
   matchSuspendedAnkiCards,
   queryKevinOsTable,
   readEmail,
   rescheduleTask,
+  runWorkoutCoach,
   saveAssignmentDraft,
   saveJournalEntry,
   saveLectureNotebook,
@@ -474,6 +476,52 @@ function createKevinOsMcpServer(): McpServer {
     async (args) => {
       try {
         return jsonToolResult(await getWorkoutsData(args));
+      } catch (err) {
+        return jsonToolResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    }
+  );
+
+  // 11b. Workout Templates, Progression Targets & Recommended Split
+  server.registerTool(
+    'get_workout_templates',
+    {
+      title: 'Get Workout Routines & Progressive Overload Targets',
+      description:
+        'Returns Kevin’s Push/Pull/Legs workout templates, per-exercise RPE double-progression targets (weight/reps/rest/stall status), Fitbit Air readiness-calibrated recommended split for today, and pending 1-click AI coach routine proposals.',
+      inputSchema: {},
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async () => {
+      try {
+        return jsonToolResult(await getWorkoutTemplatesAndProgression());
+      } catch (err) {
+        return jsonToolResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    }
+  );
+
+  // 11c. AI Strength & Biometrics Coach
+  server.registerTool(
+    'run_workout_coach',
+    {
+      title: 'Run AI Strength & Biometrics Coach',
+      description:
+        'Runs Gemini strength coaching cross-referenced with Fitbit Air readiness (HRV/Sleep/RHR) and Amazfit Balance 2 / Fitbit Air workouts. Modes: pre_session (today’s split & auto-regulation cues), post_workout (session debrief by sessionId), or audit_routines (creates 1-click Apply routine improvement proposals).',
+      inputSchema: {
+        mode: z
+          .enum(['pre_session', 'post_workout', 'audit_routines'])
+          .describe('Coaching workflow mode.'),
+        sessionId: z
+          .string()
+          .optional()
+          .describe('Required only when mode is post_workout.'),
+      },
+      annotations: { readOnlyHint: false, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        return jsonToolResult(await runWorkoutCoach(args));
       } catch (err) {
         return jsonToolResult({ error: err instanceof Error ? err.message : String(err) }, true);
       }

@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import CommandPalette from '@/components/layout/CommandPalette';
 import GlobalGeminiAssistant from '@/components/layout/GlobalGeminiAssistant';
+import ActiveWorkoutPill from '@/components/workouts/ActiveWorkoutPill';
 
 interface NavItem {
   name: string;
@@ -280,6 +281,9 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
           </div>
         </div>
       )}
+
+      {/* Floating Active Live Workout Pill (when user checks another page mid-rest) */}
+      <ActiveWorkoutPill />
 
       {/* Floating Gemini Assistant Quick Button (Mobile & Desktop) */}
       {!assistantOpen && (

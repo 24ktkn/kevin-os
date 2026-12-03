@@ -41,6 +41,8 @@ import { GET as healthAnalyticsGet } from '@/app/api/health/analytics/route';
 import { GET as googleHealthSyncGet } from '@/app/api/health/google-sync/route';
 import { GET as habitsGet, POST as habitsPost } from '@/app/api/habits/route';
 import { GET as workoutsGet } from '@/app/api/workouts/route';
+import { GET as workoutTemplatesGet } from '@/app/api/workouts/templates/route';
+import { GET as workoutCoachGet, POST as workoutCoachPost } from '@/app/api/workouts/coach/route';
 import { GET as journalGet, POST as journalPost } from '@/app/api/journal/route';
 import { GET as mealsGet, POST as mealsPost } from '@/app/api/meals/route';
 import { GET as ankiStatsGet } from '@/app/api/anki/stats/route';
@@ -92,6 +94,10 @@ const KNOWN_SAFE_TABLES = [
   'canonical_workouts',
   'habits',
   'workout_logs',
+  'workout_templates',
+  'workout_template_exercises',
+  'workout_sessions',
+  'workout_coach_proposals',
   'journal_entries',
   'costco_meal_items',
   'location_log',
@@ -1256,6 +1262,36 @@ export async function getWorkoutsData(params: { includeExerciseLogs?: boolean } 
     return { ...data, recentLogs: data.recentLogs.slice(0, 15) };
   }
   return data;
+}
+
+/**
+ * 11b. Workout routine templates, daily readiness-calibrated split recommendation & progression targets.
+ */
+export async function getWorkoutTemplatesAndProgression() {
+  const [tplRes, coachRes] = await Promise.all([workoutTemplatesGet(), workoutCoachGet()]);
+  const [tplData, coachData] = await Promise.all([tplRes.json(), coachRes.json()]);
+  return {
+    ...tplData,
+    pendingCoachProposals: (coachData?.proposals || []).filter(
+      (p: { status?: string }) => p.status === 'pending'
+    ),
+  };
+}
+
+/**
+ * 11c. Run Gemini AI Strength & Biometrics Coach (pre-session brief, post-workout debrief, or routine audit).
+ */
+export async function runWorkoutCoach(params: {
+  mode: 'pre_session' | 'post_workout' | 'audit_routines';
+  sessionId?: string;
+}) {
+  const res = await workoutCoachPost(
+    makeInternalReq('/api/workouts/coach', 'POST', {
+      mode: params.mode,
+      sessionId: params.sessionId,
+    })
+  );
+  return await res.json();
 }
 
 /**

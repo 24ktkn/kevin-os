@@ -23,6 +23,11 @@
   ],
   "shortcuts": [
     {
+      "name": "Live Workout Tracker",
+      "short_name": "Workout",
+      "url": "/workouts"
+    },
+    {
       "name": "Anki Command Center",
       "short_name": "Anki",
       "url": "/anki"
