@@ -23,12 +23,12 @@ export interface InferredExerciseDefaults {
 
 const LOWER_BODY_MUSCLES = new Set(['Quads', 'Hamstrings & Glutes', 'Calves']);
 const LOWER_BODY_SPORT_REGEX =
-  /hockey|soccer|football|running|run|trail|cycling|bike|tennis|squash|basketball|pickleball/i;
-const CARDIO_EXERCISE_REGEX = /cardio|treadmill|run|walk|bike|cycle|elliptical|rower|stair/i;
-const PRIMARY_COMPOUND_REGEX =
-  /squat \(barbell\)|back squat|front squat|bench press|romanian deadlift|rdl|deadlift|bent over row \(barbell\)|barbell row|overhead press \(barbell\)|military press/i;
+  /hockey|soccer|football|running|run|trail|cycl|bike|tennis|squash|basketball|pickleball/i;
+const CARDIO_EXERCISE_REGEX = /cardio|treadmill|run|walk|bike|cycl|elliptical|rower|stair/i;
 const SECONDARY_COMPOUND_REGEX =
-  /incline bench|overhead press|shoulder press|bulgarian split squat|split squat|lunge|leg press|lat pulldown|chest press|seated row|cable row|hip thrust|dip/i;
+  /incline bench|overhead press|shoulder press|bulgarian split squat|split squat|lunge|leg press|lat pulldown|straight arm|chest press|seated row|cable row|hip thrust|dip/i;
+const PRIMARY_COMPOUND_REGEX =
+  /squat \(barbell\)|back squat|front squat|bench press \(barbell\)|bench press \(smith|romanian deadlift|rdl|deadlift|bent over row \(barbell\)|barbell row|military press/i;
 const BODYWEIGHT_REGEX = /pull up|chin up|push up|hanging knee raise|hanging leg raise|plank|dip/i;
 
 export function isCardioExercise(exerciseName: string): boolean {
@@ -71,11 +71,11 @@ export function resolveWorkoutMuscleGroup(exerciseName: string): string {
 }
 
 /**
- * Strength-optimal defaults for double progression & rest timing:
- * - Heavy primary compounds: 5-8 reps @ RPE 8, 180s rest, +5 lbs jump
- * - Secondary / DB compounds: 8-10 reps @ RPE 8, 120s rest, +5 lbs jump
+ * Strength + hypertrophy optimal defaults calibrated to double progression & rest timing:
+ * - Heavy primary compounds: 8-10 reps @ RPE 8, 150-180s rest, +5 lbs jump
+ * - Secondary / DB compounds: 8-12 reps @ RPE 8, 120s rest, +5 lbs jump
  * - Bodyweight strength: 6-12 reps @ RPE 8.5, 120s rest
- * - Isolations & core: 10-15 reps @ RPE 8.5, 75s rest, +2.5 lbs jump
+ * - Isolations & cables: 10-12 reps @ RPE 8.5, 75s rest, +2.5-5 lbs jump
  */
 export function inferStrengthDefaultsForExercise(exerciseName: string): InferredExerciseDefaults {
   const name = exerciseName.trim();
@@ -107,25 +107,13 @@ export function inferStrengthDefaultsForExercise(exerciseName: string): Inferred
     };
   }
 
-  if (PRIMARY_COMPOUND_REGEX.test(name)) {
-    return {
-      muscleGroup,
-      targetSets: 4,
-      repRangeMin: 5,
-      repRangeMax: 8,
-      targetRpe: 8.0,
-      defaultRestSecs: 180,
-      weightIncrementLbs: 5,
-      progressionStyle: 'double_progression',
-    };
-  }
-
+  // Check secondary compounds BEFORE primary so "Incline Bench Press (Dumbbell)" gets secondary defaults
   if (SECONDARY_COMPOUND_REGEX.test(name)) {
     return {
       muscleGroup,
       targetSets: 3,
       repRangeMin: 8,
-      repRangeMax: 10,
+      repRangeMax: 12,
       targetRpe: 8.0,
       defaultRestSecs: 120,
       weightIncrementLbs: 5,
@@ -133,14 +121,28 @@ export function inferStrengthDefaultsForExercise(exerciseName: string): Inferred
     };
   }
 
+  if (PRIMARY_COMPOUND_REGEX.test(name)) {
+    return {
+      muscleGroup,
+      targetSets: 4,
+      repRangeMin: 8,
+      repRangeMax: 10,
+      targetRpe: 8.0,
+      defaultRestSecs: 180,
+      weightIncrementLbs: 5,
+      progressionStyle: 'double_progression',
+    };
+  }
+
+  const isLightCableRaise = /lateral raise|rear delt|face pull/i.test(name);
   return {
     muscleGroup,
     targetSets: 3,
     repRangeMin: 10,
-    repRangeMax: 15,
+    repRangeMax: 12,
     targetRpe: 8.5,
     defaultRestSecs: 75,
-    weightIncrementLbs: 2.5,
+    weightIncrementLbs: isLightCableRaise ? 2.5 : 5,
     progressionStyle: 'double_progression',
   };
 }
@@ -216,6 +218,7 @@ export function computeExerciseProgression(input: ProgressionInput): ExercisePro
       lastReps: null,
       lastRpe: null,
       lastDate: null,
+      lastSessionSets: [],
       bestE1RM: 0,
       plateauSessions: 0,
       isStalled: false,
@@ -233,11 +236,21 @@ export function computeExerciseProgression(input: ProgressionInput): ExercisePro
     byDate.set(d, arr);
   }
 
-  const sessions: SessionAggregate[] = Array.from(byDate.entries())
-    .sort((a, b) => b[0].localeCompare(a[0]))
-    .map(([date, sets]) => {
+  const sortedDateEntries = Array.from(byDate.entries()).sort((a, b) => b[0].localeCompare(a[0]));
+  const latestRawSets = [...(sortedDateEntries[0]?.[1] || [])].sort(
+    (a, b) => a.setNumber - b.setNumber
+  );
+  const lastSessionSets = latestRawSets.map((s) => ({
+    setNumber: s.setNumber,
+    weightLbs: s.weightLbs,
+    reps: s.reps,
+    rpe: s.rpe ?? null,
+    setType: s.setType || ('working' as const),
+  }));
+
+  const sessions: SessionAggregate[] = sortedDateEntries.map(([date, sets]) => {
       const topWeight = Math.max(...sets.map((s) => s.weightLbs || 0));
-      // Use top-weight sets (within 10% of top weight) as true working sets so back-off sets don't hide strength readiness
+      // Top working sets (within 10% of top weight)
       const primarySets =
         topWeight > 0
           ? sets.filter((s) => s.weightLbs >= topWeight * 0.9)
@@ -271,6 +284,7 @@ export function computeExerciseProgression(input: ProgressionInput): ExercisePro
     });
 
   const latest = sessions[0];
+  const latestTotalSets = latestRawSets.length;
   const allTimeBestE1RM = Math.max(...sessions.map((s) => s.bestE1RM));
 
   // Count consecutive sessions without beating prior best e1RM
@@ -322,6 +336,7 @@ export function computeExerciseProgression(input: ProgressionInput): ExercisePro
       lastReps: latest.maxWorkingReps,
       lastRpe: latest.avgRpe,
       lastDate: latest.date,
+      lastSessionSets,
       bestE1RM: allTimeBestE1RM,
       plateauSessions,
       isStalled,
@@ -346,6 +361,7 @@ export function computeExerciseProgression(input: ProgressionInput): ExercisePro
         lastReps: latest.maxWorkingReps,
         lastRpe: latest.avgRpe,
         lastDate: latest.date,
+        lastSessionSets,
         bestE1RM: allTimeBestE1RM,
         plateauSessions,
         isStalled,
@@ -368,6 +384,7 @@ export function computeExerciseProgression(input: ProgressionInput): ExercisePro
       lastReps: latest.maxWorkingReps,
       lastRpe: latest.avgRpe,
       lastDate: latest.date,
+      lastSessionSets,
       bestE1RM: allTimeBestE1RM,
       plateauSessions,
       isStalled,
@@ -377,10 +394,16 @@ export function computeExerciseProgression(input: ProgressionInput): ExercisePro
   }
 
   // 3. RPE-Gated Double Progression for Weighted Lifts
-  const hitTopOfRange = latest.minWorkingReps >= repRangeMax;
+  // Require >= 2 working sets at top weight (when session had >= 2 sets) before bumping weight,
+  // so 1-top-set drop schemes (e.g. 25, 20, 20 or 10, 5, 5) first consolidate a 2nd set at top weight.
+  const hasMultipleTopSets = latestTotalSets < 2 || latest.workingSetCount >= 2;
+  const hitTopOfRange = latest.minWorkingReps >= repRangeMax && hasMultipleTopSets;
   const rpeReadyToProgress = latest.avgRpe === null || latest.avgRpe <= 8.5;
   const rpeWayTooEasy =
-    latest.avgRpe !== null && latest.avgRpe <= 6.5 && latest.minWorkingReps >= repRangeMin;
+    latest.avgRpe !== null &&
+    latest.avgRpe <= 6.5 &&
+    latest.minWorkingReps >= repRangeMin &&
+    hasMultipleTopSets;
   const rpeOvershot = latest.avgRpe !== null && latest.avgRpe >= 9.5;
 
   if ((hitTopOfRange && rpeReadyToProgress) || rpeWayTooEasy) {
@@ -388,7 +411,7 @@ export function computeExerciseProgression(input: ProgressionInput): ExercisePro
     const isPeak = readiness !== null && readiness >= 85;
     const reason = rpeWayTooEasy
       ? `Last session averaged RPE ${latest.avgRpe} (plenty in reserve) — jump +${increment} lbs to ${bumpedWeight} lbs × ${repRangeMin}.`
-      : `Cleared ${repRangeMax} reps across working sets${latest.avgRpe ? ` @ RPE ${latest.avgRpe}` : ''} — level up +${increment} lbs to ${bumpedWeight} lbs × ${repRangeMin}${isPeak ? ' (Peak readiness!)' : ''}.`;
+      : `Cleared ${repRangeMax} reps across ${latest.workingSetCount} top sets${latest.avgRpe ? ` @ RPE ${latest.avgRpe}` : ''} — level up top sets +${increment} lbs to ${bumpedWeight} lbs × ${repRangeMin}${isPeak ? ' (Peak readiness!)' : ''}.`;
 
     return {
       exerciseName: input.exerciseName,
@@ -403,6 +426,7 @@ export function computeExerciseProgression(input: ProgressionInput): ExercisePro
       lastReps: latest.maxWorkingReps,
       lastRpe: latest.avgRpe,
       lastDate: latest.date,
+      lastSessionSets,
       bestE1RM: allTimeBestE1RM,
       plateauSessions,
       isStalled,
@@ -425,11 +449,37 @@ export function computeExerciseProgression(input: ProgressionInput): ExercisePro
       lastReps: latest.maxWorkingReps,
       lastRpe: latest.avgRpe,
       lastDate: latest.date,
+      lastSessionSets,
       bestE1RM: allTimeBestE1RM,
       plateauSessions,
       isStalled,
       readinessAdjusted: false,
       reason: `Last session hit RPE ${latest.avgRpe} — consolidate ${latest.topWeightLbs} lbs × ${Math.max(repRangeMin, latest.minWorkingReps)} at RPE ${baseTargetRpe} before loading up.`,
+    };
+  }
+
+  // If only 1 set hit top weight (drop scheme like 25, 20, 20), recommend matching top weight on Set 2
+  if (!hasMultipleTopSets && latest.topWeightLbs > 0) {
+    const targetReps = Math.min(repRangeMax, Math.max(repRangeMin, latest.minWorkingReps));
+    return {
+      exerciseName: input.exerciseName,
+      muscleGroup,
+      action: 'maintain',
+      recommendedWeightLbs: latest.topWeightLbs,
+      recommendedReps: targetReps,
+      repRangeMin,
+      repRangeMax,
+      targetRpe: baseTargetRpe,
+      lastWeightLbs: latest.topWeightLbs,
+      lastReps: latest.maxWorkingReps,
+      lastRpe: latest.avgRpe,
+      lastDate: latest.date,
+      lastSessionSets,
+      bestE1RM: allTimeBestE1RM,
+      plateauSessions,
+      isStalled,
+      readinessAdjusted: false,
+      reason: `Only 1 set hit ${latest.topWeightLbs} lbs last time — aim to hold ${latest.topWeightLbs} lbs × ${targetReps} for 2 sets before jumping +${increment} lbs.`,
     };
   }
 
@@ -448,6 +498,7 @@ export function computeExerciseProgression(input: ProgressionInput): ExercisePro
     lastReps: latest.maxWorkingReps,
     lastRpe: latest.avgRpe,
     lastDate: latest.date,
+    lastSessionSets,
     bestE1RM: allTimeBestE1RM,
     plateauSessions,
     isStalled,

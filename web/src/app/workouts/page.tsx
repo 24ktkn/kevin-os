@@ -190,13 +190,14 @@ export default function WorkoutsPage() {
     return () => window.clearTimeout(id);
   }, [fetchAll]);
 
-  // Build pre-populated LiveExerciseBlocks from a WorkoutTemplate + double-progression targets
+  // Build pre-populated LiveExerciseBlocks from a WorkoutTemplate preserving exact per-set history
   const buildLiveExercisesFromTemplate = useCallback(
     (tpl: WorkoutTemplate): LiveExerciseBlock[] => {
       return tpl.exercises.map((ex, exIdx) => {
         const prog = progressionByExercise[ex.exerciseName.trim()] || null;
-        const seedWeight = prog?.recommendedWeightLbs ?? prog?.lastWeightLbs ?? 0;
-        const seedReps = prog?.recommendedReps ?? ex.repRangeMin;
+        const prevSets = prog?.lastSessionSets || [];
+        const fallbackWeight = prog?.lastWeightLbs ?? prog?.recommendedWeightLbs ?? 0;
+        const fallbackReps = prog?.lastReps ?? prog?.recommendedReps ?? ex.repRangeMin;
         const targetRpe = prog?.targetRpe ?? ex.targetRpe;
 
         return {
@@ -212,18 +213,21 @@ export default function WorkoutsPage() {
           progressionStyle: ex.progressionStyle,
           notes: ex.notes || '',
           progression: prog,
-          sets: Array.from({ length: ex.targetSets }, (_, i) => ({
-            id: `set_${Date.now()}_${exIdx}_${i}_${Math.random().toString(36).slice(2, 5)}`,
-            setNumber: i + 1,
-            setType: 'working',
-            weightLbs: seedWeight,
-            reps: seedReps,
-            rpe: null,
-            completed: false,
-            prevWeightLbs: prog?.lastWeightLbs ?? null,
-            prevReps: prog?.lastReps ?? null,
-            prevRpe: prog?.lastRpe ?? null,
-          })),
+          sets: Array.from({ length: ex.targetSets }, (_, i) => {
+            const lastSet = prevSets[i] || prevSets[prevSets.length - 1] || null;
+            return {
+              id: `set_${Date.now()}_${exIdx}_${i}_${Math.random().toString(36).slice(2, 5)}`,
+              setNumber: i + 1,
+              setType: lastSet?.setType || 'working',
+              weightLbs: lastSet ? lastSet.weightLbs : fallbackWeight,
+              reps: lastSet ? lastSet.reps : fallbackReps,
+              rpe: null,
+              completed: false,
+              prevWeightLbs: lastSet ? lastSet.weightLbs : prog?.lastWeightLbs ?? null,
+              prevReps: lastSet ? lastSet.reps : prog?.lastReps ?? null,
+              prevRpe: lastSet ? lastSet.rpe : prog?.lastRpe ?? null,
+            };
+          }),
         };
       });
     },
@@ -712,10 +716,31 @@ export default function WorkoutsPage() {
                         ))}
                       </div>
 
-                      {/* Exercise Preview with Live Progressive Overload Badges */}
+                      {/* Exercise Preview with Exact Last Sets + Progressive Overload Badge */}
                       <div className="space-y-1.5 pt-1">
                         {tpl.exercises.map((ex) => {
                           const prog = progressionByExercise[ex.exerciseName.trim()];
+                          const lastSets = prog?.lastSessionSets || [];
+                          const compactLastScheme = (() => {
+                            if (lastSets.length === 0) return null;
+                            const allSameReps = lastSets.every((s) => s.reps === lastSets[0].reps);
+                            const allBw = lastSets.every((s) => s.weightLbs === 0);
+                            if (allBw) {
+                              return `BW × ${lastSets.map((s) => s.reps).join('/')}`;
+                            }
+                            if (allSameReps) {
+                              const allSameWeight = lastSets.every(
+                                (s) => s.weightLbs === lastSets[0].weightLbs
+                              );
+                              return allSameWeight
+                                ? `${lastSets.length}×${lastSets[0].reps} @ ${lastSets[0].weightLbs} lbs`
+                                : `${lastSets.map((s) => s.weightLbs).join('/')} × ${lastSets[0].reps}`;
+                            }
+                            return lastSets
+                              .map((s) => `${s.weightLbs > 0 ? s.weightLbs : 'BW'}×${s.reps}`)
+                              .join(', ');
+                          })();
+
                           return (
                             <div
                               key={ex.id}
@@ -725,22 +750,29 @@ export default function WorkoutsPage() {
                                 <div className="font-semibold text-zinc-100 truncate">
                                   {ex.exerciseName}
                                 </div>
-                                <div className="text-[10px] text-zinc-500 flex items-center gap-1.5">
+                                <div className="text-[10px] text-zinc-500 flex items-center gap-1.5 flex-wrap">
                                   <span>
                                     {ex.targetSets}×{ex.repRangeMin}–{ex.repRangeMax}
                                   </span>
-                                  <span>·</span>
-                                  <span>RPE {ex.targetRpe}</span>
                                   <span>·</span>
                                   <span className="inline-flex items-center gap-0.5">
                                     <Timer className="h-2.5 w-2.5" />
                                     {formatDurationClock(ex.defaultRestSecs)}
                                   </span>
+                                  {compactLastScheme && (
+                                    <>
+                                      <span>·</span>
+                                      <span className="text-zinc-300 font-medium">
+                                        Last: {compactLastScheme}
+                                      </span>
+                                    </>
+                                  )}
                                 </div>
                               </div>
 
                               {prog && prog.action !== 'first_time' && (
                                 <span
+                                  title={prog.reason}
                                   className={`text-[10px] font-black px-2 py-0.5 rounded-lg shrink-0 ${
                                     prog.action === 'increase_weight'
                                       ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
@@ -749,6 +781,7 @@ export default function WorkoutsPage() {
                                       : 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
                                   }`}
                                 >
+                                  {prog.action === 'increase_weight' ? '↑ ' : ''}
                                   {prog.recommendedWeightLbs > 0
                                     ? `${prog.recommendedWeightLbs}×${prog.recommendedReps}`
                                     : `BW×${prog.recommendedReps}`}

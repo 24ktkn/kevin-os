@@ -129,6 +129,14 @@ export interface WorkoutTemplate {
   exercises: WorkoutTemplateExercise[];
 }
 
+export interface LastSessionSetSnapshot {
+  setNumber: number;
+  weightLbs: number;
+  reps: number;
+  rpe: number | null;
+  setType: SetType;
+}
+
 export interface ExerciseProgressionTarget {
   exerciseName: string;
   muscleGroup: string;
@@ -142,6 +150,7 @@ export interface ExerciseProgressionTarget {
   lastReps: number | null;
   lastRpe: number | null;
   lastDate: string | null;
+  lastSessionSets: LastSessionSetSnapshot[];
   bestE1RM: number;
   plateauSessions: number;
   isStalled: boolean;

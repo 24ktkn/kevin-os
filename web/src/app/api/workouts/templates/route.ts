@@ -181,6 +181,7 @@ export async function POST(req: NextRequest) {
 
   try {
     const body = (await req.json()) as {
+      action?: string;
       name?: string;
       splitDay?: string;
       targetMuscles?: string[];
@@ -189,6 +190,15 @@ export async function POST(req: NextRequest) {
       notes?: string;
       exercises?: IncomingExerciseInput[];
     };
+
+    if (body.action === 'sync_from_latest') {
+      const updatedCount = await seedWorkoutTemplatesFromHistory(sb, { replaceExisting: true });
+      return NextResponse.json({
+        success: true,
+        syncedTemplates: updatedCount,
+        message: `Synced ${updatedCount} routine template(s) from your latest workout sessions.`,
+      });
+    }
 
     const name = String(body.name || '').trim();
     if (!name) {

@@ -539,18 +539,28 @@ export default function LiveWorkoutRunner({
       ...draft,
       exercises: draft.exercises.map((ex) => {
         if (ex.id !== exId || !ex.progression) return ex;
+        const workingWeights = ex.sets
+          .filter((s) => s.setType !== 'warmup')
+          .map((s) => s.weightLbs || 0);
+        const maxSetWeight = workingWeights.length > 0 ? Math.max(...workingWeights) : 0;
+        const hasPyramidScheme =
+          maxSetWeight > 0 && workingWeights.some((w) => w > 0 && w < maxSetWeight * 0.9);
+
         return {
           ...ex,
           targetRpe: ex.progression.targetRpe,
-          sets: ex.sets.map((s) =>
-            s.completed || s.setType === 'warmup'
-              ? s
-              : {
-                  ...s,
-                  weightLbs: ex.progression!.recommendedWeightLbs,
-                  reps: ex.progression!.recommendedReps,
-                }
-          ),
+          sets: ex.sets.map((s) => {
+            if (s.completed || s.setType === 'warmup') return s;
+            // On pyramid / ramp schemes (e.g. 115, 135, 135, 115), only upgrade top working sets
+            if (hasPyramidScheme && s.weightLbs > 0 && s.weightLbs < maxSetWeight * 0.9) {
+              return s;
+            }
+            return {
+              ...s,
+              weightLbs: ex.progression!.recommendedWeightLbs,
+              reps: ex.progression!.recommendedReps,
+            };
+          }),
         };
       }),
     });
@@ -590,8 +600,10 @@ export default function LiveWorkoutRunner({
     const clean = exName.trim();
     const d = inferStrengthDefaultsForExercise(clean);
     const prog = progressionByExercise[clean] || null;
-    const seedWeight = prog?.recommendedWeightLbs ?? prog?.lastWeightLbs ?? 0;
-    const seedReps = prog?.recommendedReps ?? d.repRangeMin;
+    const prevSets = prog?.lastSessionSets || [];
+    const setCount = prevSets.length > 0 ? prevSets.length : d.targetSets;
+    const fallbackWeight = prog?.lastWeightLbs ?? prog?.recommendedWeightLbs ?? 0;
+    const fallbackReps = prog?.lastReps ?? prog?.recommendedReps ?? d.repRangeMin;
 
     return {
       id: `ex_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -605,18 +617,21 @@ export default function LiveWorkoutRunner({
       progressionStyle: d.progressionStyle,
       notes: '',
       progression: prog,
-      sets: Array.from({ length: d.targetSets }, (_, i) => ({
-        id: `set_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 5)}`,
-        setNumber: i + 1,
-        setType: 'working',
-        weightLbs: seedWeight,
-        reps: seedReps,
-        rpe: null,
-        completed: false,
-        prevWeightLbs: prog?.lastWeightLbs ?? null,
-        prevReps: prog?.lastReps ?? null,
-        prevRpe: prog?.lastRpe ?? null,
-      })),
+      sets: Array.from({ length: setCount }, (_, i) => {
+        const lastSet = prevSets[i] || prevSets[prevSets.length - 1] || null;
+        return {
+          id: `set_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 5)}`,
+          setNumber: i + 1,
+          setType: lastSet?.setType || 'working',
+          weightLbs: lastSet ? lastSet.weightLbs : fallbackWeight,
+          reps: lastSet ? lastSet.reps : fallbackReps,
+          rpe: null,
+          completed: false,
+          prevWeightLbs: lastSet ? lastSet.weightLbs : prog?.lastWeightLbs ?? null,
+          prevReps: lastSet ? lastSet.reps : prog?.lastReps ?? null,
+          prevRpe: lastSet ? lastSet.rpe : prog?.lastRpe ?? null,
+        };
+      }),
     };
   };
 
