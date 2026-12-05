@@ -146,13 +146,15 @@ export default function WeeklyPrepWizardModal({
         let gdocMode = false;
         for (const s of targets) {
           // Prefer Master Semester Google Doc when connected & initialized; fallback to internal notebook
+          // 2-Pass Smart Diff rule: Online Modules audit Anki on Pass 1; live lectures/DSSG/ISGL wait for Pass 2 red highlights!
+          const runPass1Anki = doAnkiAudit && s.category === 'module';
           const gRes = await fetch('/api/school/gdoc', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               action: 'write_session_notes',
               sessionId: s.id,
-              runAnkiAudit: doAnkiAudit,
+              runAnkiAudit: runPass1Anki,
               deckFilter: targetAnkiDeck,
             }),
           });

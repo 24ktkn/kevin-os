@@ -40,7 +40,13 @@ Use this skill whenever Kevin asks to **"plan my week"**, prepare upcoming Schul
 1. Confirm Kevin's target date range and **exact checked scope** (which sessions, whether to download/link materials, write Google Doc notes, draft DSSGs/ISGLs, audit Anki, generate Objective Checks, or timeblock Google Calendar).
 2. Download/organize that week's slides (`.pdf`/`.pptx`), DSSG/ISGL guides (`.docx`/`.pdf`), and Panopto captions (`.srt`) into `First Year\Principles of Medicine\<Block>\Week <N>\` and link them onto each session card in Kevin-OS.
 3. For large multi-lecture batches (4+ lectures), fan out across parallel `research` or `self` subagents so every lecture gets full slide-by-slide depth without context truncation.
-4. **Coupled Anki Audit (runs alongside every pre-written note):** While pre-writing each item's Google Doc section, simultaneously audit the matching in-house Schulich deck (`CLim`, `Daniel Li`, `Cadaver`) — fixing outdated numbers/typos, attaching cropped slide JPEGs, tagging removed/not-tested cards (`not_this_year` / `low_yield`) for Suspend-or-Delete, and drafting gap cards (prioritizing red-marked discussed-in-class concepts with tag `high_yield::discussed_in_class`) into Kevin-OS's 1-Click Approval Inbox.
+4. **2-Pass Smart Diff Anki Compiler (FSRS-Safe, Zero Duplicates):**
+   - **Pass 1 (Pre-Class — Online Modules `**`):** Because online module black text is all high-yield, audit the matching in-house Schulich deck (`CLim`, `Daniel Li`, `Cadaver`) right alongside pre-writing the Google Doc notes.
+   - **Pass 2 (Post-Edit — Live Lectures `++`, DSSGs `==`, ISGLs `^^`, or Annotated Modules):** Wait until AFTER Kevin attends class, edits his Google Doc, and highlights discussed content in **RED**. Then run a **4-Way Smart Diff** (`POST /api/anki/audit` with `mode: 'post_edit_red'`):
+     1. **Update & tag existing active cards in-place** (preserving `noteId` & `c1`/`c2` FSRS history + adding `high_yield::discussed_in_class`).
+     2. **Unsuspend** matching suspended in-house cards instead of creating duplicates.
+     3. **Create new atomic Cloze cards ONLY for genuine gaps** (duplicate-checked across the full deck).
+     4. **Flag non-discussed AI background / removed slide cards** as `low_yield` / `not_this_year` so Kevin chooses **Keep / Suspend / Delete** in Kevin-OS's 1-Click Approval Inbox.
 
 ## 4. Drafting DSSG, Case of the Week & ISGL Prep (Kevin's Exact Format)
 Always write directly into the Week subtab in black text:

@@ -10,6 +10,7 @@ import { parseGeminiJson, runGeminiInteraction } from '@/lib/gemini-client';
 import {
   AnkiCard,
   StagedCardEditDiff,
+  StagedCardMatchRef,
   StagedNewCardDraft,
   StagedOutdatedCardRef,
 } from '@/types/anki';
@@ -28,6 +29,10 @@ interface AuditAiOutput {
     slideNumber?: number;
     addTags?: string;
   }>;
+  unsuspend?: Array<{
+    noteId: number;
+    reason: string;
+  }>;
   outdated?: Array<{
     noteId: number;
     reason: string;
@@ -45,10 +50,11 @@ interface AuditAiOutput {
 
 /**
  * POST /api/anki/audit
- * Audits an existing in-house Schulich Anki deck (e.g. CLim, Daniel Li, Cadaver Lab)
- * against THIS year's lecture slides and Panopto exam signals, staging all proposed edits,
- * cropped slide JPEG attachments, outdated/not-tested suspend-or-delete candidates, and
- * missing high-yield gap cards into the 1-Click Approval Inbox (`anki_staged_proposals`).
+ * 2-Pass Smart Diff Schulich Anki Deck Auditor:
+ * - Pass 1 (`mode: 'pre_class'`): Audits an in-house Schulich deck (CLim, Daniel Li, Cadaver) against THIS YEAR's slides & Panopto signals.
+ * - Pass 2 (`mode: 'post_edit_red'`): Reconciles Kevin's edited Google Doc annotations & RED ("Actually Discussed in Class") highlights
+ *   against ALL existing cards (active + suspended) — preserving FSRS history by updating in-place, unsuspending matches,
+ *   staging gap-only new cards (duplicate-checked), and flagging non-discussed background cards as `low_yield` (Keep/Suspend/Delete in Approval Inbox).
  */
 export async function POST(req: NextRequest) {
   try {
@@ -58,23 +64,27 @@ export async function POST(req: NextRequest) {
     }
 
     const body = (await req.json().catch(() => ({}))) as {
+      mode?: 'pre_class' | 'post_edit_red';
       session_id?: string | null;
       session_title?: string;
       deckPrefix?: string;
       raw_slides_text?: string;
+      edited_notes_text?: string;
+      red_highlights?: string[];
       activeCap?: number;
       overrideModel?: string;
     };
 
+    const mode = body.mode || (body.red_highlights?.length ? 'post_edit_red' : 'pre_class');
     const deckPrefix = (body.deckPrefix || '').trim();
-    if (!deckPrefix && !body.session_id) {
+    if (!deckPrefix && !body.session_id && !body.red_highlights?.length && !body.edited_notes_text?.trim()) {
       return NextResponse.json(
         { success: false, error: 'Select a target Anki deck or Schulich session to audit.' },
         { status: 400 }
       );
     }
 
-    // 1. Load existing cards from the target Schulich deck
+    // 1. Load existing cards from the target Schulich deck (both active AND suspended!)
     const { data: deckCards, error: cErr } = await fetchAllAnkiCards<AnkiCard>(
       'card_id, note_id, deck_name, model_name, front_html, front_text, back_text, extra_text, tags, suspended',
       deckPrefix ? { deckPrefix } : {}
@@ -86,17 +96,25 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Failed to load Anki cards.' }, { status: 500 });
     }
 
-    // 2. Load this year's slides, slide thumbnails, and Panopto signals for the session
+    // 2. Load this year's slides, slide thumbnails, Panopto signals, edited Google Doc notes & RED highlights
     let sessionTitle = body.session_title || deckPrefix || 'Schulich Lecture';
     let slideTextBlock = (body.raw_slides_text || '').trim();
+    let editedNotesBlock = (body.edited_notes_text || '').trim();
+    let redHighlights: string[] = Array.isArray(body.red_highlights)
+      ? body.red_highlights.map((r) => String(r || '').trim()).filter(Boolean)
+      : [];
     const slideByNum = new Map<number, SlideAsset>();
     let panoptoSignals = '';
 
     if (body.session_id) {
       const [sessRes, matRes, nbRes] = await Promise.all([
-        sb.from('school_sessions').select('title, session_code').eq('id', body.session_id).maybeSingle(),
+        sb.from('school_sessions').select('title, session_code, category').eq('id', body.session_id).maybeSingle(),
         sb.from('school_materials').select('file_name, extracted_text, slides_json').eq('session_id', body.session_id),
-        sb.from('school_notebooks').select('ai_generated_json').eq('session_id', body.session_id).maybeSingle(),
+        sb
+          .from('school_notebooks')
+          .select('ai_generated_json, user_notes_markdown')
+          .eq('session_id', body.session_id)
+          .maybeSingle(),
       ]);
       if (sessRes.data?.title) sessionTitle = sessRes.data.title;
 
@@ -116,43 +134,151 @@ export async function POST(req: NextRequest) {
       }
       if (!slideTextBlock) slideTextBlock = textParts.join('\n\n');
 
-      const nbJson = nbRes.data?.ai_generated_json as { said_in_lecture?: Array<{ point: string; isNotTested?: boolean; timeStr?: string }> } | null;
+      if (!editedNotesBlock && nbRes.data?.user_notes_markdown) {
+        editedNotesBlock = String(nbRes.data.user_notes_markdown).trim();
+      }
+
+      const nbJson = nbRes.data?.ai_generated_json as {
+        said_in_lecture?: Array<{ point: string; isNotTested?: boolean; timeStr?: string }>;
+        discussed_in_class_red?: string[];
+      } | null;
+
       if (nbJson?.said_in_lecture?.length) {
         panoptoSignals = nbJson.said_in_lecture
           .map((s) => `- ${s.isNotTested ? '[NOT TESTED] ' : '[EXAM SIGNAL] '}${s.point} (${s.timeStr || ''})`)
           .join('\n');
       }
+      if (redHighlights.length === 0 && Array.isArray(nbJson?.discussed_in_class_red)) {
+        redHighlights = nbJson.discussed_in_class_red.map((r) => String(r || '').trim()).filter(Boolean);
+      }
     }
 
-    if (!slideTextBlock) {
+    if (!slideTextBlock && !editedNotesBlock && redHighlights.length === 0) {
       return NextResponse.json(
         {
           success: false,
-          error: 'No slide content found for this session. Ingest the lecture PDF via OneDrive/Desktop or paste slide text first.',
+          error:
+            'No slides, Google Doc notes, or red highlights found for this session yet. Upload slides or sync your Google Doc first.',
         },
         { status: 400 }
       );
     }
 
-    // Deduplicate existing cards by note_id (max 90 notes per audit call to keep precision razor sharp)
+    // Deduplicate existing cards by note_id & rank most relevant cards first when collection is large!
     const uniqueNotes = new Map<number, AnkiCard>();
     for (const c of deckCards) {
       if (!uniqueNotes.has(c.note_id)) uniqueNotes.set(c.note_id, c);
     }
-    const existingList = Array.from(uniqueNotes.values()).slice(0, 90);
+
+    const keywords = Array.from(
+      new Set(
+        `${sessionTitle} ${redHighlights.join(' ')} ${editedNotesBlock.slice(0, 1200)}`
+          .toLowerCase()
+          .replace(/[^a-z0-9\s]/g, ' ')
+          .split(/\s+/)
+          .filter((w) => w.length >= 4)
+      )
+    ).slice(0, 45);
+
+    const rankedNotes = Array.from(uniqueNotes.values())
+      .map((card) => {
+        const hay = `${card.front_text} ${card.extra_text} ${(card.tags || []).join(' ')}`.toLowerCase();
+        let score = 0;
+        for (const kw of keywords) {
+          if (hay.includes(kw)) score += 1;
+        }
+        return { card, score };
+      })
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 95)
+      .map((x) => x.card);
+
     const activeCap = Math.min(120, Math.max(20, body.activeCap || 65));
+    const isPostEdit = mode === 'post_edit_red';
 
     const existingPromptText =
-      existingList.length > 0
-        ? existingList
+      rankedNotes.length > 0
+        ? rankedNotes
             .map(
               (c) =>
-                `[noteId=${c.note_id} | ${c.suspended ? 'SUSPENDED' : 'ACTIVE'} | tags=${(c.tags || []).join(',')}]\nFRONT: ${c.front_text.slice(0, 320)}\nEXTRA: ${c.extra_text.slice(0, 220)}`
+                `[noteId=${c.note_id} | ${c.suspended ? 'SUSPENDED' : 'ACTIVE'} | deck=${c.deck_name} | tags=${(c.tags || []).join(',')}]\nFRONT: ${c.front_text.slice(0, 320)}\nEXTRA: ${c.extra_text.slice(0, 220)}`
             )
             .join('\n---\n')
-        : 'No existing cards in this deck yet — draft high-yield Cloze cards from scratch for this lecture.';
+        : 'No existing cards matched in this deck yet — draft high-yield Cloze cards cleanly from the source material.';
 
-    const prompt = `You are an expert Schulich Medicine Anki Deck Auditor comparing an existing in-house / upperclassman deck against THIS YEAR's lecture slides & Panopto exam signals.
+    const redSectionText =
+      redHighlights.length > 0
+        ? `🔥 RED-HIGHLIGHTED CONCEPTS (ACTUALLY DISCUSSED IN CLASS / DSSG / ISGL — PRIORITY #1 HIGH IMPORTANCE!):\n${redHighlights.map((r, i) => `${i + 1}. ${r}`).join('\n')}`
+        : '';
+
+    const prompt = isPostEdit
+      ? `You are Kevin Nguyen's Post-Edit Smart Diff Schulich Medicine Anki Compiler.
+Kevin just finished reviewing/annotating his Google Doc notes for this session and highlighted what was ACTUALLY DISCUSSED in class/DSSG/ISGL in RED.
+Your job is to perform a SMART DIFF against his existing Anki cards (both ACTIVE and SUSPENDED) — NEVER blindly duplicate or delete FSRS progress!
+
+SESSION: ${sessionTitle}
+TARGET DECK: ${deckPrefix || 'Schulich'}
+ACTIVE CARD BUDGET CAP: ~${activeCap} cards/session
+
+SMART POST-EDIT DIFF RULES (ALL 4 CATEGORIES):
+1. **IN-PLACE EDITS & TAGGING ("edits")**:
+   - If an existing ACTIVE card already tests a concept mentioned in Kevin's RED highlights or personal annotations, DO NOT create a duplicate card! Instead, put its exact \`noteId\` in "edits" to enrich/correct its front or \`afterExtra\` with the discussed clinical pearl (preserving original \`c1\`/\`c2\` cloze numbering for FSRS safety!) and set \`addTags: "high_yield::discussed_in_class"\` (or \`"edited"\` for non-red annotations).
+   - Attach matching \`slideNumber\` if slides are provided.
+2. **UNSUSPEND EXISTING IN-HOUSE CARDS ("unsuspend")**:
+   - If an existing **SUSPENDED** Schulich card (\`SUSPENDED\`) directly covers one of Kevin's RED highlights or edited notes, return its \`noteId\` here so Kevin unlocks his existing in-house card instead of creating a duplicate!
+3. **FLAG NON-DISCUSSED / LOW-YIELD CARDS ("outdated")**:
+   - If Kevin provided RED highlights for a live lecture / DSSG / ISGL and an existing ACTIVE card for this topic covers tangential/un-discussed background or facts contradicted by his notes, flag it here with \`suggestedTag: "low_yield"\` (or \`"not_this_year"\` if removed from slides) and \`defaultAction: "suspend"\` (Kevin chooses Keep / Suspend / Delete in the Approval Inbox!).
+4. **TRUE GAP NEW CARDS ONLY ("newCards")**:
+   - ONLY create a brand-new atomic Cloze card (\`{{c1::answer::cue?}}\`, <= 3 hidden words) for RED-highlighted or newly annotated testable concepts that are **NOT** already covered by any existing active or suspended card above!
+   - Tag every card derived from a RED highlight with \`["high_yield::discussed_in_class", "source::gdoc_red"]\`. Max 18 new cards.
+
+${redSectionText}
+
+${editedNotesBlock ? `KEVIN'S EDITED GOOGLE DOC NOTES:\n${editedNotesBlock.slice(0, 22000)}\n` : ''}
+${slideTextBlock ? `SLIDES / MATERIALS:\n${slideTextBlock.slice(0, 14000)}\n` : ''}
+${panoptoSignals ? `PANOPTO SIGNALS:\n${panoptoSignals}\n` : ''}
+
+EXISTING ANKI NOTES IN DECK (${rankedNotes.length} closest matches shown):
+${existingPromptText.slice(0, 24000)}
+
+Return ONLY raw valid JSON matching this schema:
+{
+  "summary": "2-sentence Smart Diff summary: existing cards updated/tagged, suspended in-house cards matched to unsuspend, non-discussed cards flagged low_yield, and true-gap new cards drafted.",
+  "edits": [
+    {
+      "noteId": 123456,
+      "afterFront": "Updated standalone front with {{c1::term::cue?}}",
+      "afterExtra": "<b>Why:</b> ...<br><b>Class Pearl (Red):</b> ...",
+      "reason": "Matched red highlight & enriched existing card in-place (FSRS preserved)",
+      "slideNumber": 14,
+      "addTags": "high_yield::discussed_in_class"
+    }
+  ],
+  "unsuspend": [
+    {
+      "noteId": 456789,
+      "reason": "Suspended in-house card directly matches red-highlighted point"
+    }
+  ],
+  "outdated": [
+    {
+      "noteId": 789012,
+      "reason": "Not among red-highlighted discussed points / low-yield background",
+      "suggestedTag": "low_yield",
+      "defaultAction": "suspend"
+    }
+  ],
+  "newCards": [
+    {
+      "front": "Atomic Cloze card with {{c1::key answer::which mechanism?}}",
+      "back": "",
+      "extra": "<b>Why:</b> ...<br><b>ELI5:</b> ...",
+      "slideNumber": 8,
+      "tags": ["high_yield::discussed_in_class", "source::gdoc_red"]
+    }
+  ]
+}`
+      : `You are an expert Schulich Medicine Anki Deck Auditor comparing an existing in-house / upperclassman deck against THIS YEAR's lecture slides & Panopto exam signals.
 
 LECTURE: ${sessionTitle}
 TARGET DECK: ${deckPrefix || 'Schulich'}
@@ -165,23 +291,25 @@ AUDIT CHECKLIST:
    - Upgrade Cloze syntax to include a non-leaking question cue on every cloze: {{c1::answer::cue?}} (<= 3 hidden words; KEEP original c1/c2 numbers so existing FSRS progress survives!).
    - In "afterExtra", include concise **Why:** (mechanism/clinical distinction) + **ELI5:** (plain English) + matching "slideNumber" so Kevin-OS attaches the exact cropped slide JPEG!
    - Only include notes that actually benefit from an edit or slide attachment.
-2. **OUTDATED / NOT TESTED / LOW-YIELD ("outdated")**:
+2. **UNSUSPEND ("unsuspend")**:
+   - Flag matching **SUSPENDED** in-house cards that directly cover this lecture's slides/objectives so Kevin unlocks them instead of making duplicates!
+3. **OUTDATED / NOT TESTED / LOW-YIELD ("outdated")**:
    - Flag cards whose topic does NOT appear in this year's slides -> suggestedTag: "not_this_year", defaultAction: "suspend" (Kevin can switch to permanent delete in the Approval Inbox!).
    - Flag cards explicitly marked "[NOT TESTED]" in Panopto or exceeding the ~${activeCap} active cap -> suggestedTag: "low_yield", defaultAction: "suspend".
-3. **NEW GAP CARDS ("newCards")**:
+4. **NEW GAP CARDS ("newCards")**:
    - Every learning objective, highlighted slide, or Panopto "[EXAM SIGNAL]" missing from the existing deck gets an atomic Cloze card (<= 15 new cards per run) with {{c1::answer::cue?}}, concise Why + ELI5 in "extra", and "slideNumber".
 
-THIS YEAR'S SLIDES:
-${slideTextBlock.slice(0, 32000)}
+${redSectionText ? `${redSectionText}\n\n` : ''}THIS YEAR'S SLIDES / NOTES:
+${(slideTextBlock || editedNotesBlock).slice(0, 30000)}
 
 ${panoptoSignals ? `PANOPTO SAID-OUT-LOUD SIGNALS:\n${panoptoSignals}\n` : ''}
 
-EXISTING ANKI NOTES IN DECK (${existingList.length} shown):
+EXISTING ANKI NOTES IN DECK (${rankedNotes.length} shown):
 ${existingPromptText.slice(0, 24000)}
 
 Return ONLY raw valid JSON matching this schema:
 {
-  "summary": "2-sentence audit overview: facts fixed, outdated cards flagged, missing gap cards drafted.",
+  "summary": "2-sentence audit overview: facts fixed, suspended cards matched, outdated cards flagged, missing gap cards drafted.",
   "edits": [
     {
       "noteId": 123456,
@@ -190,6 +318,12 @@ Return ONLY raw valid JSON matching this schema:
       "reason": "Fixed outdated threshold from 2024 deck + attached Slide 14",
       "slideNumber": 14,
       "addTags": "edited"
+    }
+  ],
+  "unsuspend": [
+    {
+      "noteId": 456789,
+      "reason": "Suspended Schulich card matches this lecture's objectives"
     }
   ],
   "outdated": [
@@ -232,67 +366,109 @@ Return ONLY raw valid JSON matching this schema:
         noteId: orig.note_id,
         deckName: orig.deck_name,
         beforeFront: orig.front_text,
-        afterFront: ed.afterFront?.trim() || orig.front_html,
+        afterFront: (ed.afterFront || orig.front_html || orig.front_text).trim(),
         beforeExtra: orig.extra_text,
-        afterExtra: ed.afterExtra?.trim() || orig.extra_text,
-        reason: ed.reason || 'Updated against this year’s slides',
-        addTags: ed.addTags || 'edited',
+        afterExtra: (ed.afterExtra || orig.extra_text || '').trim(),
+        reason: ed.reason || (isPostEdit ? 'Enriched from edited/red Google Doc notes' : 'Updated to match slides'),
+        addTags: ed.addTags || (isPostEdit ? 'high_yield::discussed_in_class' : 'edited'),
         slideNumber: ed.slideNumber,
-        slideImageUrl: slideRef?.imageUrl,
-        slideLabel: ed.slideNumber ? `${sessionTitle.slice(0, 40)} · Slide ${ed.slideNumber}` : undefined,
+        slideImageUrl: slideRef?.imageUrl || undefined,
+        slideLabel: slideRef?.caption || (ed.slideNumber ? `${sessionTitle} · Slide ${ed.slideNumber}` : undefined),
+      });
+    }
+
+    const stagedUnsuspend: StagedCardMatchRef[] = [];
+    const seenUnsuspend = new Set<number>();
+    for (const un of parsed.unsuspend || []) {
+      const orig = uniqueNotes.get(Number(un.noteId));
+      if (!orig || !orig.suspended || seenUnsuspend.has(orig.card_id)) continue;
+      seenUnsuspend.add(orig.card_id);
+      stagedUnsuspend.push({
+        cardId: orig.card_id,
+        noteId: orig.note_id,
+        deckName: orig.deck_name,
+        frontSnippet: orig.front_text.slice(0, 220),
+        tags: orig.tags || [],
+        matchedTerms: un.reason ? [un.reason] : [],
       });
     }
 
     const stagedOutdated: StagedOutdatedCardRef[] = [];
     for (const od of parsed.outdated || []) {
       const orig = uniqueNotes.get(Number(od.noteId));
-      if (!orig) continue;
+      if (!orig || orig.suspended) continue;
       stagedOutdated.push({
         cardId: orig.card_id,
         noteId: orig.note_id,
         deckName: orig.deck_name,
-        frontSnippet: orig.front_text.slice(0, 180),
-        reason: od.reason || 'Not covered in this year’s lecture',
+        frontSnippet: orig.front_text.slice(0, 220),
+        reason: od.reason || 'Not covered in this year’s slides / not discussed',
         suggestedTag: od.suggestedTag === 'low_yield' ? 'low_yield' : 'not_this_year',
         defaultAction: od.defaultAction === 'delete' ? 'delete' : 'suspend',
       });
     }
 
-    const stagedNewCards: StagedNewCardDraft[] = (parsed.newCards || [])
-      .filter((c) => c && typeof c.front === 'string' && c.front.trim().length > 6)
-      .slice(0, 18)
-      .map((c) => {
-        const slideRef = c.slideNumber ? slideByNum.get(Number(c.slideNumber)) : undefined;
-        return {
-          deckName: targetDeck,
-          modelName: /\{\{c\d+::/.test(c.front) ? 'Cloze' : 'Basic',
-          front: c.front.trim(),
-          back: (c.back || '').trim(),
-          extra: (c.extra || '').trim(),
-          tags: Array.from(new Set(['new', 'gapfill', ...(c.tags || [])])),
-          slideNumber: c.slideNumber,
-          slideImageUrl: slideRef?.imageUrl,
-          slideLabel: c.slideNumber ? `${sessionTitle.slice(0, 40)} · Slide ${c.slideNumber}` : undefined,
-          duplicateWarning: findPotentialDuplicateCard(stripClozeMarkup(c.front), deckCards),
-        };
+    const stagedNewCards: StagedNewCardDraft[] = [];
+    for (const nc of (parsed.newCards || []).slice(0, 20)) {
+      if (!nc?.front?.trim()) continue;
+      const slideRef = nc.slideNumber ? slideByNum.get(Number(nc.slideNumber)) : undefined;
+      const front = nc.front.trim();
+      const dupWarn = findPotentialDuplicateCard(stripClozeMarkup(front), deckCards);
+      stagedNewCards.push({
+        deckName: targetDeck,
+        modelName: /\{\{c\d+::/.test(front) ? 'Cloze' : 'Basic',
+        front,
+        back: (nc.back || '').trim(),
+        extra: (nc.extra || '').trim(),
+        tags: Array.isArray(nc.tags) && nc.tags.length > 0
+          ? nc.tags
+          : isPostEdit
+          ? ['high_yield::discussed_in_class', 'source::gdoc_red']
+          : ['new', 'gapfill'],
+        slideNumber: nc.slideNumber,
+        slideImageUrl: slideRef?.imageUrl || undefined,
+        slideLabel: slideRef?.caption || (nc.slideNumber ? `${sessionTitle} · Slide ${nc.slideNumber}` : undefined),
+        duplicateWarning: dupWarn,
       });
+    }
+
+    if (
+      stagedEdits.length === 0 &&
+      stagedUnsuspend.length === 0 &&
+      stagedOutdated.length === 0 &&
+      stagedNewCards.length === 0
+    ) {
+      return NextResponse.json({
+        success: true,
+        proposal: null,
+        counts: { edits: 0, unsuspend: 0, outdated: 0, newCards: 0, auditedNotes: rankedNotes.length },
+        message: 'Your in-house deck already aligns cleanly with these notes — no changes needed!',
+      });
+    }
+
+    const proposalTitle = isPostEdit
+      ? `🔥 Post-Edit Smart Diff: ${sessionTitle} (${stagedEdits.length} edits · ${stagedUnsuspend.length} unsuspend · ${stagedNewCards.length} new · ${stagedOutdated.length} low-yield)`
+      : `Slide Audit: ${sessionTitle} (${stagedEdits.length} edits · ${stagedUnsuspend.length} unsuspend · ${stagedOutdated.length} outdated · ${stagedNewCards.length} new)`;
 
     const { data: proposal, error: pErr } = await sb
       .from('anki_staged_proposals')
       .insert({
         proposal_type: 'deck_audit',
-        title: `Slide Audit: ${sessionTitle} (${stagedEdits.length} edits · ${stagedOutdated.length} outdated · ${stagedNewCards.length} new)`,
-        source_label: `In-House Deck Auditor (${aiRes.modelUsed})`,
+        title: proposalTitle,
+        source_label: isPostEdit
+          ? `Pass 2 Smart Diff (Google Doc + Red Highlights · ${aiRes.modelUsed})`
+          : `Pass 1 Slide Audit (${aiRes.modelUsed})`,
         deck_name: targetDeck,
-        reasoning:
-          parsed.summary ||
-          `Audited ${existingList.length} existing cards against this year’s slides for ${sessionTitle}.`,
         payload: {
-          sessionTitle,
           edits: stagedEdits,
+          matches: stagedUnsuspend,
           outdated: stagedOutdated,
           cards: stagedNewCards,
+          sessionTitle,
         },
+        reasoning:
+          parsed.summary ||
+          `Audited ${rankedNotes.length} in-house cards against ${isPostEdit ? 'your edited Google Doc & red highlights' : "this year's slides"} (FSRS-safe: edits preserve card progress).`,
         status: 'pending',
       })
       .select('*')
@@ -302,16 +478,33 @@ Return ONLY raw valid JSON matching this schema:
       return NextResponse.json({ success: false, error: pErr.message }, { status: 500 });
     }
 
+    if (body.session_id) {
+      const { data: sess } = await sb
+        .from('school_sessions')
+        .select('status_flags')
+        .eq('id', body.session_id)
+        .maybeSingle();
+      await sb
+        .from('school_sessions')
+        .update({
+          status_flags: { ...(sess?.status_flags || {}), anki_audited: true },
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', body.session_id);
+    }
+
     return NextResponse.json({
       success: true,
       proposal,
       counts: {
-        auditedNotes: existingList.length,
         edits: stagedEdits.length,
+        unsuspend: stagedUnsuspend.length,
         outdated: stagedOutdated.length,
         newCards: stagedNewCards.length,
+        auditedNotes: rankedNotes.length,
       },
       modelUsed: aiRes.modelUsed,
+      message: `Staged Smart Diff in Approval Inbox: ${stagedEdits.length} in-place edit(s), ${stagedUnsuspend.length} unsuspend match(es), ${stagedOutdated.length} outdated/low-yield, and ${stagedNewCards.length} true-gap card(s).`,
     });
   } catch (err: unknown) {
     return NextResponse.json(

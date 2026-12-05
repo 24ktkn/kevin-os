@@ -105,7 +105,7 @@ export default function AnkiAiStudio({
 
   useEffect(() => {
     void loadProposals();
-    fetch('/api/school/sessions?limit=150')
+    fetch('/api/school/sessions?semester=all')
       .then((r) => r.json())
       .then((d) => {
         if (d.success && Array.isArray(d.sessions)) setSessions(d.sessions);
@@ -159,6 +159,7 @@ export default function AnkiAiStudio({
           body.selectedCardIds = Array.from(selectedProposalCards[proposal.id] || []);
         } else if (proposal.proposal_type === 'deck_audit') {
           body.approvedEditNoteIds = Array.from(auditEditSelections[proposal.id] || []);
+          body.unsuspendCardIds = Array.from(selectedProposalCards[proposal.id] || []);
           body.approvedNewCardIndices = Array.from(auditNewSelections[proposal.id] || []);
           const odMap = auditOutdatedDecisions[proposal.id] || {};
           const suspendCardIds: number[] = [];
@@ -379,6 +380,47 @@ export default function AnkiAiStudio({
                   {/* DECK AUDIT DIFF VIEW */}
                   {prop.proposal_type === 'deck_audit' && (
                     <div className="space-y-4">
+                      {/* 0. Matching Suspended In-House Cards to Unsuspend */}
+                      {(prop.payload?.matches || []).length > 0 && (
+                        <div className="space-y-2">
+                          <div className="text-[11px] font-bold uppercase tracking-wider text-indigo-300">
+                            Matching Suspended In-House Cards to Unsuspend ({selSet.size}/{(prop.payload.matches || []).length})
+                          </div>
+                          <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                            {(prop.payload.matches || []).map((m) => {
+                              const checked = selSet.has(m.cardId);
+                              return (
+                                <label
+                                  key={m.cardId}
+                                  className="flex items-start gap-2.5 p-2.5 rounded-xl bg-[#131526] border border-indigo-500/25 text-xs cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() =>
+                                      setSelectedProposalCards((prev) => {
+                                        const next = new Set(prev[prop.id] || []);
+                                        if (next.has(m.cardId)) next.delete(m.cardId);
+                                        else next.add(m.cardId);
+                                        return { ...prev, [prop.id]: next };
+                                      })
+                                    }
+                                    className="mt-0.5 accent-indigo-400"
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <div className="text-white leading-snug">{m.frontSnippet}</div>
+                                    <div className="text-[10px] text-zinc-400 mt-0.5 flex flex-wrap gap-2">
+                                      <span className="font-mono text-indigo-300">{m.deckName}</span>
+                                      {m.matchedTerms?.[0] && <span>• {m.matchedTerms[0]}</span>}
+                                    </div>
+                                  </div>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
                       {/* 1. Card Edits + Slide Image Attachment */}
                       {(prop.payload?.edits || []).length > 0 && (
                         <div className="space-y-2">

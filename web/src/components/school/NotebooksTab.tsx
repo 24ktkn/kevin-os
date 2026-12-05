@@ -221,6 +221,9 @@ export default function NotebooksTab({
     setEditingUrls(false);
     setEditElentraUrl(sess.elentra_url || '');
     setEditPanoptoUrl(sess.panopto_url || '');
+    // 2-Pass Smart Default: Online Modules (all black text = high-yield) audit on pre-write;
+    // Live Lectures, DSSGs & ISGLs wait for Pass 2 after Kevin annotates & marks RED in Google Docs!
+    setCoupleAnkiOnWrite(sess.category === 'module');
     try {
       const res = await fetch(`/api/school/notebooks?sessionId=${encodeURIComponent(sess.id)}`);
       const data = await res.json();
@@ -682,7 +685,11 @@ export default function NotebooksTab({
     }
   };
 
-  const handleAuditAnkiFromRed = async (opts?: { blockName?: string; weekNumber?: number }) => {
+  const handleAuditAnkiFromRed = async (opts?: {
+    sessionId?: string;
+    blockName?: string;
+    weekNumber?: number;
+  }) => {
     setAuditingRedAnki(true);
     setErrorMsg(null);
     try {
@@ -692,6 +699,7 @@ export default function NotebooksTab({
         body: JSON.stringify({
           action: 'audit_anki_from_red',
           semesterKey: activeSemesterKey,
+          sessionId: opts?.sessionId,
           blockName: opts?.blockName,
           weekNumber: opts?.weekNumber,
           deckFilter: ankiDeckHint.trim() || undefined,
@@ -699,9 +707,10 @@ export default function NotebooksTab({
       });
       const data = await res.json();
       if (!data.success) {
-        setErrorMsg(data.error || 'Could not generate Anki cards from red highlights.');
+        if (data.needsAuth) setGdocConnectModalOpen(true);
+        setErrorMsg(data.error || 'Could not run Smart Post-Edit Anki Diff.');
       } else {
-        setStatusMsg(data.message || 'Staged Priority #1 Red-Highlight Anki cards in Approval Inbox!');
+        setStatusMsg(data.message || 'Staged Smart Post-Edit Anki Diff in Approval Inbox!');
       }
     } finally {
       setAuditingRedAnki(false);
@@ -1709,17 +1718,19 @@ export default function NotebooksTab({
                       onChange={(e) => setCoupleAnkiOnWrite(e.target.checked)}
                       className="rounded border-zinc-700 bg-zinc-900 accent-cyan-400"
                     />
-                    <span>Also audit in-house Anki deck (stage in Approval Inbox)</span>
+                    <span>
+                      {selectedSession.category === 'module'
+                        ? 'Pass 1: Audit in-house Anki deck now (Online Module — all black text is high-yield)'
+                        : 'Pass 1: Audit Anki on pre-write (unchecked by default — wait for Pass 2 after marking RED in class)'}
+                    </span>
                   </label>
-                  {coupleAnkiOnWrite && (
-                    <input
-                      type="text"
-                      value={ankiDeckHint}
-                      onChange={(e) => setAnkiDeckHint(e.target.value)}
-                      placeholder="Deck filter (e.g. PoM, CLim, Daniel Li)"
-                      className="bg-[#0A0A0D] border border-zinc-700 rounded-lg px-2.5 py-1 text-[11px] text-white w-52"
-                    />
-                  )}
+                  <input
+                    type="text"
+                    value={ankiDeckHint}
+                    onChange={(e) => setAnkiDeckHint(e.target.value)}
+                    placeholder="Deck filter (e.g. PoM, CLim, Daniel Li)"
+                    className="bg-[#0A0A0D] border border-zinc-700 rounded-lg px-2.5 py-1 text-[11px] text-white w-52"
+                  />
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -1731,10 +1742,34 @@ export default function NotebooksTab({
                     <Sparkles className={`h-3.5 w-3.5 ${writingGdoc ? 'animate-spin' : ''}`} />
                     <span>
                       {writingGdoc
-                        ? 'Writing to Google Doc & Auditing Anki...'
-                        : 'Pre-Write Notes to Google Doc'}
+                        ? 'Writing to Google Doc...'
+                        : coupleAnkiOnWrite
+                        ? 'Pass 1: Pre-Write to Google Doc + Audit Anki'
+                        : 'Pass 1: Pre-Write to Google Doc'}
                     </span>
                   </button>
+
+                  {activeMasterDoc && (
+                    <button
+                      onClick={() =>
+                        void handleAuditAnkiFromRed({
+                          sessionId: selectedSession.id,
+                          blockName: selectedSession.block_name,
+                          weekNumber: selectedSession.week_number || undefined,
+                        })
+                      }
+                      disabled={auditingRedAnki}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-rose-500/20 text-rose-100 border border-rose-500/40 hover:bg-rose-500/30 transition disabled:opacity-50 cursor-pointer"
+                      title="Reads your latest Google Doc annotations & RED highlights for this session and runs an FSRS-safe 4-Way Smart Diff (Edit existing · Unsuspend matches · Add true gaps · Flag non-discussed low_yield) into Approval Inbox"
+                    >
+                      <Brain className={`h-3.5 w-3.5 text-rose-300 ${auditingRedAnki ? 'animate-spin' : ''}`} />
+                      <span>
+                        {auditingRedAnki
+                          ? 'Running Smart Anki Diff...'
+                          : 'Pass 2: Sync Edits & Red → Smart Anki Diff'}
+                      </span>
+                    </button>
+                  )}
 
                   {legacyNotebook?.md_mirror_path && /^https?:\/\//i.test(legacyNotebook.md_mirror_path) && (
                     <a

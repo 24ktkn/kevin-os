@@ -56,6 +56,7 @@ export async function PATCH(req: NextRequest) {
       editedCards?: StagedNewCardDraft[];
       // Granular deck_audit approval controls:
       approvedEditNoteIds?: number[];
+      unsuspendCardIds?: number[];
       suspendCardIds?: number[];
       suspendNoteTags?: Record<string, string>;
       deleteNoteIds?: number[];
@@ -221,6 +222,26 @@ export async function PATCH(req: NextRequest) {
           })
           .eq('note_id', ed.noteId);
         queuedCount += 1;
+      }
+
+      // 1b. Apply approved matching suspended in-house cards to Unsuspend!
+      const matchList = typed.payload?.matches || [];
+      const unsuspendIds = Array.isArray(body.unsuspendCardIds)
+        ? body.unsuspendCardIds.map(Number).filter((n) => n > 0)
+        : matchList.map((m) => Number(m.cardId)).filter((n) => n > 0);
+
+      if (unsuspendIds.length > 0) {
+        await sb.from('anki_action_queue').insert({
+          action_type: 'unsuspend_cards',
+          payload: { cardIds: unsuspendIds },
+          status: 'pending',
+          source: 'approval_inbox_audit',
+        });
+        await sb
+          .from('anki_cards')
+          .update({ suspended: false, queue: 0, updated_at: nowIso })
+          .in('card_id', unsuspendIds);
+        queuedCount += unsuspendIds.length;
       }
 
       // 2. Apply outdated cards chosen for Tag + Suspend

@@ -2,7 +2,6 @@ import { NextRequest, NextResponse } from 'next/server';
 import { supabase, supabaseAdmin } from '@/lib/supabase';
 import {
   embedMultimodalContent,
-  parseGeminiJson,
   runGeminiInteraction,
 } from '@/lib/gemini-client';
 import {
@@ -639,7 +638,7 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
       });
     }
 
-    // 5. Generate High-Priority Anki Cards Specifically from RED-Highlighted (Discussed in Class) Notes!
+    // 5. Pass 2 Post-Edit Smart Diff: Reconcile Edited Notes + RED Highlights against Existing Anki Deck!
     if (body.action === 'audit_anki_from_red') {
       const { docs, connected, error } = await getGoogleDocsAndDriveClients();
       if (!connected || !docs) {
@@ -660,109 +659,83 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
         documentId: docCfg.documentId,
       });
 
-      let targetSections = parsed.sections.filter((s) => s.redHighlights.length > 0);
-      if (body.weekNumber) {
-        targetSections = targetSections.filter((s) => s.weekNumber === body.weekNumber);
-      }
-      if (body.blockName) {
-        const bLow = body.blockName.toLowerCase();
-        targetSections = targetSections.filter((s) => s.blockTitle.toLowerCase().includes(bLow));
+      let targetSections = parsed.sections;
+      let sessionTitleForAudit = `${body.blockName || semesterKey}${body.weekNumber ? ` Week ${body.weekNumber}` : ''}`;
+
+      // If targeting a single session, isolate its exact section from the Google Doc!
+      if (body.sessionId) {
+        const { data: sessRow } = await sb
+          .from('school_sessions')
+          .select('id, title, week_number, anki_deck_name')
+          .eq('id', body.sessionId)
+          .maybeSingle();
+
+        if (sessRow) {
+          sessionTitleForAudit = sessRow.title;
+          const exactSec = parsed.sections.filter(
+            (s) =>
+              titlesMatch(sessRow.title, s.cleanTitle) ||
+              cleanTaskTitle(sessRow.title) === cleanTaskTitle(s.cleanTitle)
+          );
+          if (exactSec.length > 0) {
+            targetSections = exactSec;
+          }
+        }
+      } else {
+        if (body.weekNumber) {
+          targetSections = targetSections.filter((s) => s.weekNumber === body.weekNumber);
+        }
+        if (body.blockName) {
+          const bLow = body.blockName.toLowerCase();
+          targetSections = targetSections.filter((s) => s.blockTitle.toLowerCase().includes(bLow));
+        }
       }
 
-      if (targetSections.length === 0) {
+      const combinedRed = Array.from(
+        new Set(targetSections.flatMap((s) => s.redHighlights))
+      );
+      const combinedNotes = targetSections
+        .map((s) => `### ${s.rawHeading || s.cleanTitle}\n${s.fullText}`)
+        .join('\n\n')
+        .slice(0, 24000);
+
+      if (combinedRed.length === 0 && !combinedNotes.trim()) {
         return NextResponse.json({
           success: false,
           error:
-            'No red-highlighted text found yet in that scope. Highlight discussed points in red inside your Google Doc first!',
+            'No synced Google Doc notes or red highlights found in this scope yet. Write notes and annotate/highlight in red in Google Docs first!',
         });
       }
 
-      const redDigest = targetSections
-        .map(
-          (s) =>
-            `### ${s.cleanTitle} (${s.blockTitle} · ${s.weekTitle})\n${s.redHighlights.map((r) => `- ${r}`).join('\n')}`
-        )
-        .join('\n\n')
-        .slice(0, 18000);
-
-      const deckName =
-        body.deckFilter?.trim() ||
-        (body.blockName ? `PoM::${body.blockName}` : 'Schulich::HighYield');
-
-      const aiRes = await runGeminiInteraction({
-        tier: 'heavy',
-        overrideModel: body.overrideModel,
-        jsonMode: true,
-        temperature: 0.15,
-        input: `You are creating Priority #1 Anki Cloze cards for a Schulich medical student from concepts he specifically highlighted in RED as "Actually Discussed in Class / DSSG / ISGL".
-
-RED HIGH-IMPORTANCE CONCEPTS:
-${redDigest}
-
-Return ONLY valid JSON:
-{
-  "cards": [
-    {
-      "deckName": "${deckName}",
-      "modelName": "Cloze",
-      "front": "Atomic high-yield Cloze with {{c1::...}} testing one clinically testable fact",
-      "back": "",
-      "extra": "Concise mechanism, Canadian guideline pearl, or why it was emphasized in class",
-      "tags": ["high_yield::discussed_in_class", "source::gdoc_red"]
-    }
-  ]
-}
-Keep cards atomic (1 fact per card, max 20 cards).`,
+      // Delegate to our FSRS-safe 4-Way Smart Diff Anki Auditor (Edits + Unsuspend + Low-Yield + Duplicate-Checked Gap Cards!)
+      const auditReq = new NextRequest('http://localhost:3000/api/anki/audit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'post_edit_red',
+          session_id: body.sessionId || null,
+          session_title: sessionTitleForAudit,
+          deckPrefix: body.deckFilter?.trim() || '',
+          edited_notes_text: combinedNotes,
+          red_highlights: combinedRed,
+          overrideModel: body.overrideModel,
+        }),
       });
 
-      const parsedCards = parseGeminiJson<{
-        cards?: Array<{
-          deckName?: string;
-          modelName?: string;
-          front: string;
-          back?: string;
-          extra?: string;
-          tags?: string[];
-        }>;
-      }>(aiRes.text);
-
-      const cards = (parsedCards.cards || []).filter((c) => c?.front?.trim());
-      if (cards.length === 0) {
-        return NextResponse.json({ success: false, error: 'Gemini returned no cards from the red highlights.' });
-      }
-
-      const { data: proposal, error: pErr } = await sb
-        .from('anki_staged_proposals')
-        .insert({
-          proposal_type: 'new_cards',
-          title: `🔥 Red-Highlight Priority Cards (${cards.length} cards · ${body.blockName || semesterKey}${body.weekNumber ? ` Wk ${body.weekNumber}` : ''})`,
-          source_label: 'Google Doc Red Highlights (Discussed in Class)',
-          deck_name: deckName,
-          payload: {
-            cards: cards.map((c) => ({
-              deckName: c.deckName || deckName,
-              modelName: c.modelName || 'Cloze',
-              front: c.front,
-              back: c.back || '',
-              extra: c.extra || '',
-              tags: Array.from(new Set([...(c.tags || []), 'high_yield::discussed_in_class'])),
-            })),
-          },
-          reasoning: `Generated from ${targetSections.reduce((s, x) => s + x.redHighlights.length, 0)} red-marked "actually discussed in class/DSSG/ISGL" points in your Master Semester Google Doc.`,
-          status: 'pending',
-        })
-        .select('*')
-        .single();
-
-      if (pErr) {
-        return NextResponse.json({ success: false, error: pErr.message }, { status: 500 });
+      const auditRes = await ankiAuditPost(auditReq);
+      const auditJson = await auditRes.json();
+      if (!auditRes.ok || !auditJson?.success) {
+        return NextResponse.json(
+          { success: false, error: auditJson?.error || 'Smart post-edit Anki diff failed.' },
+          { status: auditRes.status || 500 }
+        );
       }
 
       return NextResponse.json({
         success: true,
-        proposalId: proposal.id,
-        cardCount: cards.length,
-        message: `Staged ${cards.length} Priority #1 cards from your red highlights into /school?tab=anki Approval Inbox!`,
+        ...auditJson,
+        redHighlightCount: combinedRed.length,
+        message: `Smart Post-Edit Diff staged (${combinedRed.length} red highlights scanned): ${auditJson.counts?.edits || 0} in-place edit(s), ${auditJson.counts?.unsuspend || 0} unsuspend(s), ${auditJson.counts?.outdated || 0} low-yield flag(s), and ${auditJson.counts?.newCards || 0} true-gap card(s) in /school?tab=anki Approval Inbox!`,
       });
     }
 
