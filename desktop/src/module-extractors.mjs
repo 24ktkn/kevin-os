@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { BrowserWindow } from 'electron';
+import { BrowserWindow, session } from 'electron';
 
 export function sanitizeFileName(name, fallback = 'document.pdf') {
   const cleaned = String(name || '')
@@ -9,6 +9,35 @@ export function sanitizeFileName(name, fallback = 'document.pdf') {
     .trim()
     .slice(0, 110);
   return cleaned || fallback;
+}
+
+/**
+ * Extracts a Panopto Delivery UUID (`id=...`) from Embed.aspx, Viewer.aspx, or Podcast URLs.
+ */
+export function extractPanoptoDeliveryId(rawUrl = '') {
+  const s = String(rawUrl || '');
+  const idParam = s.match(/[?&](?:id|deliveryId|sessionId)=([a-f0-9-]{20,})/i);
+  if (idParam) return idParam[1];
+  const pathUuid = s.match(/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})/i);
+  return pathUuid ? pathUuid[1] : null;
+}
+
+/**
+ * Converts ANY Panopto Embed/iframe URL (`Embed.aspx?id=...`) into the FULL Panopto Web Viewer URL
+ * (`https://<host>/Panopto/Pages/Viewer.aspx?id=<UUID>`), which exposes the full Captions sidebar
+ * and DeliveryInfo captions endpoint!
+ */
+export function toPanoptoViewerUrl(rawUrl = '') {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  const deliveryId = extractPanoptoDeliveryId(s);
+  if (!deliveryId) return s;
+  try {
+    const u = new URL(s);
+    return `${u.origin}/Panopto/Pages/Viewer.aspx?id=${encodeURIComponent(deliveryId)}`;
+  } catch {
+    return `https://uwo.ca.panopto.com/Panopto/Pages/Viewer.aspx?id=${encodeURIComponent(deliveryId)}`;
+  }
 }
 
 function getAllFramesSafe(webContents) {
@@ -22,10 +51,196 @@ function getAllFramesSafe(webContents) {
   }
 }
 
+function safeDecodeURIComponent(str) {
+  try {
+    return decodeURIComponent(str);
+  } catch {
+    return str;
+  }
+}
+
+function detectExtensionFromBuffer(buf, contentType = '') {
+  if (!buf || buf.length < 4) return '';
+  const headAscii = buf.slice(0, 256).toString('utf8');
+  if (/^\s*(<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>])/i.test(headAscii)) {
+    return 'HTML';
+  }
+  if (buf.slice(0, 5).toString('ascii') === '%PDF-') return '.pdf';
+  // Office Open XML (ZIP container: .pptx, .docx, .xlsx)
+  if (buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) {
+    const sample = buf.slice(0, Math.min(buf.length, 65536)).toString('latin1');
+    if (sample.includes('ppt/') || sample.includes('presentation.xml')) return '.pptx';
+    if (sample.includes('word/') || sample.includes('document.xml')) return '.docx';
+    if (sample.includes('xl/') || sample.includes('workbook.xml')) return '.xlsx';
+  }
+  if (/^WEBVTT/i.test(headAscii.trim())) return '.vtt';
+  if (/^\d+\r?\n\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s+-->/.test(headAscii.trim())) return '.srt';
+
+  const ct = String(contentType || '').toLowerCase();
+  if (ct.includes('pdf')) return '.pdf';
+  if (ct.includes('presentationml') || ct.includes('powerpoint')) return '.pptx';
+  if (ct.includes('wordprocessingml') || ct.includes('msword')) return '.docx';
+  if (ct.includes('spreadsheet') || ct.includes('excel')) return '.xlsx';
+  if (ct.includes('text/vtt')) return '.vtt';
+  if (ct.includes('subrip') || ct.includes('x-subrip')) return '.srt';
+  return '';
+}
+
+/**
+ * Downloads a real binary document (.pdf, .pptx, .docx, .xlsx, .srt, .vtt) using Kevin's
+ * authenticated Electron partition (`persist:schulich`), validating magic bytes & rejecting HTML pages.
+ */
+export async function downloadFileWithSchulichSession(partition, fileUrl, destDir, preferredName = '') {
+  const ses = session.fromPartition(partition);
+  const res = await ses.fetch(fileUrl, { method: 'GET', redirect: 'follow' });
+  if (!res.ok) throw new Error(`Download HTTP ${res.status}`);
+
+  const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('text/html') || contentType.includes('application/xhtml')) {
+    throw new Error('URL returned an HTML page rather than a downloadable file binary');
+  }
+
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length < 180) {
+    throw new Error('Downloaded file was unexpectedly empty');
+  }
+
+  const sniffedExt = detectExtensionFromBuffer(buf, contentType);
+  if (sniffedExt === 'HTML') {
+    throw new Error('Response body is an HTML page (login or viewer wrapper), not a document binary');
+  }
+
+  const cd = String(res.headers.get('content-disposition') || '');
+  const cdMatch =
+    cd.match(/filename\*\s*=\s*UTF-8''([^;\r\n]+)/i) ||
+    cd.match(/filename\s*=\s*"([^"\r\n]+)"/i) ||
+    cd.match(/filename\s*=\s*([^;\r\n]+)/i);
+
+  let urlBase = '';
+  try {
+    urlBase = safeDecodeURIComponent(path.basename(new URL(res.url || fileUrl).pathname));
+  } catch {
+    urlBase = '';
+  }
+
+  let rawName =
+    (cdMatch ? safeDecodeURIComponent(cdMatch[1].trim().replace(/^["']|["']$/g, '')) : '') ||
+    preferredName ||
+    urlBase ||
+    'document';
+
+  if (/^(file-event\.php|download|viewfile|getfile)/i.test(rawName) && preferredName) {
+    rawName = preferredName;
+  }
+
+  // Strip Rise file-size suffixes like "Fever Slides.pdf 2.4 MB" or "Handout (840 KB)"
+  rawName = rawName
+    .replace(/\s*\(?\d+(?:\.\d+)?\s*(?:kb|mb|gb|bytes?)\)?\s*$/gi, '')
+    .replace(/\s+\d+(?:\.\d+)?\s*(?:kb|mb|gb|bytes?)\b/gi, '')
+    .trim();
+
+  const validExts = ['.pdf', '.pptx', '.ppt', '.docx', '.doc', '.xlsx', '.xls', '.srt', '.vtt', '.txt'];
+  let ext = path.extname(rawName).toLowerCase();
+
+  if (!validExts.includes(ext)) {
+    if (sniffedExt) {
+      ext = sniffedExt;
+      rawName = `${rawName}${ext}`;
+    } else if (contentType.includes('text/plain')) {
+      ext = '.txt';
+      rawName = `${rawName}.txt`;
+    } else {
+      throw new Error(`Unsupported binary content-type: ${contentType || 'unknown'}`);
+    }
+  } else if (sniffedExt && ['.pdf', '.pptx', '.docx', '.xlsx'].includes(sniffedExt) && ext !== sniffedExt) {
+    // Fix mismatched extension (e.g., preferredName lacked real extension or ended in .php)
+    rawName = `${rawName.slice(0, -ext.length)}${sniffedExt}`;
+    ext = sniffedExt;
+  }
+
+  const safeName = sanitizeFileName(rawName, `document${ext || '.pdf'}`);
+  fs.mkdirSync(destDir, { recursive: true });
+  const fullPath = path.join(destDir, safeName);
+  fs.writeFileSync(fullPath, buf);
+  return { fileName: safeName, localPath: fullPath, size: buf.length, ext };
+}
+
+/**
+ * Generates a visual PDF snapshot of the current page (used ONLY for web-only modules with no real downloadable slides).
+ */
+export async function generateVisualModulePdf(webContents, destDir, sessionTitle) {
+  try {
+    const pdfBuf = await webContents.printToPDF({
+      printBackground: true,
+      pageSize: 'Letter',
+      margins: { top: 0.4, bottom: 0.4, left: 0.4, right: 0.4 },
+    });
+    if (pdfBuf && pdfBuf.length > 4000) {
+      fs.mkdirSync(destDir, { recursive: true });
+      const pdfName = sanitizeFileName(
+        `${sessionTitle} - Module Visual Snapshot.pdf`,
+        'module_snapshot.pdf'
+      );
+      const pdfFilePath = path.join(destDir, pdfName);
+      fs.writeFileSync(pdfFilePath, pdfBuf);
+      return pdfFilePath;
+    }
+  } catch {
+    // non-fatal
+  }
+  return null;
+}
+
+/**
+ * Fallback for JS-driven Rise/SCORM attachment buttons (e.g. `<button>` or `blob:` downloads with no direct href):
+ * clicks attachment triggers across all frames so Electron's `will-download` listener captures them.
+ */
+export async function triggerEmbeddedAttachmentClicks(webContents) {
+  const frames = getAllFramesSafe(webContents);
+  let clickedCount = 0;
+
+  for (const frame of frames) {
+    try {
+      const count = await frame.executeJavaScript(`
+        (() => {
+          const selectors = [
+            '.block-attachment a',
+            '.block-attachment button',
+            '[class*="attachment"] a',
+            '[class*="attachment"] button',
+            'a[download]',
+          ];
+          const seen = new Set();
+          let n = 0;
+          for (const sel of selectors) {
+            for (const el of Array.from(document.querySelectorAll(sel)).slice(0, 12)) {
+              if (seen.has(el)) continue;
+              seen.add(el);
+              const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').toLowerCase();
+              if (/logout|close|cancel|delete/.test(txt)) continue;
+              try {
+                el.click();
+                n += 1;
+              } catch {}
+            }
+          }
+          return n;
+        })();
+      `);
+      clickedCount += Number(count || 0);
+    } catch {
+      // skip cross-origin or destroyed frames
+    }
+  }
+
+  return clickedCount;
+}
+
 /**
  * Inspects EVERY frame in `webContents.mainFrame.framesInSubtree` (main page + all nested iframes!).
- * Expands Elentra resource tabs, Rise 360 accordions/tabs/flip-cards, collects downloadable PDFs/PPTXs/DOCXs,
- * Panopto video links/iframes, module launch hyperlinks, sidebar lessons, and clean structured text.
+ * Expands Elentra resource tabs, Rise 360 accordions/tabs/flip-cards, collects downloadable PDFs/PPTXs/DOCXs
+ * (including Articulate Rise hashed `assets/...` attachment blocks!), Panopto video links/iframes
+ * (auto-normalized to FULL `Viewer.aspx?id=...`!), module launch hyperlinks, and clean structured text.
  */
 export async function extractDeepPageResources(webContents) {
   const frames = getAllFramesSafe(webContents);
@@ -45,9 +260,13 @@ export async function extractDeepPageResources(webContents) {
     const frameUrl = String(frame.url || '');
     if (!frameUrl || frameUrl === 'about:blank' || frameUrl.startsWith('data:')) continue;
 
-    // If the frame itself IS a Panopto viewer/embed, record it immediately!
-    if (/panopto\.com/i.test(frameUrl) && /(viewer|embed|sessions|pages|podcast)/i.test(frameUrl)) {
-      pushUnique(panoptoUrls, { url: frameUrl, label: 'Embedded Panopto Video' });
+    // If the frame itself IS a Panopto Embed or Viewer, normalize immediately to FULL Viewer.aspx!
+    if (/panopto\.com/i.test(frameUrl) && /(viewer|embed|sessions|pages|podcast|id=[a-f0-9-]{20,})/i.test(frameUrl)) {
+      pushUnique(panoptoUrls, {
+        url: toPanoptoViewerUrl(frameUrl),
+        rawUrl: frameUrl,
+        label: 'Embedded Panopto Video',
+      });
     }
     // If the frame itself IS a PDF viewer/file
     if (/\.pdf(\?|#|$)|file-event\.php/i.test(frameUrl)) {
@@ -74,9 +293,7 @@ export async function extractDeepPageResources(webContents) {
             for (const el of Array.from(document.querySelectorAll(sel)).slice(0, 60)) {
               if (clicked.has(el)) continue;
               const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
-              // Avoid clicking logout/nav/cancel buttons
               if (/logout|sign out|cancel|close|delete|submit|quiz/.test(txt)) continue;
-              // For nav-tabs/role=tab, click Elentra resource tabs OR content tabs inside modules
               if (sel === '.nav-tabs a' || sel === 'li[role="tab"]') {
                 if (txt.length > 0 && txt.length < 60 && !/calendar|dashboard|courses|profile/.test(txt)) {
                   clicked.add(el);
@@ -103,24 +320,33 @@ export async function extractDeepPageResources(webContents) {
             arr.push(item);
           };
 
-          // 2. Scan every hyperlink (including Rise attachment blocks, Elentra file-event.php, SharePoint, OWL)
+          // 2. Scan every hyperlink (including Rise attachment blocks with hashed asset URLs!)
           for (const a of Array.from(document.querySelectorAll('a[href]'))) {
             const href = a.href || '';
+            const downloadAttr = (a.getAttribute('download') || '').trim();
             const text = (a.innerText || a.textContent || a.getAttribute('title') || a.getAttribute('aria-label') || '').trim();
-            const isDownloadAttr = a.hasAttribute('download');
-            const parentClass = String(a.closest('[class*="attachment"], [class*="file"], [class*="resource"], [class*="download"]')?.className || '');
-            const combined = (href + ' ' + text).toLowerCase();
+            const container = a.closest('[class*="attachment"], [class*="file"], [class*="resource"], [class*="download"], .block-attachment');
+            const containerText = (container?.innerText || '').trim();
+            const isAttachmentBlock = Boolean(container);
+            const combined = (href + ' ' + text + ' ' + downloadAttr + ' ' + containerText).toLowerCase();
 
             if (!href || href.startsWith('javascript:') || href.startsWith('mailto:') || href === window.location.href) continue;
 
-            if (/panopto\\.com/i.test(href) && /(viewer|embed|sessions|pages|podcast)/i.test(href)) {
+            if (/panopto\\.com/i.test(href) && /(viewer|embed|sessions|pages|podcast|id=[a-f0-9-]{20,})/i.test(href)) {
               add(panoptoUrls, { url: href, label: text || 'Panopto Recording' });
             } else if (
-              isDownloadAttr ||
-              /file-event\\.php|action=download|getfile|download=|\\.pdf(\\?|#|$)|\\.pptx?(\\?|#|$)|\\.docx?(\\?|#|$)|\\.xlsx?(\\?|#|$)/i.test(href) ||
-              (/attachment/i.test(parentClass) && /assets\\/|content\\/|files\\//i.test(href))
+              a.hasAttribute('download') ||
+              /file-event\\.php|action=download|getfile|download=|viewfile|\\.pdf(\\?|#|$)|\\.pptx?(\\?|#|$)|\\.docx?(\\?|#|$)|\\.xlsx?(\\?|#|$)|\\.srt(\\?|#|$)|\\.vtt(\\?|#|$)/i.test(href) ||
+              (isAttachmentBlock && /^https?:/i.test(href) && !href.includes('#/lessons')) ||
+              (/\\.(pdf|pptx?|docx?|xlsx?)\\b/i.test(downloadAttr + ' ' + text) && !href.includes('#/lessons')) ||
+              (/\\bdownload\\s+(slides?|pdf|file|handout|ppt|pptx|doc|docx|notes|transcript|powerpoint|deck|worksheet|case)/i.test(text) && !href.includes('#/lessons'))
             ) {
-              add(files, { url: href, label: text || 'Module Attachment' });
+              const label =
+                downloadAttr ||
+                text.replace(/\\s+/g, ' ').trim() ||
+                containerText.split('\\n')[0]?.trim() ||
+                'Module Attachment';
+              add(files, { url: href, label });
             } else if (
               (/click here to begin|begin (the )?module|launch module|open module|start module|view module|go to module|access module|digital module|e-?module/i.test(text) ||
                 (/elentra\\.schulich\\.uwo\\.ca|owl\\.uwo\\.ca|brightspace|rise\\.articulate|schulich\\.uwo\\.ca|mediacommons|pressbooks|uwo\\.ca/i.test(href) &&
@@ -131,9 +357,9 @@ export async function extractDeepPageResources(webContents) {
             }
           }
 
-          // 3. Scan <embed>, <object>, <iframe> for PDFs, Panopto, and nested modules
-          for (const el of Array.from(document.querySelectorAll('embed[src], object[data], iframe[src]'))) {
-            const src = el.src || el.data || '';
+          // 3. Scan <embed>, <object>, <iframe> (including lazy data-src!) for PDFs, Panopto, and nested modules
+          for (const el of Array.from(document.querySelectorAll('embed[src], object[data], iframe[src], iframe[data-src]'))) {
+            const src = el.src || el.data || el.getAttribute('data-src') || '';
             if (!src || src === 'about:blank') continue;
             if (/\\.pdf(\\?|#|$)|file-event\\.php/i.test(src)) {
               add(files, { url: src, label: el.title || 'Embedded PDF' });
@@ -144,7 +370,20 @@ export async function extractDeepPageResources(webContents) {
             }
           }
 
-          // 4. Extract clean structured visible text (skip nav/footer boilerplate)
+          // 3b. Catch Panopto URLs embedded inside Rise JSON/data attributes or inline HTML strings
+          try {
+            const html = (document.body?.innerHTML || '').slice(0, 400000);
+            const rx = /https?:\\/\\/[^"'\\s<>\\\\]*panopto\\.com[^"'\\s<>\\\\]*(?:Embed\\.aspx|Viewer\\.aspx)[^"'\\s<>\\\\]*/gi;
+            const matches = html.match(rx) || [];
+            for (const rawMatch of matches.slice(0, 12)) {
+              const decoded = rawMatch.replace(/&amp;/g, '&');
+              if (/[?&]id=[a-f0-9-]{20,}/i.test(decoded)) {
+                add(panoptoUrls, { url: decoded, label: 'Embedded Panopto Video' });
+              }
+            }
+          } catch {}
+
+          // 4. Extract clean structured visible text
           const mainRoot =
             document.querySelector('main, article, .lesson-main, .page__content, .blocks-lesson, #content, .event-content, .content') ||
             document.body;
@@ -173,7 +412,6 @@ export async function extractDeepPageResources(webContents) {
             }
           }
 
-          // Deduplicate consecutive identical lines
           const deduped = [];
           for (const l of lines) {
             if (deduped[deduped.length - 1] !== l) deduped.push(l);
@@ -196,7 +434,13 @@ export async function extractDeepPageResources(webContents) {
       `);
 
       for (const f of res.files || []) pushUnique(files, f);
-      for (const p of res.panoptoUrls || []) pushUnique(panoptoUrls, p);
+      for (const p of res.panoptoUrls || []) {
+        pushUnique(panoptoUrls, {
+          url: toPanoptoViewerUrl(p.url),
+          rawUrl: p.url,
+          label: p.label,
+        });
+      }
       for (const m of res.moduleLinks || []) pushUnique(moduleLinks, m);
       if (res.text && res.text.trim().length > 80) {
         textBlocks.push({
@@ -207,7 +451,7 @@ export async function extractDeepPageResources(webContents) {
         });
       }
     } catch {
-      // Cross-origin destroyed frame or inaccessible PDF plugin frame — safely skip
+      // Cross-origin destroyed frame or PDF plugin frame — safely skip
     }
   }
 
@@ -216,10 +460,16 @@ export async function extractDeepPageResources(webContents) {
 
 /**
  * Walks an Articulate Rise 360 / Schulich HTML multi-lesson sidebar module (across main frame or iframe!),
- * clicking each lesson, expanding accordions/tabs, discovering any embedded PDFs/Panopto videos hidden inside
- * individual lessons, capturing all lesson text into a clean `.txt` file AND printing a visual PDF snapshot!
+ * clicking each lesson, expanding accordions/tabs, discovering ALL embedded PDF/PPTX/DOCX attachment links
+ * AND embedded Panopto videos hidden inside individual lessons, capturing structured text AND (optionally)
+ * printing a visual PDF snapshot ONLY for web-only modules with no downloadable slides!
  */
-export async function walkRiseModuleAndCapture(webContents, destDir, sessionTitle) {
+export async function walkRiseModuleAndCapture(
+  webContents,
+  destDir,
+  sessionTitle,
+  options = { generateVisualPdf: true }
+) {
   const frames = getAllFramesSafe(webContents);
   const discoveredFiles = [];
   const discoveredPanopto = [];
@@ -227,7 +477,6 @@ export async function walkRiseModuleAndCapture(webContents, destDir, sessionTitl
   const seenFileUrls = new Set();
   const seenPanoptoUrls = new Set();
 
-  // Locate whichever frame hosts the Rise 360 / HTML sidebar navigation
   let moduleFrame = null;
   let lessonCount = 0;
 
@@ -252,7 +501,7 @@ export async function walkRiseModuleAndCapture(webContents, destDir, sessionTitl
       `);
       if (count >= 2) {
         moduleFrame = f;
-        lessonCount = Math.min(18, count);
+        lessonCount = Math.min(20, count);
         break;
       }
     } catch {
@@ -260,7 +509,6 @@ export async function walkRiseModuleAndCapture(webContents, destDir, sessionTitl
     }
   }
 
-  // If this is a multi-lesson Rise / HTML module, walk each sidebar lesson cleanly!
   if (moduleFrame && lessonCount >= 2) {
     for (let i = 0; i < lessonCount; i += 1) {
       try {
@@ -305,11 +553,10 @@ export async function walkRiseModuleAndCapture(webContents, destDir, sessionTitl
           lessonSections.push(`=== ${lessonLabel} ===\n${combinedLessonText}`);
         }
       } catch {
-        // continue to next lesson
+        // continue
       }
     }
   } else {
-    // Single-page HTML / Elentra module capture
     const deep = await extractDeepPageResources(webContents);
     for (const fl of deep.files) {
       if (!seenFileUrls.has(fl.url)) {
@@ -340,23 +587,9 @@ export async function walkRiseModuleAndCapture(webContents, destDir, sessionTitl
     fs.writeFileSync(textFilePath, fullText, 'utf8');
   }
 
-  // Also capture a crisp visual PDF snapshot via Chromium printToPDF() (diagrams, tables, ECGs!)
-  try {
-    const pdfBuf = await webContents.printToPDF({
-      printBackground: true,
-      pageSize: 'Letter',
-      margins: { top: 0.4, bottom: 0.4, left: 0.4, right: 0.4 },
-    });
-    if (pdfBuf && pdfBuf.length > 4000) {
-      const pdfName = sanitizeFileName(
-        `${sessionTitle} - Module Visual Snapshot.pdf`,
-        'module_snapshot.pdf'
-      );
-      pdfFilePath = path.join(destDir, pdfName);
-      fs.writeFileSync(pdfFilePath, pdfBuf);
-    }
-  } catch {
-    // non-fatal if printToPDF unavailable
+  // Only generate visual printToPDF snapshot when explicitly requested AND no real downloadable files were found
+  if (options?.generateVisualPdf && discoveredFiles.length === 0) {
+    pdfFilePath = await generateVisualModulePdf(webContents, destDir, sessionTitle);
   }
 
   return {
@@ -398,9 +631,29 @@ export function cuesToSrtString(cues) {
   return lines.join('\n');
 }
 
+function parseSrtTextToCues(srtText = '') {
+  const blocks = String(srtText || '').trim().split(/\r?\n\r?\n+/);
+  const cues = [];
+  for (const blk of blocks) {
+    const lines = blk.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const arrowIdx = lines.findIndex((l) => l.includes('-->'));
+    if (arrowIdx === -1) continue;
+    const startMatch = lines[arrowIdx].match(/^(\d{1,2}:\d{2}:\d{2})/);
+    const text = lines.slice(arrowIdx + 1).join(' ').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+    if (!text) continue;
+    cues.push({
+      startSecs: startMatch ? (parseTimeStrToSecs(startMatch[1]) ?? 0) : 0,
+      text,
+    });
+  }
+  return cues;
+}
+
 /**
- * Scrapes Panopto's rendered Captions DOM directly from ANY frame in `webContents`
- * (works even when Panopto disables "Download Captions" / GenerateSRT.ashx!).
+ * Scrapes Panopto's captions from any Panopto frame (best on FULL `Viewer.aspx?id=<UUID>`):
+ *   Strategy A1: Panopto's authenticated `/Panopto/Pages/Viewer/DeliveryInfo.aspx` JSON API (auto-detecting language!)
+ *   Strategy A2: Authenticated `/Panopto/Pages/Transcription/GenerateSRT.ashx` from inside the Panopto origin
+ *   Strategy B:  Click Captions/Transcript sidebar tab in Panopto Full Viewer DOM & collect rows across virtual scroll!
  */
 export async function scrapePanoptoCaptionsFromWebContents(webContents) {
   const frames = getAllFramesSafe(webContents);
@@ -410,11 +663,111 @@ export async function scrapePanoptoCaptionsFromWebContents(webContents) {
     if (!/panopto/i.test(url)) continue;
 
     try {
+      const deliveryId = extractPanoptoDeliveryId(url);
+
+      // Strategy A1 & A2: Query Panopto's own authenticated Viewer endpoints from INSIDE the Panopto origin
+      if (deliveryId) {
+        const apiResult = await frame.executeJavaScript(`
+          (async () => {
+            const deliveryId = ${JSON.stringify(deliveryId)};
+
+            const extractArr = (data) => {
+              const arr = Array.isArray(data) ? data : (data?.Captions || data?.captions || null);
+              if (!Array.isArray(arr) || arr.length === 0) return null;
+              const cleaned = arr
+                .map((c) => ({
+                  startSecs: typeof c.Time === 'number' ? c.Time : (typeof c.time === 'number' ? c.time : 0),
+                  text: String(c.Caption || c.caption || c.Text || c.text || '').replace(/\\s+/g, ' ').trim(),
+                }))
+                .filter((c) => c.text.length > 0);
+              return cleaned.length >= 2 ? cleaned : null;
+            };
+
+            const postDeliveryInfo = async (params) => {
+              const form = new URLSearchParams(params);
+              const res = await fetch('/Panopto/Pages/Viewer/DeliveryInfo.aspx', {
+                method: 'POST',
+                credentials: 'include',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+                body: form.toString(),
+              });
+              if (!res.ok) return null;
+              try {
+                return await res.json();
+              } catch {
+                return null;
+              }
+            };
+
+            try {
+              // 1. Try default caption language (omitting language param)
+              let cues = extractArr(await postDeliveryInfo({ deliveryId, getCaptions: 'true', responseType: 'json' }));
+              if (cues) return { kind: 'cues', cues };
+
+              // 2. Try explicit language=0 (US English) and language=1 (UK/CA/ASR)
+              for (const lang of ['0', '1', '2']) {
+                cues = extractArr(await postDeliveryInfo({ deliveryId, getCaptions: 'true', language: lang, responseType: 'json' }));
+                if (cues) return { kind: 'cues', cues };
+              }
+
+              // 3. Ask DeliveryInfo for AvailableLanguages and try each listed language
+              const meta = await postDeliveryInfo({ deliveryId, responseType: 'json' });
+              const langs = meta?.Delivery?.AvailableLanguages || meta?.AvailableLanguages || [];
+              if (Array.isArray(langs)) {
+                for (const l of langs.slice(0, 5)) {
+                  const langId = typeof l === 'object' ? (l.Id ?? l.Language ?? l.id) : l;
+                  if (langId === undefined || langId === null) continue;
+                  cues = extractArr(await postDeliveryInfo({
+                    deliveryId,
+                    getCaptions: 'true',
+                    language: String(langId),
+                    responseType: 'json',
+                  }));
+                  if (cues) return { kind: 'cues', cues };
+                }
+              }
+
+              // 4. Try same-origin GenerateSRT.ashx with browser cookies/referer
+              for (const qs of ['?id=' + encodeURIComponent(deliveryId), '?id=' + encodeURIComponent(deliveryId) + '&language=0']) {
+                const srtRes = await fetch('/Panopto/Pages/Transcription/GenerateSRT.ashx' + qs, {
+                  method: 'GET',
+                  credentials: 'include',
+                });
+                if (srtRes.ok) {
+                  const txt = await srtRes.text();
+                  if (txt && txt.includes('-->')) return { kind: 'srt', srtText: txt };
+                }
+              }
+            } catch {}
+            return null;
+          })();
+        `);
+
+        if (apiResult?.kind === 'cues' && Array.isArray(apiResult.cues) && apiResult.cues.length >= 2) {
+          return {
+            panoptoUrl: toPanoptoViewerUrl(url),
+            cues: apiResult.cues,
+            srtText: cuesToSrtString(apiResult.cues),
+          };
+        }
+        if (apiResult?.kind === 'srt' && apiResult.srtText) {
+          const parsed = parseSrtTextToCues(apiResult.srtText);
+          if (parsed.length >= 2) {
+            return {
+              panoptoUrl: toPanoptoViewerUrl(url),
+              cues: parsed,
+              srtText: apiResult.srtText,
+            };
+          }
+        }
+      }
+
+      // Strategy B: Click the Captions sidebar tab in Panopto Full Viewer DOM & collect rows across virtual scroll!
       const rawCues = await frame.executeJavaScript(`
         (async () => {
-          // 1. Click Panopto's "Captions" sidebar tab if not already active
           const tabCandidates = [
             document.querySelector('#transcriptTabHeader'),
+            document.querySelector('#captionsTabHeader'),
             document.querySelector('[data-tab="captions"]'),
             document.querySelector('button[aria-label*="Caption" i]'),
             document.querySelector('[title*="Caption" i]'),
@@ -423,26 +776,10 @@ export async function scrapePanoptoCaptionsFromWebContents(webContents) {
             ),
           ].filter(Boolean);
 
-          for (const btn of tabCandidates.slice(0, 2)) {
+          for (const btn of tabCandidates.slice(0, 3)) {
             try { btn.click(); } catch {}
           }
-          await new Promise((r) => setTimeout(r, 1100));
 
-          // 2. Scroll the caption list container slightly so lazy rows populate
-          const scroller =
-            document.querySelector('#transcriptTabPane .event-tab-scroll-pane, #transcriptTabPane, .event-tab-list, [class*="transcript" i], [class*="caption" i]');
-          if (scroller && scroller.scrollHeight > scroller.clientHeight) {
-            for (let y = 0; y <= scroller.scrollHeight; y += 500) {
-              scroller.scrollTop = y;
-              await new Promise((r) => setTimeout(r, 80));
-            }
-            scroller.scrollTop = 0;
-          }
-
-          const cues = [];
-          const seen = new Set();
-
-          // 3. Primary Panopto DOM selectors (Standard Viewer + Embedded Viewer)
           const rowSelectors = [
             '#transcriptTabPane .index-event-row',
             '#transcriptTabPane li',
@@ -452,37 +789,66 @@ export async function scrapePanoptoCaptionsFromWebContents(webContents) {
             '[class*="caption-row" i]',
           ];
 
-          for (const sel of rowSelectors) {
-            const rows = Array.from(document.querySelectorAll(sel));
-            if (rows.length === 0) continue;
-            for (const row of rows) {
-              const textEl =
-                row.querySelector('.event-text, [class*="event-text"], [class*="caption-text"], span:first-child') || row;
-              const timeEl =
-                row.querySelector('.event-time, [class*="event-time"], [class*="timestamp"], time');
-              let txt = (textEl.innerText || textEl.textContent || '').replace(/\\s+/g, ' ').trim();
-              let tm = (timeEl?.innerText || timeEl?.textContent || '').trim();
+          // Wait up to 3.5 seconds for Captions DOM rows to hydrate
+          for (let attempt = 0; attempt < 10; attempt += 1) {
+            const hasRows = rowSelectors.some((sel) => document.querySelectorAll(sel).length >= 2);
+            if (hasRows) break;
+            await new Promise((r) => setTimeout(r, 350));
+          }
 
-              if (!tm) {
-                const rowFull = (row.innerText || row.textContent || '').trim();
-                const m = rowFull.match(/(\\d{1,2}:\\d{2}(?::\\d{2})?)/);
-                if (m) {
-                  tm = m[1];
-                  txt = rowFull.replace(m[1], '').replace(/\\s+/g, ' ').trim();
-                }
-              } else {
-                txt = txt.replace(tm, '').replace(/\\s+/g, ' ').trim();
-              }
+          const cues = [];
+          const seen = new Set();
 
-              if (tm && txt && txt.length >= 2) {
-                const key = tm + '|' + txt;
-                if (!seen.has(key)) {
-                  seen.add(key);
-                  cues.push({ timeStr: tm, text: txt });
+          const harvestVisibleRows = () => {
+            for (const sel of rowSelectors) {
+              const rows = Array.from(document.querySelectorAll(sel));
+              if (rows.length === 0) continue;
+              let foundInSel = 0;
+              for (const row of rows) {
+                const textEl =
+                  row.querySelector('.event-text, [class*="event-text"], [class*="caption-text"], span:first-child') || row;
+                const timeEl =
+                  row.querySelector('.event-time, [class*="event-time"], [class*="timestamp"], time');
+                let txt = (textEl.innerText || textEl.textContent || '').replace(/\\s+/g, ' ').trim();
+                let tm = (timeEl?.innerText || timeEl?.textContent || '').trim();
+
+                if (!tm) {
+                  const rowFull = (row.innerText || row.textContent || '').trim();
+                  const m = rowFull.match(/(\\d{1,2}:\\d{2}(?::\\d{2})?)/);
+                  if (m) {
+                    tm = m[1];
+                    txt = rowFull.replace(m[1], '').replace(/\\s+/g, ' ').trim();
+                  }
+                } else {
+                  txt = txt.replace(tm, '').replace(/\\s+/g, ' ').trim();
+                }
+
+                if (tm && txt && txt.length >= 2) {
+                  foundInSel += 1;
+                  const key = tm + '|' + txt;
+                  if (!seen.has(key)) {
+                    seen.add(key);
+                    cues.push({ timeStr: tm, text: txt });
+                  }
                 }
               }
+              if (foundInSel >= 2) break;
             }
-            if (cues.length >= 3) break;
+          };
+
+          harvestVisibleRows();
+
+          // Scroll through virtualized caption pane collecting cues at EVERY step!
+          const scroller =
+            document.querySelector('#transcriptTabPane .event-tab-scroll-pane, #transcriptTabPane, .event-tab-list, [class*="transcript" i], [class*="caption" i]');
+          if (scroller && scroller.scrollHeight > scroller.clientHeight + 20) {
+            const step = Math.max(240, Math.floor(scroller.clientHeight * 0.75));
+            for (let y = 0; y <= scroller.scrollHeight + step; y += step) {
+              scroller.scrollTop = y;
+              await new Promise((r) => setTimeout(r, 110));
+              harvestVisibleRows();
+            }
+            scroller.scrollTop = 0;
           }
 
           return cues;
@@ -499,7 +865,7 @@ export async function scrapePanoptoCaptionsFromWebContents(webContents) {
           .filter((c) => c.text.length > 0);
         if (normalized.length > 0) {
           return {
-            panoptoUrl: url,
+            panoptoUrl: toPanoptoViewerUrl(url),
             cues: normalized,
             srtText: cuesToSrtString(normalized),
           };
@@ -514,10 +880,14 @@ export async function scrapePanoptoCaptionsFromWebContents(webContents) {
 }
 
 /**
- * Opens a Panopto URL in a hidden authenticated Electron BrowserWindow and scrapes its
- * rendered Captions DOM with timestamps (fallback when GenerateSRT.ashx is disabled!).
+ * ALWAYS converts an embedded `Embed.aspx?id=...` URL into the FULL Panopto `Viewer.aspx?id=...` URL,
+ * opens it in a hidden authenticated `persist:schulich` Chromium window, waits for any SAML/OIDC SSO
+ * bounce to settle, and extracts ALL timestamped captions!
  */
 export async function openAndScrapePanoptoCaptions(partition, panoptoUrl, destDir, sessionTitle) {
+  const fullViewerUrl = toPanoptoViewerUrl(panoptoUrl);
+  if (!fullViewerUrl) return null;
+
   const win = new BrowserWindow({
     show: false,
     width: 1280,
@@ -530,11 +900,51 @@ export async function openAndScrapePanoptoCaptions(partition, panoptoUrl, destDi
   });
 
   try {
-    await win.loadURL(panoptoUrl);
-    await new Promise((r) => setTimeout(r, 2600));
+    await win.loadURL(fullViewerUrl).catch(() => {});
 
-    const scraped = await scrapePanoptoCaptionsFromWebContents(win.webContents);
-    if (!scraped || !scraped.srtText) return null;
+    // Wait up to 12 seconds for any Western/Microsoft SAML SSO bounce to land back on Panopto Viewer
+    let landedOnPanopto = false;
+    let looksLikeInteractiveLogin = false;
+    for (let i = 0; i < 20; i += 1) {
+      if (win.isDestroyed()) return null;
+      const curUrl = String(win.webContents.getURL() || '');
+      const isLoginHost = /login\.microsoftonline|idp\.uwo|shibboleth|duosecurity|\/Panopto\/Pages\/Auth\/Login/i.test(curUrl);
+      if (/panopto\.com/i.test(curUrl) && !isLoginHost) {
+        landedOnPanopto = true;
+        break;
+      }
+      if (isLoginHost && i >= 8) {
+        looksLikeInteractiveLogin = true;
+      }
+      await new Promise((r) => setTimeout(r, 600));
+    }
+
+    if (!landedOnPanopto) {
+      return {
+        needsAuth: true,
+        panoptoUrl: fullViewerUrl,
+        reason: looksLikeInteractiveLogin
+          ? 'Panopto requires a quick Western SSO sign-in'
+          : 'Panopto Viewer did not finish authenticating in time',
+      };
+    }
+
+    // Allow Panopto Viewer React/jQuery captions widget to finish loading
+    await new Promise((r) => setTimeout(r, 2200));
+
+    let scraped = await scrapePanoptoCaptionsFromWebContents(win.webContents);
+    if (!scraped || !scraped.srtText) {
+      await new Promise((r) => setTimeout(r, 2500));
+      scraped = await scrapePanoptoCaptionsFromWebContents(win.webContents);
+    }
+
+    if (!scraped || !scraped.srtText) {
+      return {
+        needsAuth: false,
+        noCaptionsFound: true,
+        panoptoUrl: fullViewerUrl,
+      };
+    }
 
     fs.mkdirSync(destDir, { recursive: true });
     const safeName = sanitizeFileName(`${sessionTitle}_panopto.srt`, 'panopto_captions.srt');
@@ -545,7 +955,7 @@ export async function openAndScrapePanoptoCaptions(partition, panoptoUrl, destDi
       localPath: fullPath,
       fileName: safeName,
       cueCount: scraped.cues.length,
-      panoptoUrl: scraped.panoptoUrl || panoptoUrl,
+      panoptoUrl: fullViewerUrl,
     };
   } finally {
     if (!win.isDestroyed()) win.destroy();

@@ -5,8 +5,15 @@ import { BaseWindow, WebContentsView, ipcMain, session } from 'electron';
 import { ELENTRA_BASE_URL, KEVIN_OS_URL, ONEDRIVE_SCHULICH_ROOT } from './config.mjs';
 import { ingestLocalStudyFile } from './doc-processor.mjs';
 import {
+  downloadFileWithSchulichSession,
+  extractDeepPageResources,
+  extractPanoptoDeliveryId,
+  generateVisualModulePdf,
+  openAndScrapePanoptoCaptions,
   sanitizeFileName,
   scrapePanoptoCaptionsFromWebContents,
+  toPanoptoViewerUrl,
+  triggerEmbeddedAttachmentClicks,
   walkRiseModuleAndCapture,
 } from './module-extractors.mjs';
 import { SCHULICH_PARTITION } from './elentra-panopto-puller.mjs';
@@ -18,8 +25,10 @@ const TOOLBAR_HEIGHT = 60;
  * Opens any Elentra event / Rise 360 HTML module / Panopto recording inside a visible,
  * persistent-SSO Chromium window with a permanently pinned Kevin-OS Capture Bar on top:
  *  - Auto-routes ANY clicked file download (.pdf/.pptx/.docx) straight into OneDrive Block/Week + Kevin-OS card
- *  - 1-Click "Capture Module Text & PDF" (expands accordions, walks Rise sidebar lessons + printToPDF snapshot)
- *  - 1-Click "Grab Panopto Captions" (reads rendered Panopto Captions sidebar DOM with [mm:ss] timestamps!)
+ *  - 1-Click "Download Slides & Capture Module" (walks Rise lessons, downloads REAL embedded PDFs/PPTXs/DOCXs,
+ *    extracts module text, and ONLY takes a printToPDF visual snapshot if the module truly has NO downloadable files!)
+ *  - 1-Click "Grab Panopto Captions" (finds embedded Embed.aspx iframes, converts them to FULL Viewer.aspx?id=...,
+ *    and pulls timestamped captions via DeliveryInfo API + Captions sidebar DOM without needing an external browser!)
  */
 export class InteractiveModuleCaptureManager {
   constructor(pdfRendererFn = null, onCaptureEvent = null) {
@@ -29,6 +38,8 @@ export class InteractiveModuleCaptureManager {
     this.toolbarView = null;
     this.contentView = null;
     this.activeContext = null;
+    this.discoveredPanoptoUrls = [];
+    this.sessionDownloadCount = 0;
     this.downloadHooked = false;
     this.ipcRegistered = false;
   }
@@ -52,6 +63,17 @@ export class InteractiveModuleCaptureManager {
     if (this.toolbarView && !this.toolbarView.webContents.isDestroyed()) {
       const js = `window.__setCaptureUrl && window.__setCaptureUrl(${JSON.stringify(url || '')});`;
       void this.toolbarView.webContents.executeJavaScript(js).catch(() => {});
+    }
+  }
+
+  rememberPanoptoUrls(items = []) {
+    for (const item of items) {
+      const raw = typeof item === 'string' ? item : item?.url;
+      const viewerUrl = toPanoptoViewerUrl(raw);
+      if (!viewerUrl || !/panopto\.com/i.test(viewerUrl)) continue;
+      if (!this.discoveredPanoptoUrls.includes(viewerUrl)) {
+        this.discoveredPanoptoUrls.push(viewerUrl);
+      }
     }
   }
 
@@ -80,13 +102,14 @@ export class InteractiveModuleCaptureManager {
           this.sendToolbarStatus(`Download ${state}: ${safeName}`, 'error');
           return;
         }
+        this.sessionDownloadCount += 1;
         try {
           const ing = await ingestLocalStudyFile(savePath, {
             sessionId: ctx.sessionId,
             blockId: ctx.blockId || null,
             sessionTitle: ctx.sessionTitle,
             pdfRendererFn: this.pdfRendererFn,
-            panoptoUrl: ctx.panoptoUrl || undefined,
+            panoptoUrl: this.discoveredPanoptoUrls[0] || ctx.panoptoUrl || undefined,
             runVisionOcrOnDiagrams: false,
           });
           const msg = `Attached "${ing?.cleanFileName || safeName}"${ing?.slideCount ? ` (${ing.slideCount} slides)` : ''} to card!`;
@@ -123,12 +146,86 @@ export class InteractiveModuleCaptureManager {
       if (!wc || wc.isDestroyed() || !ctx) return { ok: false, error: 'No active capture session' };
 
       try {
-        this.sendToolbarStatus('Expanding accordions, walking lessons & printing visual PDF...', 'info');
-        const destDir = path.join(this.getDestDir(ctx), 'Module Content');
-        const result = await walkRiseModuleAndCapture(wc, destDir, ctx.sessionTitle);
+        this.sendToolbarStatus('Scanning lessons & expanding accordions for embedded slides & text...', 'info');
+        const baseDir = this.getDestDir(ctx);
+        const moduleDir = path.join(baseDir, 'Module Content');
+        const downloadsDir = path.join(baseDir, 'Downloads');
 
-        let attachedCount = 0;
-        if (result.textFilePath) {
+        // 1. Walk Rise 360 lessons & discover ALL embedded file links, Panopto iframes & structured text
+        //    (Do NOT print visual PDF yet — only do that if ZERO real files exist!)
+        const result = await walkRiseModuleAndCapture(wc, moduleDir, ctx.sessionTitle, {
+          generateVisualPdf: false,
+        });
+
+        // Cache any Panopto URLs discovered across lessons (normalized to FULL Viewer.aspx?id=...)
+        if (result.discoveredPanopto?.length > 0) {
+          this.rememberPanoptoUrls(result.discoveredPanopto);
+          if (ctx.sessionId) {
+            await fetch(`${KEVIN_OS_URL}/api/school/sessions`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                id: ctx.sessionId,
+                panopto_url: this.discoveredPanoptoUrls[0],
+              }),
+            }).catch(() => {});
+          }
+        }
+
+        // 2. Actually DOWNLOAD every real embedded PDF/PPTX/DOCX/XLSX/SRT/VTT file found inside the module!
+        const downloadedNames = [];
+        const discoveredFiles = result.discoveredFiles || [];
+        if (discoveredFiles.length > 0) {
+          this.sendToolbarStatus(
+            `Found ${discoveredFiles.length} embedded file link(s) — downloading real files to Drive...`,
+            'info'
+          );
+          for (const f of discoveredFiles) {
+            try {
+              const cleanLabel = String(f.label || '').trim();
+              const isGenericLabel = /^(download|file|attachment|module attachment|embedded pdf|pdf|slides?)$/i.test(cleanLabel);
+              const preferredName = !isGenericLabel && cleanLabel.length >= 3
+                ? cleanLabel
+                : ctx.sessionTitle;
+
+              const dl = await downloadFileWithSchulichSession(
+                SCHULICH_PARTITION,
+                f.url,
+                downloadsDir,
+                preferredName
+              );
+              const ing = await ingestLocalStudyFile(dl.localPath, {
+                sessionId: ctx.sessionId,
+                blockId: ctx.blockId || null,
+                sessionTitle: ctx.sessionTitle,
+                pdfRendererFn: this.pdfRendererFn,
+                panoptoUrl: this.discoveredPanoptoUrls[0] || ctx.panoptoUrl || undefined,
+                runVisionOcrOnDiagrams: false,
+              });
+              downloadedNames.push(ing?.cleanFileName || dl.fileName);
+            } catch {
+              // Skip non-binary links cleanly (e.g., HTML web links inside attachment blocks)
+            }
+          }
+        }
+
+        // 3. Fallback for JS-button / blob: attachment downloads: click Rise attachment buttons & watch will-download
+        let clickTriggeredDownloads = 0;
+        if (downloadedNames.length === 0) {
+          const beforeCount = this.sessionDownloadCount;
+          const clicked = await triggerEmbeddedAttachmentClicks(wc);
+          if (clicked > 0) {
+            this.sendToolbarStatus(`Triggered ${clicked} embedded attachment button(s) — waiting for download...`, 'info');
+            await new Promise((r) => setTimeout(r, 2800));
+            clickTriggeredDownloads = Math.max(0, this.sessionDownloadCount - beforeCount);
+          }
+        }
+
+        const totalRealFiles = downloadedNames.length + clickTriggeredDownloads;
+        let attachedCount = totalRealFiles;
+
+        // 4. Always attach extracted module web text if substantial (supplements slides OR serves web-only modules)
+        if (result.textFilePath && result.extractedChars >= 120) {
           await ingestLocalStudyFile(result.textFilePath, {
             sessionId: ctx.sessionId,
             blockId: ctx.blockId || null,
@@ -137,38 +234,50 @@ export class InteractiveModuleCaptureManager {
           });
           attachedCount += 1;
         }
-        if (result.pdfFilePath) {
-          await ingestLocalStudyFile(result.pdfFilePath, {
-            sessionId: ctx.sessionId,
-            blockId: ctx.blockId || null,
-            sessionTitle: ctx.sessionTitle,
-            pdfRendererFn: this.pdfRendererFn,
-            runVisionOcrOnDiagrams: false,
-          });
-          attachedCount += 1;
+
+        // 5. Smart Visual Snapshot rule: ONLY take printToPDF() when ZERO real files were downloadable (web-only module!)
+        let visualPdfPath = null;
+        if (totalRealFiles === 0) {
+          this.sendToolbarStatus('Web-only module (no downloadable slides) — saving Visual PDF snapshot...', 'info');
+          visualPdfPath = await generateVisualModulePdf(wc, moduleDir, ctx.sessionTitle);
+          if (visualPdfPath) {
+            await ingestLocalStudyFile(visualPdfPath, {
+              sessionId: ctx.sessionId,
+              blockId: ctx.blockId || null,
+              sessionTitle: ctx.sessionTitle,
+              pdfRendererFn: this.pdfRendererFn,
+              runVisionOcrOnDiagrams: false,
+            });
+            attachedCount += 1;
+          }
         }
 
-        // Save Panopto URL if discovered inside module
-        if (result.discoveredPanopto?.[0]?.url && ctx.sessionId) {
-          await fetch(`${KEVIN_OS_URL}/api/school/sessions`, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              id: ctx.sessionId,
-              panopto_url: result.discoveredPanopto[0].url,
-            }),
-          }).catch(() => {});
+        const panoptoHint = this.discoveredPanoptoUrls.length > 0
+          ? ` · 🎥 ${this.discoveredPanoptoUrls.length} Panopto video(s) ready`
+          : '';
+
+        let msg = '';
+        if (totalRealFiles > 0) {
+          const preview = downloadedNames.slice(0, 2).join(', ');
+          msg = `Downloaded ${totalRealFiles} real embedded file(s)${preview ? ` (${preview})` : ''}${result.textFilePath ? ` + module text (${result.lessonsWalked} lessons)` : ''} → attached to card!${panoptoHint}`;
+        } else {
+          msg = `Web-only module: captured ${result.lessonsWalked} lesson(s) (${result.extractedChars.toLocaleString()} chars)${visualPdfPath ? ' + Visual PDF' : ''} → attached to card!${panoptoHint}`;
         }
 
-        const msg = `Captured ${result.lessonsWalked} lesson(s) (${result.extractedChars.toLocaleString()} chars) + Visual PDF → attached to card!`;
         this.sendToolbarStatus(`✅ ${msg}`, 'success');
         this.onCaptureEvent({
           sessionId: ctx.sessionId,
-          kind: 'module_snapshot',
-          fileName: path.basename(result.pdfFilePath || result.textFilePath || 'Module Snapshot'),
+          kind: totalRealFiles > 0 ? 'download' : 'module_snapshot',
+          fileName: downloadedNames[0] || path.basename(visualPdfPath || result.textFilePath || 'Module Content'),
           detail: msg,
         });
-        return { ok: true, attachedCount, detail: msg };
+        return {
+          ok: true,
+          attachedCount,
+          realFilesDownloaded: totalRealFiles,
+          panoptoCount: this.discoveredPanoptoUrls.length,
+          detail: msg,
+        };
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Capture failed';
         this.sendToolbarStatus(`❌ ${msg}`, 'error');
@@ -182,45 +291,152 @@ export class InteractiveModuleCaptureManager {
       if (!wc || wc.isDestroyed() || !ctx) return { ok: false, error: 'No active capture session' };
 
       try {
-        this.sendToolbarStatus('Scanning Panopto frames & reading Captions sidebar DOM...', 'info');
-        const scraped = await scrapePanoptoCaptionsFromWebContents(wc);
-        if (!scraped || !scraped.srtText) {
-          const msg = 'No Panopto captions found on this page yet. Open the Panopto video & Captions tab first, or copy-paste into Kevin-OS.';
+        this.sendToolbarStatus('Finding embedded Panopto videos & opening full Panopto Viewer for captions...', 'info');
+        const transcriptDir = path.join(this.getDestDir(ctx), 'Transcripts');
+        fs.mkdirSync(transcriptDir, { recursive: true });
+
+        // 1. Discover ALL Panopto URLs (current page + nested iframes + cached Rise lessons + card URL)
+        const currentUrl = String(wc.getURL() || '');
+        if (/panopto\.com/i.test(currentUrl)) {
+          this.rememberPanoptoUrls([currentUrl]);
+        }
+        const deep = await extractDeepPageResources(wc);
+        this.rememberPanoptoUrls(deep.panoptoUrls || []);
+        if (ctx.panoptoUrl) {
+          this.rememberPanoptoUrls([ctx.panoptoUrl]);
+        }
+
+        // If nothing found on the current lesson yet and this looks like a multi-lesson Rise module, walk lessons to locate embedded Panopto videos!
+        if (this.discoveredPanoptoUrls.length === 0 && deep.textBlocks?.some((b) => b.hasRiseSidebar)) {
+          this.sendToolbarStatus('Scanning other module lessons for embedded Panopto videos...', 'info');
+          const walked = await walkRiseModuleAndCapture(
+            wc,
+            path.join(this.getDestDir(ctx), 'Module Content'),
+            ctx.sessionTitle,
+            { generateVisualPdf: false }
+          );
+          this.rememberPanoptoUrls(walked.discoveredPanopto || []);
+        }
+
+        const candidateViewerUrls = [...this.discoveredPanoptoUrls];
+        const grabbedDeliveryIds = new Set();
+        let totalCues = 0;
+        let totalVideosGrabbed = 0;
+        let lastSavedFile = '';
+        let authRequiredUrl = '';
+
+        // 2. First try scraping directly from any currently loaded Panopto frame (fast path if already on Viewer.aspx or DeliveryInfo works from Embed.aspx!)
+        const directScraped = await scrapePanoptoCaptionsFromWebContents(wc);
+        if (directScraped?.srtText) {
+          const directId = extractPanoptoDeliveryId(directScraped.panoptoUrl);
+          if (directId) grabbedDeliveryIds.add(directId);
+          this.rememberPanoptoUrls([directScraped.panoptoUrl]);
+
+          const safeName = sanitizeFileName(`${ctx.sessionTitle}_panopto.srt`, 'panopto_captions.srt');
+          const fullPath = path.join(transcriptDir, safeName);
+          fs.writeFileSync(fullPath, directScraped.srtText, 'utf8');
+
+          await ingestLocalStudyFile(fullPath, {
+            sessionId: ctx.sessionId,
+            blockId: ctx.blockId || null,
+            sessionTitle: ctx.sessionTitle,
+            fileType: 'transcript_srt',
+            panoptoUrl: directScraped.panoptoUrl || candidateViewerUrls[0] || undefined,
+            panoptoDeliveryId: directId || undefined,
+          });
+          totalVideosGrabbed += 1;
+          totalCues += directScraped.cues.length;
+          lastSavedFile = safeName;
+        }
+
+        // 3. For every remaining discovered Panopto video (converting Embed.aspx -> FULL Viewer.aspx?id=...),
+        //    open the FULL Panopto Web Viewer in the authenticated persist:schulich session behind the scenes!
+        const remainingUrls = candidateViewerUrls.filter((u) => {
+          const id = extractPanoptoDeliveryId(u);
+          return !id || !grabbedDeliveryIds.has(id);
+        });
+
+        for (let i = 0; i < Math.min(remainingUrls.length, 6); i += 1) {
+          const viewerUrl = remainingUrls[i];
+          const vidId = extractPanoptoDeliveryId(viewerUrl);
+          this.sendToolbarStatus(
+            `Opening full Panopto Viewer (${i + 1}/${Math.min(remainingUrls.length, 6)}) in background to extract captions...`,
+            'info'
+          );
+
+          const suffixTitle =
+            candidateViewerUrls.length > 1
+              ? `${ctx.sessionTitle} - Video ${totalVideosGrabbed + 1}`
+              : ctx.sessionTitle;
+
+          const res = await openAndScrapePanoptoCaptions(
+            SCHULICH_PARTITION,
+            viewerUrl,
+            transcriptDir,
+            suffixTitle
+          );
+
+          if (res?.localPath) {
+            if (vidId) grabbedDeliveryIds.add(vidId);
+            await ingestLocalStudyFile(res.localPath, {
+              sessionId: ctx.sessionId,
+              blockId: ctx.blockId || null,
+              sessionTitle: ctx.sessionTitle,
+              fileType: 'transcript_srt',
+              panoptoUrl: res.panoptoUrl || viewerUrl,
+              panoptoDeliveryId: vidId || undefined,
+            });
+            totalVideosGrabbed += 1;
+            totalCues += res.cueCount || 0;
+            lastSavedFile = res.fileName;
+          } else if (res?.needsAuth && !authRequiredUrl) {
+            authRequiredUrl = res.panoptoUrl || viewerUrl;
+          }
+        }
+
+        // Persist the full Viewer.aspx URL onto the Kevin-OS session card
+        const primaryViewerUrl = this.discoveredPanoptoUrls[0] || candidateViewerUrls[0] || '';
+        if (primaryViewerUrl && ctx.sessionId) {
+          await fetch(`${KEVIN_OS_URL}/api/school/sessions`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: ctx.sessionId, panopto_url: primaryViewerUrl }),
+          }).catch(() => {});
+        }
+
+        if (totalVideosGrabbed > 0) {
+          const msg = `Grabbed ${totalCues} timestamped captions from ${totalVideosGrabbed} Panopto video(s) → attached to card!`;
+          this.sendToolbarStatus(`✅ ${msg}`, 'success');
+          this.onCaptureEvent({
+            sessionId: ctx.sessionId,
+            kind: 'panopto_captions',
+            fileName: lastSavedFile || `${ctx.sessionTitle}_panopto.srt`,
+            detail: msg,
+          });
+          return { ok: true, cueCount: totalCues, videoCount: totalVideosGrabbed, detail: msg };
+        }
+
+        // If Panopto needed a quick Western SSO/Duo tap OR still showed no captions in background,
+        // open the FULL Viewer.aspx?id=... directly inside this Capture Window so Kevin can see the Captions tab!
+        if (authRequiredUrl) {
+          void wc.loadURL(authRequiredUrl);
+          const msg = 'Opened full Panopto Viewer below — sign in with Western SSO once, then click "Grab Panopto Captions" again!';
+          this.sendToolbarStatus(`🔐 ${msg}`, 'error');
+          return { ok: false, needsAuth: true, error: msg };
+        }
+
+        if (primaryViewerUrl) {
+          if (!currentUrl.includes('/Panopto/Pages/Viewer.aspx')) {
+            void wc.loadURL(primaryViewerUrl);
+          }
+          const msg = 'Opened full Panopto Viewer below — check the Captions tab (click Grab Panopto Captions again once loaded, or copy-paste into Kevin-OS).';
           this.sendToolbarStatus(`⚠️ ${msg}`, 'error');
           return { ok: false, error: msg };
         }
 
-        const transcriptDir = path.join(this.getDestDir(ctx), 'Transcripts');
-        fs.mkdirSync(transcriptDir, { recursive: true });
-        const safeName = sanitizeFileName(`${ctx.sessionTitle}_panopto.srt`, 'panopto_captions.srt');
-        const fullPath = path.join(transcriptDir, safeName);
-        fs.writeFileSync(fullPath, scraped.srtText, 'utf8');
-
-        await ingestLocalStudyFile(fullPath, {
-          sessionId: ctx.sessionId,
-          blockId: ctx.blockId || null,
-          sessionTitle: ctx.sessionTitle,
-          fileType: 'transcript_srt',
-          panoptoUrl: scraped.panoptoUrl || ctx.panoptoUrl || undefined,
-        });
-
-        if (scraped.panoptoUrl && ctx.sessionId) {
-          await fetch(`${KEVIN_OS_URL}/api/school/sessions`, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: ctx.sessionId, panopto_url: scraped.panoptoUrl }),
-          }).catch(() => {});
-        }
-
-        const msg = `Grabbed ${scraped.cues.length} timestamped Panopto captions → attached to card!`;
-        this.sendToolbarStatus(`✅ ${msg}`, 'success');
-        this.onCaptureEvent({
-          sessionId: ctx.sessionId,
-          kind: 'panopto_captions',
-          fileName: safeName,
-          detail: msg,
-        });
-        return { ok: true, cueCount: scraped.cues.length, detail: msg };
+        const msg = 'No embedded Panopto video found on this page yet. Navigate to the video lesson first, then click Grab Panopto Captions.';
+        this.sendToolbarStatus(`⚠️ ${msg}`, 'error');
+        return { ok: false, error: msg };
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Panopto caption grab failed';
         this.sendToolbarStatus(`❌ ${msg}`, 'error');
@@ -266,12 +482,12 @@ export class InteractiveModuleCaptureManager {
     <button class="nav-btn" onclick="window.captureBar.nav('reload')" title="Reload">↻</button>
     <div class="meta">
       <div class="title">Kevin-OS Capture · ${titleEsc}</div>
-      <div id="status" class="status">Auto-Download Active: click any slide PDF/PPTX/DOCX, or use the capture buttons →</div>
+      <div id="status" class="status">Auto-Download ON: click any slide PDF/PPTX/DOCX, or use the 1-click capture buttons →</div>
     </div>
   </div>
   <div class="actions">
-    <span class="pill">💾 Auto-Capture Downloads ON</span>
-    <button class="btn btn-snap" onclick="window.captureBar.snapModule()">📸 Capture Module Text &amp; PDF</button>
+    <span class="pill">💾 Auto-Capture ON</span>
+    <button class="btn btn-snap" onclick="window.captureBar.snapModule()">📥 Download Slides &amp; Capture Module</button>
     <button class="btn btn-panopto" onclick="window.captureBar.grabPanopto()">🎥 Grab Panopto Captions</button>
   </div>
   <script>
@@ -295,6 +511,9 @@ export class InteractiveModuleCaptureManager {
     this.ensureIpc();
     this.ensureDownloadInterceptor();
     this.activeContext = ctx;
+    this.discoveredPanoptoUrls = [];
+    this.sessionDownloadCount = 0;
+    if (ctx.panoptoUrl) this.rememberPanoptoUrls([ctx.panoptoUrl]);
 
     const startUrl = ctx.elentraUrl || ctx.panoptoUrl || `${ELENTRA_BASE_URL}/dashboard`;
 
@@ -345,12 +564,31 @@ export class InteractiveModuleCaptureManager {
     layout();
     win.on('resize', layout);
 
-    // Keep external popups (e.g. "Click HERE to Begin the Module" target="_blank") INSIDE the same capture view!
+    const isDirectFileUrl = (u = '') =>
+      /(\.(pdf|pptx?|docx?|xlsx?|srt|vtt)(\?|#|$)|file-event\.php|action=download)/i.test(String(u)) &&
+      !String(u).includes('#/lessons');
+
+    // Keep external popups inside this Capture Window — and trigger direct downloads for PDF/PPTX/DOCX popups
+    // so clicking an embedded slide link downloads & attaches it WITHOUT leaving the Rise module!
     contentView.webContents.setWindowOpenHandler(({ url }) => {
       if (url && /^https?:\/\//i.test(url)) {
-        void contentView.webContents.loadURL(url);
+        if (isDirectFileUrl(url)) {
+          contentView.webContents.downloadURL(url);
+        } else if (/panopto\.com/i.test(url)) {
+          void contentView.webContents.loadURL(toPanoptoViewerUrl(url));
+        } else {
+          void contentView.webContents.loadURL(url);
+        }
       }
       return { action: 'deny' };
+    });
+
+    // Also intercept same-tab clicks on inline-served .pdf/.pptx/.docx files so Chromium doesn't hijack them in a PDF viewer
+    contentView.webContents.on('will-navigate', (event, url) => {
+      if (url && /^https?:\/\//i.test(url) && isDirectFileUrl(url)) {
+        event.preventDefault();
+        contentView.webContents.downloadURL(url);
+      }
     });
 
     contentView.webContents.on('did-navigate', (_e, url) => this.sendToolbarUrl(url));

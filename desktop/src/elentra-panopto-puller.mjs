@@ -9,8 +9,10 @@ import {
 } from './config.mjs';
 import { ingestLocalStudyFile } from './doc-processor.mjs';
 import {
+  downloadFileWithSchulichSession,
   extractDeepPageResources,
   openAndScrapePanoptoCaptions,
+  toPanoptoViewerUrl,
   walkRiseModuleAndCapture,
 } from './module-extractors.mjs';
 
@@ -270,50 +272,18 @@ export class ElentraPanoptoPuller {
   }
 
   async downloadAuthenticatedFile(fileUrl, destDir, preferredName) {
-    const ses = this.getSchulichSession();
-    const res = await ses.fetch(fileUrl, { method: 'GET', redirect: 'follow' });
-    if (!res.ok) throw new Error(`Download HTTP ${res.status}`);
-
-    const contentType = String(res.headers.get('content-type') || '').toLowerCase();
-    if (contentType.includes('text/html')) {
-      throw new Error('Link returned HTML login or redirect page rather than document binary');
-    }
-
-    // Resolve filename from Content-Disposition or preferredName
-    const cd = String(res.headers.get('content-disposition') || '');
-    const cdMatch = cd.match(/filename\*?=(?:UTF-8'')?["']?([^"';\r\n]+)/i);
-    let rawName = cdMatch ? decodeURIComponent(cdMatch[1]) : preferredName || path.basename(new URL(fileUrl).pathname);
-
-    // Rename cryptic file-event.php downloads using preferred session/link name
-    if (/^file-event\.php/i.test(rawName) && preferredName) {
-      rawName = preferredName;
-    }
-
-    let ext = path.extname(rawName).toLowerCase();
-    if (!ext) {
-      if (contentType.includes('pdf')) ext = '.pdf';
-      else if (contentType.includes('presentationml') || contentType.includes('powerpoint')) ext = '.pptx';
-      else if (contentType.includes('wordprocessingml') || contentType.includes('msword')) ext = '.docx';
-      else ext = '.pdf';
-      rawName = `${rawName}${ext}`;
-    }
-
-    const safeName = sanitizeFileName(rawName);
-    fs.mkdirSync(destDir, { recursive: true });
-    const fullPath = path.join(destDir, safeName);
-    const buf = Buffer.from(await res.arrayBuffer());
-    fs.writeFileSync(fullPath, buf);
-    return { fileName: safeName, localPath: fullPath };
+    return downloadFileWithSchulichSession(SCHULICH_PARTITION, fileUrl, destDir, preferredName);
   }
 
   async fetchPanoptoCaptions(panoptoUrl, destDir, sessionTitle) {
-    const deliveryId = extractPanoptoDeliveryId(panoptoUrl);
+    const fullViewerUrl = toPanoptoViewerUrl(panoptoUrl);
+    const deliveryId = extractPanoptoDeliveryId(fullViewerUrl);
     const transcriptDir = path.join(destDir, 'Transcripts');
 
     // Path 1: Try GenerateSRT.ashx directly (fast path if video allows caption download)
     if (deliveryId) {
       try {
-        const origin = extractPanoptoOrigin(panoptoUrl);
+        const origin = extractPanoptoOrigin(fullViewerUrl);
         const srtUrl = `${origin}/Panopto/Pages/Transcription/GenerateSRT.ashx?id=${encodeURIComponent(deliveryId)}&language=0`;
         const ses = this.getSchulichSession();
         const res = await ses.fetch(srtUrl, { method: 'GET', redirect: 'follow' });
@@ -324,19 +294,19 @@ export class ElentraPanoptoPuller {
             fs.mkdirSync(transcriptDir, { recursive: true });
             const fullPath = path.join(transcriptDir, safeName);
             fs.writeFileSync(fullPath, srtText, 'utf8');
-            return { deliveryId, localPath: fullPath, srtText, panoptoUrl };
+            return { deliveryId, localPath: fullPath, srtText, panoptoUrl: fullViewerUrl };
           }
         }
       } catch {
-        // Fallback to DOM scraper below
+        // Fallback to full Viewer.aspx DeliveryInfo API + Captions sidebar DOM scraper below
       }
     }
 
-    // Path 2: Panopto disabled download — scrape the rendered Captions sidebar DOM with [mm:ss] timestamps!
+    // Path 2: Open FULL Panopto Viewer.aspx?id=... (never stripped Embed.aspx!) and scrape DeliveryInfo JSON + Captions DOM
     try {
       const domCap = await openAndScrapePanoptoCaptions(
         SCHULICH_PARTITION,
-        panoptoUrl,
+        fullViewerUrl,
         transcriptDir,
         sessionTitle
       );
@@ -344,7 +314,7 @@ export class ElentraPanoptoPuller {
         return {
           deliveryId: deliveryId || 'dom-captions',
           localPath: domCap.localPath,
-          panoptoUrl: domCap.panoptoUrl || panoptoUrl,
+          panoptoUrl: domCap.panoptoUrl || fullViewerUrl,
         };
       }
     } catch (err) {
@@ -470,7 +440,7 @@ export class ElentraPanoptoPuller {
       const directPanopto = (t.description || '').match(/https?:\/\/[^\s<>"']*panopto\.com[^\s<>"')]+/i)?.[0] || '';
 
       const foundFiles = [];
-      const foundPanopto = directPanopto ? [{ url: directPanopto, label: t.title }] : [];
+      const foundPanopto = directPanopto ? [{ url: toPanoptoViewerUrl(directPanopto), label: t.title }] : [];
       const capturedModuleFiles = [];
       const downloadedForSession = [];
       let captionsForSession = 0;
@@ -619,8 +589,8 @@ export class ElentraPanoptoPuller {
 
       // Ingest captured web-only module text & visual PDF snapshot (especially when no downloadable slides existed!)
       for (const capItem of capturedModuleFiles) {
-        // Always keep module text; attach visual PDF snapshot if no separate slide deck was downloaded
-        if (capItem.kind === 'module_pdf' && downloadedForSession.some((x) => /\.pdf$/i.test(x.fileName))) {
+        // Always keep module text; attach visual PDF snapshot only if no real slide/doc file was downloaded
+        if (capItem.kind === 'module_pdf' && downloadedForSession.some((x) => /\.(pdf|pptx?|docx?)$/i.test(x.fileName))) {
           continue;
         }
         try {
