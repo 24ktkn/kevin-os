@@ -156,7 +156,7 @@ function MedSchoolCommandCenterInner() {
     icon: React.ComponentType<{ className?: string }>;
   }> = [
     { key: 'planner', label: 'Planner & Elentra', shortLabel: 'Planner', icon: Calendar },
-    { key: 'notebooks', label: 'Notebooks & Slides', shortLabel: 'Notebooks', icon: BookOpen },
+    { key: 'notebooks', label: 'Lectures & Files', shortLabel: 'Lectures', icon: BookOpen },
     { key: 'assignments', label: 'DSSG & ISGL Prep', shortLabel: 'DSSG/ISGL', icon: FileText },
     { key: 'qbank', label: 'Question Bank', shortLabel: 'Q-Bank', icon: ClipboardCheck },
     { key: 'weakspots', label: 'Weak Spots & Errata', shortLabel: 'Weak Spots', icon: Target },

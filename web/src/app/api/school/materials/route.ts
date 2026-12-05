@@ -481,3 +481,29 @@ export async function POST(req: NextRequest) {
     );
   }
 }
+
+export async function DELETE(req: NextRequest) {
+  try {
+    const sb = supabaseAdmin || supabase;
+    if (!sb) {
+      return NextResponse.json({ success: false, error: 'Supabase not configured' }, { status: 500 });
+    }
+    const id = req.nextUrl.searchParams.get('id') || '';
+    if (!id) {
+      return NextResponse.json({ success: false, error: 'Material id is required.' }, { status: 400 });
+    }
+
+    await sb.from('school_knowledge_chunks').delete().eq('source_id', id);
+    const { error } = await sb.from('school_materials').delete().eq('id', id);
+    if (error) {
+      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+    }
+
+    return NextResponse.json({ success: true, deletedId: id });
+  } catch (err: unknown) {
+    return NextResponse.json(
+      { success: false, error: err instanceof Error ? err.message : 'Failed to delete material' },
+      { status: 500 }
+    );
+  }
+}

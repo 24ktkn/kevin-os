@@ -103,8 +103,8 @@ function parseElentraIcs(rawIcs: string): Map<string, ElentraBusyEvent[]> {
     const summary = unescapeIcalText(props.get('SUMMARY')?.value);
     if (!summary) continue;
 
-    // Never treat self-paced online modules (e.g. "(57 min) ...") as immovable live class blocks
-    if (/^(?:FLAG\s*)?\(\s*\d+\s*mins?\s*\)/i.test(summary)) continue;
+    // Never treat self-paced online modules (e.g. "(57 min) ..." or "(90 minutes) ...") as immovable live class blocks
+    if (/^(?:FLAG\s*)?\(\s*\d+\s*(?:minutes?|mins?)\s*\)/i.test(summary)) continue;
 
     const dateStr = startDate.toLocaleDateString('en-CA', { timeZone: DEFAULT_TIMEZONE });
     const startTime12h = startDate.toLocaleTimeString('en-US', {

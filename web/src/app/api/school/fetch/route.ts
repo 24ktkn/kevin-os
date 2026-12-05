@@ -4,6 +4,7 @@ import {
   DEFAULT_ELENTRA_ICAL_URL,
   warmElentraBusyCacheFromRawIcs,
 } from '@/lib/elentra-calendar';
+import { extractElentraModuleMinutes } from '@/lib/schulich-curriculum';
 
 const DEFAULT_ICAL_URL = DEFAULT_ELENTRA_ICAL_URL;
 
@@ -76,17 +77,19 @@ export async function GET(request: NextRequest) {
             dateObj = new Date();
           }
 
-          const summary = currentEvent['SUMMARY'] || 'Untitled Event';
-          const description = (currentEvent['DESCRIPTION'] || '').replace(/\\n/g, '\n');
+          const summary = (currentEvent['SUMMARY'] || 'Untitled Event').replace(/\\,/g, ',').trim();
+          const description = (currentEvent['DESCRIPTION'] || '')
+            .replace(/\\n/g, '\n')
+            .replace(/\\,/g, ',');
           const summaryLower = summary.toLowerCase();
 
-          // Duration & Category determination
-          const moduleMatch = summaryLower.match(/\((\d+)\s*mins?\)/);
+          // Duration & Category determination (supports min, mins, minute, minutes)
+          const moduleMins = extractElentraModuleMinutes(summary);
           let duration = 60;
           let category: SchoolCategory = 'class';
 
-          if (moduleMatch) {
-            duration = parseInt(moduleMatch[1], 10);
+          if (moduleMins !== null) {
+            duration = moduleMins;
             category = 'module';
           } else if (summaryLower.includes('assignment') || summaryLower.includes('due')) {
             category = 'assignment';

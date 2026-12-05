@@ -1,27 +1,30 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabase, supabaseAdmin } from '@/lib/supabase';
 import { isMissingSchoolEngineTableError } from '@/lib/gemini-client';
-import { CurriculumSessionCategory, SchoolEvent } from '@/types/school';
+import { CurriculumSessionCategory, SchoolBlock, SchoolEvent, SchoolSession } from '@/types/school';
 import { GET as fetchElentraGet } from '@/app/api/school/fetch/route';
+import {
+  SCHULICH_2026_2027_BLOCKS,
+  classifySchulichSession,
+  extractElentraModuleMinutes,
+} from '@/lib/schulich-curriculum';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 function inferSchulichCategory(summary: string, baseCategory?: string): CurriculumSessionCategory {
   const s = summary.toLowerCase();
   if (/\bdssg\b|case of the week|\bcotw\b|\bcow\b|small group/i.test(s)) return 'dssg';
   if (/\bisgl\b/i.test(s)) return 'isgl';
   if (/\banatomy\b|cadaver|dissection|bell\s*ringer/i.test(s)) return 'anatomy';
-  if (/clinical skills|\bcs1\b|\bcs2\b|\btosce\b|\bosce\b|interview/i.test(s)) return 'clinical_skills';
+  if (/clinical skills|\bcs1\b|\bcs2\b|\btosce\b|\bosce\b|interview|pocus/i.test(s)) return 'clinical_skills';
   if (/reading|pre-?read/i.test(s)) return 'reading';
-  if (/quiz|practice|jeopardy|review session|consolidation/i.test(s)) return 'practice';
-  if (baseCategory === 'module' || /^\(\s*\d+\s*mins?\s*\)/i.test(s)) return 'module';
-  if (baseCategory === 'assignment' || /\bassignment\b|\bdue\b/i.test(s)) return 'assignment';
+  if (/quiz|practice|jeopardy|review session|consolidation|progress\s*test|summative|integrated\s*assessment|readiness\s*assessment/i.test(s)) {
+    return 'practice';
+  }
+  if (baseCategory === 'module' || extractElentraModuleMinutes(summary) !== null) return 'module';
+  if (baseCategory === 'assignment' || /\bassignment\b|\bdue:/i.test(s) || /\bdue\b/i.test(s)) return 'assignment';
   return 'lecture';
-}
-
-function extractWeekNumber(summary: string): number | null {
-  const m = summary.match(/\b(?:week|wk|w)\s*0?(\d{1,2})\b/i);
-  return m ? parseInt(m[1], 10) : null;
 }
 
 function extractFirstUrl(text: string): string {
@@ -29,48 +32,157 @@ function extractFirstUrl(text: string): string {
   return m ? m[0] : '';
 }
 
+async function fetchAllSchoolSessions(sb: NonNullable<typeof supabaseAdmin>) {
+  const allRows: SchoolSession[] = [];
+  const pageSize = 500;
+  for (let from = 0; from < 3000; from += pageSize) {
+    const { data, error } = await sb
+      .from('school_sessions')
+      .select('*')
+      .order('session_date', { ascending: true })
+      .order('title', { ascending: true })
+      .range(from, from + pageSize - 1);
+
+    if (error) {
+      return { data: null as SchoolSession[] | null, error };
+    }
+    const batch = (data || []) as SchoolSession[];
+    allRows.push(...batch);
+    if (batch.length < pageSize) break;
+  }
+  return { data: allRows, error: null };
+}
+
 export async function GET(req: NextRequest) {
   try {
     const sb = supabaseAdmin || supabase;
     if (!sb) {
-      return NextResponse.json({ success: true, needsMigration: false, sessions: [] });
+      return NextResponse.json({
+        success: true,
+        needsMigration: false,
+        sessions: [],
+        blocks: [],
+        semesterCounts: { 'winter-2027': 0, 'fall-2026': 0, other: 0, all: 0 },
+      });
     }
 
     const sp = req.nextUrl.searchParams;
-    const blockId = sp.get('blockId') || '';
-    const category = sp.get('category') || '';
+    const semesterFilter = (sp.get('semester') || 'all').toLowerCase(); // winter-2027 | fall-2026 | all
+    const blockIdFilter = sp.get('blockId') || '';
+    const blockCodeFilter = (sp.get('blockCode') || '').toLowerCase();
+    const categoryFilter = sp.get('category') || '';
+    const weekFilter = sp.get('week') ? parseInt(sp.get('week')!, 10) : null;
     const startDate = sp.get('startDate') || '';
     const endDate = sp.get('endDate') || '';
     const q = (sp.get('q') || '').trim().toLowerCase();
-    const limit = Math.min(300, Math.max(1, parseInt(sp.get('limit') || '150', 10) || 150));
 
-    let query = sb
-      .from('school_sessions')
-      .select('*')
-      .order('session_date', { ascending: true })
-      .limit(limit);
+    const [sessionsRes, blocksRes, matsRes] = await Promise.all([
+      fetchAllSchoolSessions(sb),
+      sb
+        .from('school_blocks')
+        .select('*')
+        .order('start_date', { ascending: true }),
+      sb
+        .from('school_materials')
+        .select('session_id')
+        .not('session_id', 'is', null)
+        .limit(2000),
+    ]);
 
-    if (blockId) query = query.eq('block_id', blockId);
-    if (category && category !== 'all') query = query.eq('category', category);
-    if (startDate) query = query.gte('session_date', startDate);
-    if (endDate) query = query.lte('session_date', endDate);
-
-    const { data, error } = await query;
-    if (error) {
-      if (isMissingSchoolEngineTableError(error)) {
-        return NextResponse.json({ success: true, needsMigration: true, sessions: [] });
+    if (sessionsRes.error) {
+      if (isMissingSchoolEngineTableError(sessionsRes.error)) {
+        return NextResponse.json({
+          success: true,
+          needsMigration: true,
+          sessions: [],
+          blocks: [],
+          semesterCounts: { 'winter-2027': 0, 'fall-2026': 0, other: 0, all: 0 },
+        });
       }
-      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      return NextResponse.json({ success: false, error: sessionsRes.error.message }, { status: 500 });
     }
 
-    let sessions = data || [];
+    const blocks = (blocksRes.data || []) as SchoolBlock[];
+    const blockById = new Map<string, SchoolBlock>();
+    for (const b of blocks) blockById.set(b.id, b);
+
+    const materialCounts = new Map<string, number>();
+    for (const m of (matsRes.data || []) as Array<{ session_id?: string | null }>) {
+      if (m.session_id) {
+        materialCounts.set(m.session_id, (materialCounts.get(m.session_id) || 0) + 1);
+      }
+    }
+
+    const semesterCounts = { 'winter-2027': 0, 'fall-2026': 0, other: 0, all: 0 };
+
+    const hydrated: SchoolSession[] = (sessionsRes.data || []).map((s) => {
+      const placement = classifySchulichSession(s.session_date, s.title);
+      const dbBlock = s.block_id ? blockById.get(s.block_id) : undefined;
+
+      // Prefer canonical curriculum placement for consistent Semester -> Block -> Week grouping
+      const effectiveSemesterKey = placement.semesterKey;
+      semesterCounts[effectiveSemesterKey] += 1;
+      semesterCounts.all += 1;
+
+      const effectiveWeek =
+        typeof s.week_number === 'number' && s.week_number > 0
+          ? s.week_number
+          : placement.semesterWeekNumber;
+
+      return {
+        ...s,
+        week_number: effectiveWeek,
+        semester_key: effectiveSemesterKey,
+        academic_year: dbBlock?.academic_year || placement.academicYearLabel,
+        block_name: dbBlock?.name || placement.blockName,
+        block_short_code: dbBlock?.short_code || placement.blockShortCode,
+        block_week_number: placement.blockWeekNumber,
+        week_monday: placement.weekMonday,
+        week_range_label: placement.weekRangeLabel,
+        material_count: materialCounts.get(s.id) || 0,
+      };
+    });
+
+    let filtered = hydrated;
+    if (semesterFilter && semesterFilter !== 'all') {
+      filtered = filtered.filter((s) => s.semester_key === semesterFilter);
+    }
+    if (blockIdFilter) {
+      filtered = filtered.filter((s) => s.block_id === blockIdFilter);
+    }
+    if (blockCodeFilter && blockCodeFilter !== 'all') {
+      filtered = filtered.filter(
+        (s) => (s.block_short_code || '').toLowerCase() === blockCodeFilter
+      );
+    }
+    if (categoryFilter && categoryFilter !== 'all') {
+      filtered = filtered.filter((s) => s.category === categoryFilter);
+    }
+    if (weekFilter && Number.isFinite(weekFilter)) {
+      filtered = filtered.filter((s) => s.week_number === weekFilter);
+    }
+    if (startDate) {
+      filtered = filtered.filter((s) => (s.session_date || '') >= startDate);
+    }
+    if (endDate) {
+      filtered = filtered.filter((s) => (s.session_date || '') <= endDate);
+    }
     if (q) {
-      sessions = sessions.filter((s) =>
-        `${s.title} ${s.session_code} ${s.lecturer} ${s.category}`.toLowerCase().includes(q)
+      filtered = filtered.filter((s) =>
+        `${s.title} ${s.session_code} ${s.lecturer} ${s.category} ${s.block_name || ''} week ${s.week_number || ''}`
+          .toLowerCase()
+          .includes(q)
       );
     }
 
-    return NextResponse.json({ success: true, needsMigration: false, sessions });
+    return NextResponse.json({
+      success: true,
+      needsMigration: false,
+      totalCount: filtered.length,
+      semesterCounts,
+      blocks,
+      sessions: filtered,
+    });
   } catch (err: unknown) {
     return NextResponse.json(
       { success: false, error: err instanceof Error ? err.message : 'Failed to load sessions' },
@@ -117,15 +229,39 @@ export async function POST(req: NextRequest) {
       const icsData = await icsRes.json();
       const events: SchoolEvent[] = Array.isArray(icsData?.events) ? icsData.events : [];
 
-      let targetBlockId = body.block_id || null;
-      if (!targetBlockId) {
-        const { data: activeBlock } = await sb
-          .from('school_blocks')
-          .select('id')
-          .eq('is_active', true)
-          .limit(1)
-          .maybeSingle();
-        targetBlockId = activeBlock?.id || null;
+      // 1. Ensure all canonical Fall 2026 + Winter 2027 Schulich blocks exist in school_blocks
+      const blockUpsertPayload = SCHULICH_2026_2027_BLOCKS.map((b) => ({
+        academic_year: b.academicYearLabel,
+        name: b.name,
+        short_code: b.shortCode,
+        folder_subpath: b.folderSubpath,
+        start_date: b.startDate,
+        end_date: b.endDate,
+        is_active: b.isActiveDefault,
+        anki_base_deck: b.ankiBaseDeck,
+        exam_dates: b.examDates.map((ex) => ({ name: ex.label, date: ex.date })),
+        updated_at: new Date().toISOString(),
+      }));
+
+      const { data: upsertedBlocks, error: blkErr } = await sb
+        .from('school_blocks')
+        .upsert(blockUpsertPayload, { onConflict: 'academic_year,name' })
+        .select('*');
+
+      if (blkErr) {
+        if (isMissingSchoolEngineTableError(blkErr)) {
+          return NextResponse.json({
+            success: false,
+            needsMigration: true,
+            error: 'Run add_med_school_study_engine.sql migration first.',
+          });
+        }
+        return NextResponse.json({ success: false, error: blkErr.message }, { status: 500 });
+      }
+
+      const blockIdByKey = new Map<string, string>();
+      for (const b of (upsertedBlocks || []) as SchoolBlock[]) {
+        blockIdByKey.set(`${b.academic_year}|${b.name}`, b.id);
       }
 
       const filtered = events.filter((ev) => {
@@ -135,18 +271,39 @@ export async function POST(req: NextRequest) {
         return true;
       });
 
-      const rows = filtered.map((ev, idx) => {
+      // Track sequential numbering per block+week so session codes look crisp (e.g. CARDIO-W01-01)
+      const seqByBlockWeek = new Map<string, number>();
+      let fallCount = 0;
+      let winterCount = 0;
+
+      const rows = filtered.map((ev) => {
+        const cleanDate = String(ev.dateObj || '').slice(0, 10);
+        const placement = classifySchulichSession(cleanDate, ev.summary);
+        const matchedBlockId =
+          blockIdByKey.get(`${placement.academicYearLabel}|${placement.blockName}`) ||
+          body.block_id ||
+          null;
+
+        if (placement.semesterKey === 'fall-2026') fallCount += 1;
+        else if (placement.semesterKey === 'winter-2027') winterCount += 1;
+
+        const seqKey = `${placement.blockShortCode}-W${placement.semesterWeekNumber}`;
+        const seqNum = (seqByBlockWeek.get(seqKey) || 0) + 1;
+        seqByBlockWeek.set(seqKey, seqNum);
+
         const descUrl = extractFirstUrl(ev.description || '');
         const isPanopto = /panopto/i.test(descUrl);
+        const modMins = extractElentraModuleMinutes(ev.summary);
+
         return {
-          block_id: targetBlockId,
+          block_id: matchedBlockId,
           elentra_uid: ev.uid,
-          session_code: `S${String(idx + 1).padStart(2, '0')}`,
-          week_number: extractWeekNumber(ev.summary),
-          title: ev.summary,
+          session_code: `${placement.blockShortCode.toUpperCase()}-W${String(placement.semesterWeekNumber).padStart(2, '0')}-${String(seqNum).padStart(2, '0')}`,
+          week_number: placement.semesterWeekNumber,
+          title: ev.summary.replace(/\\,/g, ',').trim(),
           category: inferSchulichCategory(ev.summary, ev.category),
-          session_date: String(ev.dateObj || '').slice(0, 10),
-          duration_mins: ev.duration || 60,
+          session_date: cleanDate,
+          duration_mins: modMins ?? ev.duration ?? 60,
           elentra_url: !isPanopto ? descUrl : '',
           panopto_url: isPanopto ? descUrl : '',
           updated_at: new Date().toISOString(),
@@ -175,7 +332,10 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({
         success: true,
         syncedCount: upserted,
-        message: `Synced ${upserted} Schulich Elentra sessions into Kevin-OS Knowledge Engine.`,
+        fallCount,
+        winterCount,
+        blocksCount: (upsertedBlocks || []).length,
+        message: `Synced all ${upserted} Schulich sessions (${winterCount} Winter 2027 across Cardio/Resp/GI/GU + ${fallCount} Fall 2026 across FoM/Heme/I&I) with full Block & Week labels!`,
       });
     }
 
@@ -184,17 +344,20 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Session title is required.' }, { status: 400 });
     }
 
+    const placement = classifySchulichSession(s.session_date, s.title);
+    const modMins = extractElentraModuleMinutes(s.title);
+
     const payload = {
       ...(s.id ? { id: s.id } : {}),
       block_id: s.block_id ?? body.block_id ?? null,
       elentra_uid: s.elentra_uid || null,
-      session_code: s.session_code || '',
-      week_number: s.week_number ?? extractWeekNumber(s.title),
+      session_code: s.session_code || `${placement.blockShortCode.toUpperCase()}-W${String(placement.semesterWeekNumber).padStart(2, '0')}`,
+      week_number: s.week_number ?? placement.semesterWeekNumber,
       title: s.title.trim(),
       category: s.category || inferSchulichCategory(s.title),
       lecturer: s.lecturer || '',
       session_date: s.session_date || null,
-      duration_mins: s.duration_mins || 60,
+      duration_mins: s.duration_mins || modMins || 60,
       elentra_url: s.elentra_url || '',
       panopto_url: s.panopto_url || '',
       panopto_delivery_id: s.panopto_delivery_id || '',
@@ -233,6 +396,8 @@ export async function PATCH(req: NextRequest) {
 
     const body = (await req.json().catch(() => ({}))) as {
       id?: string;
+      block_id?: string | null;
+      week_number?: number | null;
       status_flags?: Record<string, boolean>;
       panopto_url?: string;
       panopto_delivery_id?: string;
@@ -261,6 +426,8 @@ export async function PATCH(req: NextRequest) {
         ...body.status_flags,
       };
     }
+    if (body.block_id !== undefined) patch.block_id = body.block_id;
+    if (body.week_number !== undefined) patch.week_number = body.week_number;
     if (body.panopto_url !== undefined) patch.panopto_url = body.panopto_url;
     if (body.panopto_delivery_id !== undefined) patch.panopto_delivery_id = body.panopto_delivery_id;
     if (body.elentra_url !== undefined) patch.elentra_url = body.elentra_url;

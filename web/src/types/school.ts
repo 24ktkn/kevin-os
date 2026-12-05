@@ -133,6 +133,15 @@ export interface SchoolSession {
   status_flags: SessionStatusFlags;
   created_at?: string;
   updated_at?: string;
+  // Hydrated curriculum metadata returned by GET /api/school/sessions
+  semester_key?: 'fall-2026' | 'winter-2027' | 'other';
+  academic_year?: string;
+  block_name?: string;
+  block_short_code?: string;
+  block_week_number?: number;
+  week_monday?: string;
+  week_range_label?: string;
+  material_count?: number;
 }
 
 export interface SlideAsset {
