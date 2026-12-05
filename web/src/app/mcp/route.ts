@@ -51,9 +51,11 @@ import {
   sendEmail,
   stageAnkiDeckAudit,
   suspendAnkiCards,
+  syncSemesterGdocToVault,
   toggleGroceryItem,
   triageEmails,
   unsuspendAnkiCards,
+  writeSessionToSemesterGdoc,
 } from '@/lib/kevin-os-tools';
 
 export const dynamic = 'force-dynamic';
@@ -1367,6 +1369,60 @@ function createKevinOsMcpServer(): McpServer {
     async (args) => {
       try {
         return jsonToolResult(await stageAnkiDeckAudit(args));
+      } catch (err) {
+        return jsonToolResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    }
+  );
+
+  // 40. Write Pre-Written Slide-Aligned Notes / DSSG / ISGL directly into Cumulative Semester Google Doc
+  server.registerTool(
+    'write_session_to_semester_gdoc',
+    {
+      title: 'Write Session Notes to Master Semester Google Doc',
+      description:
+        'Writes pre-written slide-aligned OneNote-ready notes (or DSSG/ISGL answers) into Kevin’s Cumulative Semester Google Doc under the exact Block -> Week subtab using Kevin’s prefix symbols (** module, ++ lecture, == DSSG, ^^ ISGL), indexes them into the Clerkship Knowledge Vault, and optionally stages a coupled in-house Anki deck audit in the Approval Inbox.',
+      inputSchema: {
+        sessionId: z.string().min(1).describe('Target school_sessions.id.'),
+        customMarkdown: z
+          .string()
+          .optional()
+          .describe('Optional Frontier-written Markdown body (without H1 — H1 prefix is added automatically). Omit to auto-generate in-app.'),
+        runAnkiAudit: z
+          .boolean()
+          .optional()
+          .describe('Also audit matching in-house Schulich Anki deck and stage proposals in Approval Inbox (default: true).'),
+        deckFilter: z.string().optional().describe('Optional Anki deck filter (e.g. "PoM", "CLim", "Daniel Li").'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    },
+    async (args) => {
+      try {
+        return jsonToolResult(await writeSessionToSemesterGdoc(args));
+      } catch (err) {
+        return jsonToolResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    }
+  );
+
+  // 41. Sync Master Semester Google Doc & Red ("Discussed in Class") Highlights back into Clerkship Vault
+  server.registerTool(
+    'sync_semester_gdoc_to_vault',
+    {
+      title: 'Sync Master Semester Google Doc & Red Highlights to Vault',
+      description:
+        'Reads all Block -> Week tabs from Kevin’s Master Semester Google Doc, extracts every RED text / RED highlight ("Actually Discussed in Class — High Importance"), syncs OneNote prefix completion flips (** -> *, ++ -> +, == -> =, ^^ -> ^), and indexes everything into the Clerkship Knowledge Vault.',
+      inputSchema: {
+        semesterKey: z
+          .enum(['winter-2027', 'fall-2026'])
+          .optional()
+          .describe('Target semester Master Google Doc (default: "winter-2027").'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    },
+    async (args) => {
+      try {
+        return jsonToolResult(await syncSemesterGdocToVault(args));
       } catch (err) {
         return jsonToolResult({ error: err instanceof Error ? err.message : String(err) }, true);
       }

@@ -58,6 +58,7 @@ import { GET as schoolSessionsGet } from '@/app/api/school/sessions/route';
 import { POST as schoolNotebooksPost } from '@/app/api/school/notebooks/route';
 import { POST as schoolAssignmentsPost } from '@/app/api/school/assignments/route';
 import { GET as schoolQuestionsGet } from '@/app/api/school/questions/route';
+import { POST as schoolGdocPost } from '@/app/api/school/gdoc/route';
 import { getDetectedElentraExams } from '@/lib/elentra-exams';
 import {
   fetchAllAnkiCards,
@@ -2381,4 +2382,40 @@ export async function stageAnkiDeckAudit(params: {
     counts: { edits: edits.length, outdated: outdated.length, newCards: cards.length },
     message: `Staged deck audit "${params.title}" in /school?tab=anki Approval Inbox (requires Kevin's 1-click approval before Anki changes).`,
   };
+}
+
+/**
+ * 40. Write Pre-Written Notes or DSSG/ISGL Prep straight into Kevin's Cumulative Semester Google Doc (Block -> Week Subtab)
+ */
+export async function writeSessionToSemesterGdoc(params: {
+  sessionId: string;
+  customMarkdown?: string;
+  runAnkiAudit?: boolean;
+  deckFilter?: string;
+}) {
+  const res = await schoolGdocPost(
+    makeInternalReq('/api/school/gdoc', 'POST', {
+      action: 'write_session_notes',
+      sessionId: params.sessionId,
+      customMarkdown: params.customMarkdown,
+      runAnkiAudit: params.runAnkiAudit !== false,
+      deckFilter: params.deckFilter,
+    })
+  );
+  return res.json();
+}
+
+/**
+ * 41. Sync Kevin's Master Semester Google Doc edits & RED ("Discussed in Class") highlights back into Clerkship Vault
+ */
+export async function syncSemesterGdocToVault(params: {
+  semesterKey?: 'winter-2027' | 'fall-2026';
+} = {}) {
+  const res = await schoolGdocPost(
+    makeInternalReq('/api/school/gdoc', 'POST', {
+      action: 'sync_from_gdoc',
+      semesterKey: params.semesterKey || 'winter-2027',
+    })
+  );
+  return res.json();
 }

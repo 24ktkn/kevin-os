@@ -344,9 +344,18 @@ export class ElentraPanoptoPuller {
       };
     }
 
-    const feedRes = await fetch(`${KEVIN_OS_URL}/api/school/fetch`);
+    const [feedRes, sessRes] = await Promise.all([
+      fetch(`${KEVIN_OS_URL}/api/school/fetch`),
+      fetch(`${KEVIN_OS_URL}/api/school/sessions?semester=all`).catch(() => null),
+    ]);
     const feedData = await feedRes.json();
     const allEvents = Array.isArray(feedData?.events) ? feedData.events : [];
+    const sessJson = sessRes ? await sessRes.json().catch(() => ({})) : {};
+    const dbSessions = Array.isArray(sessJson?.sessions) ? sessJson.sessions : [];
+    const sessionByUid = new Map();
+    for (const s of dbSessions) {
+      if (s.elentra_uid) sessionByUid.set(s.elentra_uid, s);
+    }
 
     const selectedEvents = allEvents.filter((ev) => {
       if (Array.isArray(sessionUids) && sessionUids.length > 0) {
@@ -361,9 +370,19 @@ export class ElentraPanoptoPuller {
     const pulledFiles = [];
     const pulledCaptions = [];
     const missingRecordings = [];
-    const blockRoot = path.join(ONEDRIVE_SCHULICH_ROOT, blockSubpath);
 
     for (const ev of selectedEvents) {
+      const matchedSess = sessionByUid.get(ev.uid) || null;
+      const termDir =
+        matchedSess?.semester_key === 'fall-2026'
+          ? 'Foundations of Medicine'
+          : 'Principles of Medicine';
+      const blkDir = (matchedSess?.block_name || 'Active Block').replace(/[<>:"/\\|?*]+/g, '').trim();
+      const wkDir = matchedSess?.week_number ? `Week ${matchedSess.week_number}` : '';
+      const eventRoot = matchedSess
+        ? path.join(ONEDRIVE_SCHULICH_ROOT, 'First Year', termDir, blkDir, wkDir)
+        : path.join(ONEDRIVE_SCHULICH_ROOT, blockSubpath);
+
       const eventUrl = extractElentraEventUrl(ev.description || '');
       const directPanopto = (ev.description || '').match(/https?:\/\/[^\s<>"']*panopto\.com[^\s<>"')]+/i)?.[0] || '';
 
@@ -394,11 +413,11 @@ export class ElentraPanoptoPuller {
         }
       }
 
-      // Download discovered documents into OneDrive Schulich subfolder
+      // Download discovered documents into OneDrive Schulich Block/Week subfolder (auto-syncs to Drive!)
       for (const f of foundFiles) {
         try {
           const sub = mapCategorySubfolder(ev.summary, f.label);
-          const destDir = path.join(blockRoot, sub);
+          const destDir = path.join(eventRoot, sub);
           const preferred = f.label && !/^download|file/i.test(f.label)
             ? `${ev.summary} - ${f.label}`
             : ev.summary;
@@ -410,6 +429,8 @@ export class ElentraPanoptoPuller {
             sessionTitle: ev.summary,
           });
           await ingestLocalStudyFile(dl.localPath, {
+            sessionId: matchedSess?.id || null,
+            blockId: matchedSess?.block_id || null,
             sessionTitle: ev.summary,
             pdfRendererFn: this.pdfRendererFn,
             panoptoUrl: foundPanopto[0]?.url || undefined,
@@ -425,10 +446,12 @@ export class ElentraPanoptoPuller {
         let gotCaptions = false;
         for (const p of foundPanopto) {
           try {
-            const cap = await this.fetchPanoptoCaptions(p.url, blockRoot, ev.summary);
+            const cap = await this.fetchPanoptoCaptions(p.url, eventRoot, ev.summary);
             if (cap) {
               gotCaptions = true;
               const ingested = await ingestLocalStudyFile(cap.localPath, {
+                sessionId: matchedSess?.id || null,
+                blockId: matchedSess?.block_id || null,
                 sessionTitle: ev.summary,
                 fileType: 'transcript_srt',
                 panoptoUrl: cap.panoptoUrl,

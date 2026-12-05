@@ -136,25 +136,45 @@ export default function WeeklyPrepWizardModal({
         stepIdx += 1;
       }
 
-      // Step 2: Pre-Write Editable Notes
+      // Step 2: Pre-Write Slide-Aligned Notes to Master Semester Google Doc (+ Coupled Anki Audit!)
       if (doPreWriteNotes) {
         updateLog(stepIdx, { status: 'running' });
-        const lectureTargets = selectedSessions
-          .filter((s) => ['lecture', 'module', 'anatomy'].includes(s.category))
-          .slice(0, 6);
+        const targets = selectedSessions
+          .filter((s) => ['lecture', 'module', 'anatomy', 'dssg', 'isgl'].includes(s.category))
+          .slice(0, 8);
         let built = 0;
-        for (const s of lectureTargets) {
-          const r = await fetch('/api/school/notebooks', {
+        let gdocMode = false;
+        for (const s of targets) {
+          // Prefer Master Semester Google Doc when connected & initialized; fallback to internal notebook
+          const gRes = await fetch('/api/school/gdoc', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: 'generate', session_id: s.id, block_id: s.block_id, title: s.title }),
+            body: JSON.stringify({
+              action: 'write_session_notes',
+              sessionId: s.id,
+              runAnkiAudit: doAnkiAudit,
+              deckFilter: targetAnkiDeck,
+            }),
           });
-          const d = await r.json();
-          if (d.success) built += 1;
+          const gData = await gRes.json();
+          if (gData.success) {
+            built += 1;
+            gdocMode = true;
+          } else if (gData.needsAuth || gData.needsInit) {
+            const r = await fetch('/api/school/notebooks', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: 'generate', session_id: s.id, block_id: s.block_id, title: s.title }),
+            });
+            const d = await r.json();
+            if (d.success) built += 1;
+          }
         }
         updateLog(stepIdx, {
           status: 'done',
-          detail: `Pre-written ${built}/${lectureTargets.length} session notebooks (sessions without ingested slides skipped).`,
+          detail: gdocMode
+            ? `Wrote ${built}/${targets.length} sessions into Master Semester Google Doc (Block → Week subtabs)${doAnkiAudit ? ' + staged Anki audits' : ''}.`
+            : `Pre-written ${built}/${targets.length} session notes (connect Master Google Doc in Lectures & Files to write straight to Google Docs).`,
         });
         stepIdx += 1;
       }
@@ -244,10 +264,10 @@ export default function WeeklyPrepWizardModal({
 
   const handleCopyAntigravityHandoff = async () => {
     const actions: string[] = [];
-    if (doElentraPull) actions.push('Pull slides/docs & Panopto captions for selected sessions');
-    if (doPreWriteNotes) actions.push('Pre-write comprehensive editable lecture notes (with Panopto signals, tables & MCC tags)');
-    if (doDraftAssignments) actions.push('Draft selected DSSGs & ISGLs in my bulleted + bolded key terms + verified clickable web citation format');
-    if (doAnkiAudit) actions.push(`Audit my in-house Schulich Anki deck (${targetAnkiDeck}) against this year's slides and stage edits/outdated suspend-or-delete/new cards in Approval Inbox`);
+    if (doElentraPull) actions.push('Pull slides/docs & Panopto captions into my Drive folder and link to each Kevin-OS session card');
+    if (doPreWriteNotes) actions.push('Pre-write slide-aligned OneNote-ready notes into my Cumulative Semester Google Doc under Block -> Week subtabs using my exact prefixes (** online module, ++ lecture, == DSSG, ^^ ISGL)');
+    if (doDraftAssignments) actions.push('Complete selected DSSGs & ISGLs in my bulleted + bolded key terms + verified clickable source links format inside the Google Doc (black text so I can highlight discussed points in red during class)');
+    if (doAnkiAudit) actions.push(`While writing each session note, audit my in-house Schulich Anki deck (${targetAnkiDeck}) against the slides/notes (prioritizing any red-highlighted discussed-in-class concepts) and stage edits/outdated suspend-or-delete/new cards in Approval Inbox`);
     if (doGenerateOc) actions.push('Generate Objective-Check Qs (<=20/lecture)');
     if (doScheduleCalendar) actions.push('Schedule study blocks onto Google Calendar around existing events and protected 11 PM–7 AM sleep');
 

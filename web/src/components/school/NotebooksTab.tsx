@@ -3,15 +3,19 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   BookOpen,
+  Brain,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   CloudUpload,
+  Download,
   ExternalLink,
   FileSpreadsheet,
   FileText,
+  Flame,
   FolderSync,
   Image as ImageIcon,
+  KeyRound,
   Layers,
   Link2,
   Paperclip,
@@ -31,6 +35,8 @@ import {
   SchoolNotebook,
   SchoolSession,
 } from '@/types/school';
+import { getOneNoteSymbolPrefix } from '@/lib/schulich-curriculum';
+import type { SemesterMasterDocConfig } from '@/lib/google-docs-school';
 
 interface NotebooksTabProps {
   initialSearch?: string;
@@ -147,8 +153,40 @@ export default function NotebooksTab({
   const [editElentraUrl, setEditElentraUrl] = useState('');
   const [editPanoptoUrl, setEditPanoptoUrl] = useState('');
 
+  // Master Semester Google Doc & Red-Highlight states (Phase B!)
+  const [gdocConnected, setGdocConnected] = useState(false);
+  const [gdocAuthUrl, setGdocAuthUrl] = useState('');
+  const [gdocMap, setGdocMap] = useState<
+    Partial<Record<'winter-2027' | 'fall-2026', SemesterMasterDocConfig>>
+  >({});
+  const [gdocConnectModalOpen, setGdocConnectModalOpen] = useState(false);
+  const [gdocTokenInput, setGdocTokenInput] = useState('');
+  const [connectingGdoc, setConnectingGdoc] = useState(false);
+  const [initingGdoc, setInitingGdoc] = useState(false);
+  const [existingDocIdInput, setExistingDocIdInput] = useState('');
+  const [writingGdoc, setWritingGdoc] = useState(false);
+  const [syncingGdoc, setSyncingGdoc] = useState(false);
+  const [exportingNlm, setExportingNlm] = useState(false);
+  const [auditingRedAnki, setAuditingRedAnki] = useState(false);
+  const [coupleAnkiOnWrite, setCoupleAnkiOnWrite] = useState(true);
+  const [ankiDeckHint, setAnkiDeckHint] = useState('');
+
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const loadGdocStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/school/gdoc');
+      const data = await res.json();
+      if (data.success) {
+        setGdocConnected(Boolean(data.connected));
+        if (data.authUrl) setGdocAuthUrl(data.authUrl);
+        if (data.docs) setGdocMap(data.docs);
+      }
+    } catch {
+      // non-fatal
+    }
+  }, []);
 
   const loadSessions = useCallback(async () => {
     setLoadingSessions(true);
@@ -170,7 +208,8 @@ export default function NotebooksTab({
 
   useEffect(() => {
     void loadSessions();
-  }, [loadSessions]);
+    void loadGdocStatus();
+  }, [loadSessions, loadGdocStatus]);
 
   const loadSessionDetail = useCallback(async (sess: SchoolSession) => {
     setSelectedSession(sess);
@@ -487,6 +526,188 @@ export default function NotebooksTab({
     }
   };
 
+  // Master Semester Google Doc handlers
+  const activeSemesterKey: 'winter-2027' | 'fall-2026' =
+    semesterView === 'fall-2026' ? 'fall-2026' : 'winter-2027';
+  const activeMasterDoc = gdocMap[activeSemesterKey] || null;
+
+  const handleConnectGdoc = async () => {
+    if (!gdocTokenInput.trim()) return;
+    setConnectingGdoc(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch('/api/auth/google-docs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tokenOrCode: gdocTokenInput.trim() }),
+      });
+      const data = await res.json();
+      if (!data.success) {
+        setErrorMsg(data.error || 'Could not connect Google Docs & Drive.');
+      } else {
+        setGdocTokenInput('');
+        setGdocConnectModalOpen(false);
+        setStatusMsg(data.message || 'Connected Google Docs & Drive!');
+        await loadGdocStatus();
+      }
+    } finally {
+      setConnectingGdoc(false);
+    }
+  };
+
+  const handleInitMasterDoc = async () => {
+    setInitingGdoc(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      let existingId = existingDocIdInput.trim();
+      const idMatch = existingId.match(/\/document\/d\/([a-zA-Z0-9_-]+)/);
+      if (idMatch?.[1]) existingId = idMatch[1];
+
+      const res = await fetch('/api/school/gdoc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'init_semester_doc',
+          semesterKey: activeSemesterKey,
+          existingDocumentId: existingId || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!data.success) {
+        if (data.needsAuth) setGdocConnectModalOpen(true);
+        setErrorMsg(data.error || 'Could not initialize Master Google Doc.');
+      } else {
+        setExistingDocIdInput('');
+        setStatusMsg(data.message || 'Master Semester Google Doc created with Block → Week tabs!');
+        await loadGdocStatus();
+      }
+    } finally {
+      setInitingGdoc(false);
+    }
+  };
+
+  const handleWriteSessionToGdoc = async () => {
+    if (!selectedSession) return;
+    setWritingGdoc(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await fetch('/api/school/gdoc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'write_session_notes',
+          sessionId: selectedSession.id,
+          runAnkiAudit: coupleAnkiOnWrite,
+          deckFilter: ankiDeckHint.trim() || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!data.success) {
+        if (data.needsAuth) setGdocConnectModalOpen(true);
+        setErrorMsg(data.error || 'Could not write notes to Master Google Doc.');
+      } else {
+        setStatusMsg(data.message || 'Pre-written notes added to Master Google Doc!');
+        await Promise.all([loadSessionDetail(selectedSession), loadSessions(), loadGdocStatus()]);
+      }
+    } finally {
+      setWritingGdoc(false);
+    }
+  };
+
+  const handleSyncGdocBackToVault = async () => {
+    setSyncingGdoc(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await fetch('/api/school/gdoc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'sync_from_gdoc',
+          semesterKey: activeSemesterKey,
+        }),
+      });
+      const data = await res.json();
+      if (!data.success) {
+        if (data.needsAuth) setGdocConnectModalOpen(true);
+        setErrorMsg(data.error || 'Could not sync Master Google Doc.');
+      } else {
+        setStatusMsg(data.message || 'Synced Google Doc edits & red highlights to Clerkship Vault!');
+        await Promise.all([
+          loadGdocStatus(),
+          loadSessions(),
+          selectedSession ? loadSessionDetail(selectedSession) : Promise.resolve(),
+        ]);
+      }
+    } finally {
+      setSyncingGdoc(false);
+    }
+  };
+
+  const handleExportNotebookLm = async (opts?: { blockName?: string; weekNumber?: number }) => {
+    setExportingNlm(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch('/api/school/gdoc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'export_notebooklm',
+          semesterKey: activeSemesterKey,
+          blockName: opts?.blockName,
+          weekNumber: opts?.weekNumber,
+        }),
+      });
+      const data = await res.json();
+      if (!data.success) {
+        setErrorMsg(data.error || 'NotebookLM export failed.');
+      } else {
+        const blob = new Blob([data.markdown || ''], { type: 'text/markdown;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = data.filename || 'Schulich-NotebookLM.md';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        setStatusMsg(
+          `Downloaded ${data.filename} (${data.sectionCount} sessions, ${data.redHighlightCount} red high-importance highlights tagged for NotebookLM)!`
+        );
+      }
+    } finally {
+      setExportingNlm(false);
+    }
+  };
+
+  const handleAuditAnkiFromRed = async (opts?: { blockName?: string; weekNumber?: number }) => {
+    setAuditingRedAnki(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch('/api/school/gdoc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'audit_anki_from_red',
+          semesterKey: activeSemesterKey,
+          blockName: opts?.blockName,
+          weekNumber: opts?.weekNumber,
+          deckFilter: ankiDeckHint.trim() || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!data.success) {
+        setErrorMsg(data.error || 'Could not generate Anki cards from red highlights.');
+      } else {
+        setStatusMsg(data.message || 'Staged Priority #1 Red-Highlight Anki cards in Approval Inbox!');
+      }
+    } finally {
+      setAuditingRedAnki(false);
+    }
+  };
+
   // Sessions scoped to active semester view
   const semesterSessions = useMemo(() => {
     if (semesterView === 'all') return sessions;
@@ -740,6 +961,130 @@ export default function NotebooksTab({
             </button>
           </div>
         )}
+
+        {/* Master Cumulative Semester Google Doc Strip */}
+        <div className="p-3 rounded-xl bg-gradient-to-r from-indigo-500/10 via-cyan-500/10 to-rose-500/10 border border-cyan-500/25 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="h-8 w-8 rounded-lg bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center shrink-0">
+              <FileText className="h-4 w-4 text-cyan-300" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-white flex items-center gap-2 flex-wrap">
+                <span>
+                  {activeMasterDoc
+                    ? activeMasterDoc.title
+                    : `${activeSemesterKey === 'winter-2027' ? 'Winter 2027' : 'Fall 2026'} Master Google Doc`}
+                </span>
+                {activeMasterDoc && (
+                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono">
+                    {Object.values(activeMasterDoc.blocks || {}).reduce(
+                      (acc, b) => acc + 1 + Object.keys(b.weeks || {}).length,
+                      0
+                    )}{' '}
+                    Tabs
+                  </span>
+                )}
+                {typeof activeMasterDoc?.totalRedHighlights === 'number' &&
+                  activeMasterDoc.totalRedHighlights > 0 && (
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-200 border border-rose-500/40 font-mono inline-flex items-center gap-1">
+                      <Flame className="h-2.5 w-2.5 text-rose-400" />
+                      {activeMasterDoc.totalRedHighlights} Red High-Yield
+                    </span>
+                  )}
+              </div>
+              <p className="text-[11px] text-zinc-400 truncate">
+                Block Tabs → Week Subtabs · OneNote prefixes (** / ++ / == / ^^) · Red text = Discussed in Class (Priority #1 for Anki & NotebookLM)
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {!gdocConnected ? (
+              <button
+                onClick={() => setGdocConnectModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-500/20 text-amber-100 border border-amber-500/40 hover:bg-amber-500/30 transition cursor-pointer"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                <span>Connect Google Docs & Drive</span>
+              </button>
+            ) : !activeMasterDoc ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <input
+                  type="text"
+                  value={existingDocIdInput}
+                  onChange={(e) => setExistingDocIdInput(e.target.value)}
+                  placeholder="Optional existing Doc URL/ID"
+                  className="bg-[#0A0A0D] border border-zinc-700 rounded-lg px-2.5 py-1.5 text-[11px] text-white w-44"
+                />
+                <button
+                  onClick={handleInitMasterDoc}
+                  disabled={initingGdoc}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-gradient-to-r from-cyan-500 to-indigo-500 text-white hover:from-cyan-400 hover:to-indigo-400 transition disabled:opacity-50 cursor-pointer"
+                >
+                  <Sparkles className={`h-3.5 w-3.5 ${initingGdoc ? 'animate-spin' : ''}`} />
+                  <span>
+                    {initingGdoc
+                      ? 'Building Tabs...'
+                      : `Create ${activeSemesterKey === 'winter-2027' ? 'Winter 2027' : 'Fall 2026'} Master Doc`}
+                  </span>
+                </button>
+              </div>
+            ) : (
+              <>
+                <a
+                  href={activeMasterDoc.docUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-cyan-500/20 text-cyan-200 border border-cyan-500/40 hover:bg-cyan-500/30"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span>Open Doc</span>
+                </a>
+                <button
+                  onClick={handleSyncGdocBackToVault}
+                  disabled={syncingGdoc}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-500/15 text-emerald-200 border border-emerald-500/35 hover:bg-emerald-500/25 disabled:opacity-50 cursor-pointer"
+                  title="Read all edits & red highlights from Google Docs into Clerkship Vault and sync completed prefixes"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${syncingGdoc ? 'animate-spin' : ''}`} />
+                  <span>{syncingGdoc ? 'Syncing...' : 'Sync Doc & Red → Vault'}</span>
+                </button>
+                <button
+                  onClick={() =>
+                    void handleExportNotebookLm({
+                      blockName:
+                        blockFilter !== 'all'
+                          ? blockPills.find((b) => b.code === blockFilter)?.name
+                          : undefined,
+                    })
+                  }
+                  disabled={exportingNlm}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-indigo-500/15 text-indigo-200 border border-indigo-500/35 hover:bg-indigo-500/25 disabled:opacity-50 cursor-pointer"
+                  title="Download Markdown with explicit [DISCUSSED IN CLASS — HIGH IMPORTANCE] markers for NotebookLM"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>{exportingNlm ? 'Exporting...' : 'NotebookLM .md'}</span>
+                </button>
+                <button
+                  onClick={() =>
+                    void handleAuditAnkiFromRed({
+                      blockName:
+                        blockFilter !== 'all'
+                          ? blockPills.find((b) => b.code === blockFilter)?.name
+                          : undefined,
+                    })
+                  }
+                  disabled={auditingRedAnki}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-rose-500/15 text-rose-200 border border-rose-500/35 hover:bg-rose-500/25 disabled:opacity-50 cursor-pointer"
+                  title="Create Priority #1 Anki cards from your red-highlighted discussed-in-class notes"
+                >
+                  <Brain className="h-3.5 w-3.5" />
+                  <span>{auditingRedAnki ? 'Staging...' : 'Anki from Red'}</span>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
       </div>
 
       {/* Main Split Workspace: Week-Grouped Session Cards (Left) + File Upload & Details (Right) */}
@@ -855,6 +1200,9 @@ export default function NotebooksTab({
                                     isDone ? 'text-zinc-400 line-through' : 'text-zinc-100'
                                   }`}
                                 >
+                                  <span className="font-mono font-bold text-cyan-400 mr-1">
+                                    {getOneNoteSymbolPrefix(sess.category, isDone)}
+                                  </span>
                                   {sess.title}
                                 </span>
                                 {isDone && (
@@ -1328,24 +1676,135 @@ export default function NotebooksTab({
                 )}
               </div>
 
-              {/* Google Docs Master Semester Notebook Handoff Banner */}
-              <div className="bg-gradient-to-r from-indigo-500/10 via-cyan-500/10 to-emerald-500/10 border border-cyan-500/25 rounded-2xl p-4 space-y-2">
+              {/* Live Master Semester Google Doc + Coupled Anki Card */}
+              <div className="bg-gradient-to-r from-indigo-500/10 via-cyan-500/10 to-rose-500/10 border border-cyan-500/25 rounded-2xl p-5 space-y-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-xs font-semibold text-white flex items-center gap-2">
+                  <div className="text-sm font-semibold text-white flex items-center gap-2">
                     <Sparkles className="h-4 w-4 text-cyan-300" />
-                    <span>Master Semester Google Doc Notes (Phase B)</span>
+                    <span>Google Doc Pre-Written Notes & Coupled Anki Audit</span>
                   </div>
                   <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-200 border border-cyan-500/30 font-mono">
                     {selectedSession.block_name} → Week {selectedSession.week_number || 1}
                   </span>
                 </div>
+
                 <p className="text-xs text-zinc-300 leading-relaxed">
-                  Pre-written notes for this item will write directly to your cumulative Semester Google Doc under{' '}
-                  <strong className="text-white">
-                    {selectedSession.block_name} → Week {selectedSession.week_number || 1}
-                  </strong>{' '}
-                  in your OneNote-ready heading format, index back into the Clerkship Vault, and stage matching in-house Anki deck updates in your Approval Inbox.
+                  Writes slide-aligned notes (or DSSG/ISGL answers) under{' '}
+                  <code className="text-cyan-300 bg-zinc-900 px-1.5 py-0.5 rounded">
+                    {getOneNoteSymbolPrefix(
+                      selectedSession.category,
+                      Boolean(selectedSession.status_flags?.completed)
+                    )}
+                    {selectedSession.title.slice(0, 48)}
+                  </code>{' '}
+                  inside your cumulative Semester Google Doc (black text — highlight actually-discussed content in{' '}
+                  <span className="text-rose-400 font-semibold">RED</span> during class so Kevin-OS prioritizes it for Anki & NotebookLM).
                 </p>
+
+                <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                  <label className="inline-flex items-center gap-1.5 text-xs text-zinc-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={coupleAnkiOnWrite}
+                      onChange={(e) => setCoupleAnkiOnWrite(e.target.checked)}
+                      className="rounded border-zinc-700 bg-zinc-900 accent-cyan-400"
+                    />
+                    <span>Also audit in-house Anki deck (stage in Approval Inbox)</span>
+                  </label>
+                  {coupleAnkiOnWrite && (
+                    <input
+                      type="text"
+                      value={ankiDeckHint}
+                      onChange={(e) => setAnkiDeckHint(e.target.value)}
+                      placeholder="Deck filter (e.g. PoM, CLim, Daniel Li)"
+                      className="bg-[#0A0A0D] border border-zinc-700 rounded-lg px-2.5 py-1 text-[11px] text-white w-52"
+                    />
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={handleWriteSessionToGdoc}
+                    disabled={writingGdoc}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-gradient-to-r from-cyan-500 to-indigo-500 text-white hover:from-cyan-400 hover:to-indigo-400 transition disabled:opacity-50 cursor-pointer"
+                  >
+                    <Sparkles className={`h-3.5 w-3.5 ${writingGdoc ? 'animate-spin' : ''}`} />
+                    <span>
+                      {writingGdoc
+                        ? 'Writing to Google Doc & Auditing Anki...'
+                        : 'Pre-Write Notes to Google Doc'}
+                    </span>
+                  </button>
+
+                  {legacyNotebook?.md_mirror_path && /^https?:\/\//i.test(legacyNotebook.md_mirror_path) && (
+                    <a
+                      href={legacyNotebook.md_mirror_path}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium bg-emerald-500/15 text-emerald-200 border border-emerald-500/35 hover:bg-emerald-500/25"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      <span>Open This Week&apos;s Google Doc Tab</span>
+                    </a>
+                  )}
+
+                  {activeMasterDoc && (
+                    <button
+                      onClick={() =>
+                        void handleExportNotebookLm({
+                          blockName: selectedSession.block_name,
+                          weekNumber: selectedSession.week_number || undefined,
+                        })
+                      }
+                      disabled={exportingNlm}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium bg-zinc-900 text-zinc-200 border border-zinc-700 hover:border-cyan-500/40 cursor-pointer"
+                    >
+                      <Download className="h-3.5 w-3.5 text-cyan-400" />
+                      <span>Export Week {selectedSession.week_number || 1} for NotebookLM</span>
+                    </button>
+                  )}
+                </div>
+
+                {/* Red-Highlighted Discussed-in-Class Callout (Populated automatically on Google Doc Sync!) */}
+                {Array.isArray(
+                  (legacyNotebook?.ai_generated_json as Record<string, unknown> | undefined)
+                    ?.discussed_in_class_red
+                ) &&
+                  (
+                    (legacyNotebook?.ai_generated_json as Record<string, unknown>)
+                      .discussed_in_class_red as string[]
+                  ).length > 0 && (
+                    <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/35 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-rose-200 flex items-center gap-1.5">
+                          <Flame className="h-3.5 w-3.5 text-rose-400" />
+                          High-Importance Red Highlights (Discussed in Class)
+                        </span>
+                        <button
+                          onClick={() =>
+                            void handleAuditAnkiFromRed({
+                              blockName: selectedSession.block_name,
+                              weekNumber: selectedSession.week_number || undefined,
+                            })
+                          }
+                          disabled={auditingRedAnki}
+                          className="text-[11px] px-2 py-0.5 rounded bg-rose-500/20 text-rose-100 border border-rose-500/40 hover:bg-rose-500/30 cursor-pointer"
+                        >
+                          Make Priority Anki Cards
+                        </button>
+                      </div>
+                      <ul className="space-y-1 text-xs text-rose-100/90 list-disc pl-4">
+                        {(
+                          (legacyNotebook?.ai_generated_json as Record<string, unknown>)
+                            .discussed_in_class_red as string[]
+                        )
+                          .slice(0, 12)
+                          .map((pt, i) => (
+                            <li key={i}>{pt}</li>
+                          ))}
+                      </ul>
+                    </div>
+                  )}
 
                 {legacyNotebook && (
                   <div className="pt-1">
@@ -1353,16 +1812,10 @@ export default function NotebooksTab({
                       onClick={() => setShowLegacyNotes((v) => !v)}
                       className="text-[11px] text-cyan-300 hover:text-cyan-200 underline cursor-pointer"
                     >
-                      {showLegacyNotes ? 'Hide existing saved notes' : 'View previously saved notes for this session'}
+                      {showLegacyNotes ? 'Hide synced notes preview' : 'Preview synced Google Doc notes for this session'}
                     </button>
                     {showLegacyNotes && (
                       <div className="mt-2 p-3 rounded-xl bg-[#0A0A0D] border border-zinc-800 text-xs text-zinc-300 space-y-2 max-h-72 overflow-y-auto">
-                        {legacyNotebook.ai_generated_json?.big_picture && (
-                          <p>
-                            <strong className="text-white">Big Picture: </strong>
-                            {legacyNotebook.ai_generated_json.big_picture}
-                          </p>
-                        )}
                         {legacyNotebook.user_notes_markdown && (
                           <pre className="whitespace-pre-wrap font-sans text-zinc-200">
                             {legacyNotebook.user_notes_markdown}
@@ -1450,6 +1903,69 @@ export default function NotebooksTab({
                 className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-cyan-500 text-black hover:bg-cyan-400 disabled:opacity-50 cursor-pointer"
               >
                 {creatingSession ? 'Creating...' : 'Create Session'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Connect Google Docs & Drive One-Time OAuth Modal */}
+      {gdocConnectModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-[#121218] border border-zinc-800 rounded-2xl w-full max-w-lg p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                <KeyRound className="h-4 w-4 text-cyan-400" />
+                Connect Google Docs & Google Drive (One-Time)
+              </h3>
+              <button
+                onClick={() => setGdocConnectModalOpen(false)}
+                className="text-zinc-400 hover:text-white cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <ol className="text-xs text-zinc-300 space-y-2 list-decimal pl-4 leading-relaxed">
+              <li>
+                Click{' '}
+                {gdocAuthUrl ? (
+                  <a
+                    href={gdocAuthUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-cyan-300 underline font-semibold hover:text-cyan-200"
+                  >
+                    Authorize Kevin-OS for Google Docs &amp; Drive ↗
+                  </a>
+                ) : (
+                  <span className="text-amber-300">Google OAuth client not configured</span>
+                )}{' '}
+                and sign in with <strong className="text-white">24ktkn@gmail.com</strong>.
+              </li>
+              <li>
+                After clicking Approve, copy the full redirect URL (containing <code className="text-cyan-300">code=...</code>) from your browser address bar and paste it below:
+              </li>
+            </ol>
+            <input
+              type="text"
+              value={gdocTokenInput}
+              onChange={(e) => setGdocTokenInput(e.target.value)}
+              placeholder="Paste redirect URL (https://developers.google.com/oauthplayground/?code=...) or Refresh Token"
+              className="w-full bg-[#0A0A0D] border border-zinc-700 rounded-xl px-3 py-2 text-xs text-white"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setGdocConnectModalOpen(false)}
+                className="px-3 py-1.5 rounded-lg text-xs text-zinc-400 hover:text-white cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleConnectGdoc}
+                disabled={connectingGdoc || !gdocTokenInput.trim()}
+                className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-cyan-500 text-black hover:bg-cyan-400 disabled:opacity-50 cursor-pointer"
+              >
+                {connectingGdoc ? 'Connecting...' : 'Save & Connect'}
               </button>
             </div>
           </div>

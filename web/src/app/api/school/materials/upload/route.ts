@@ -6,6 +6,11 @@ import { extractText, getDocumentProxy } from 'unpdf';
 import { supabase, supabaseAdmin } from '@/lib/supabase';
 import { SchoolMaterialType, SlideAsset } from '@/types/school';
 import { POST as ingestMaterialPost } from '@/app/api/school/materials/route';
+import {
+  getGoogleDocsAndDriveClients,
+  uploadBufferToSchulichDrive,
+} from '@/lib/google-docs-school';
+import { classifySchulichSession } from '@/lib/schulich-curriculum';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -288,6 +293,51 @@ export async function POST(req: NextRequest) {
       extractedText = buffer.toString('utf8');
     }
 
+    // Optionally mirror uploaded file cleanly into Kevin's Google Drive Schulich Medicine/<Block>/Week <N>/ folder!
+    let gdriveLink = '';
+    try {
+      const { drive, connected } = await getGoogleDocsAndDriveClients();
+      if (connected && drive) {
+        let folderSegments = ['First Year', 'Principles of Medicine', 'Uploaded Materials'];
+        if (sessionId) {
+          const { data: sessRow } = await sb
+            .from('school_sessions')
+            .select('session_date, title, week_number')
+            .eq('id', sessionId)
+            .maybeSingle();
+          if (sessRow) {
+            const p = classifySchulichSession(sessRow.session_date, sessRow.title);
+            const termFolder =
+              p.semesterKey === 'fall-2026' ? 'Foundations of Medicine' : 'Principles of Medicine';
+            folderSegments = [
+              'First Year',
+              termFolder,
+              p.blockName,
+              `Week ${sessRow.week_number || p.semesterWeekNumber}`,
+            ];
+          }
+        }
+        const mimeByExt: Record<string, string> = {
+          '.pdf': 'application/pdf',
+          '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+          '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          '.srt': 'text/plain',
+          '.vtt': 'text/vtt',
+          '.txt': 'text/plain',
+        };
+        const up = await uploadBufferToSchulichDrive({
+          drive,
+          folderSegments,
+          fileName,
+          mimeType: mimeByExt[ext] || 'application/octet-stream',
+          buffer,
+        });
+        gdriveLink = up.webViewLink || up.fileId || '';
+      }
+    } catch (driveErr) {
+      console.warn('[Upload] Optional Google Drive mirror skipped:', driveErr);
+    }
+
     // Delegate persistence + Vault multimodal indexing to /api/school/materials
     const ingestReq = new NextRequest('http://localhost:3000/api/school/materials', {
       method: 'POST',
@@ -301,6 +351,7 @@ export async function POST(req: NextRequest) {
         category,
         sha256_hash: `${sessionId || 'any'}-${sha256.slice(0, 32)}`,
         local_path: publicUrl,
+        gdrive_file_id: gdriveLink,
         extracted_text: extractedText,
         raw_srt: rawSrt || undefined,
         panopto_url: panoptoUrl || undefined,
@@ -323,10 +374,11 @@ export async function POST(req: NextRequest) {
       success: true,
       material: ingestJson.material,
       publicUrl,
+      gdriveLink,
       slideCount: slides.length,
       extractedChars: extractedText.length,
       indexedChunks: ingestJson.indexedChunks || 0,
-      message: `Uploaded & indexed "${fileName}"${slides.length > 0 ? ` (${slides.length} slides extracted)` : ''}.`,
+      message: `Uploaded & indexed "${fileName}"${slides.length > 0 ? ` (${slides.length} slides)` : ''}${gdriveLink ? ' + saved to Google Drive' : ''}.`,
     });
   } catch (err: unknown) {
     return NextResponse.json(

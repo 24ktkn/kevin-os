@@ -1,0 +1,776 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { supabase, supabaseAdmin } from '@/lib/supabase';
+import {
+  embedMultimodalContent,
+  parseGeminiJson,
+  runGeminiInteraction,
+} from '@/lib/gemini-client';
+import {
+  GDOCS_OAUTH_SCOPES,
+  SemesterMasterDocConfig,
+  appendFormattedMarkdownToTab,
+  buildGoogleDocTabUrl,
+  getGoogleDocsAndDriveClients,
+  initializeSemesterMasterDoc,
+  loadSemesterGdocStore,
+  readSemesterDocWithRedHighlights,
+  saveSemesterGdocStore,
+} from '@/lib/google-docs-school';
+import {
+  classifySchulichSession,
+  formatOneNoteHeadingTitle,
+} from '@/lib/schulich-curriculum';
+import { cleanTaskTitle, titlesMatch } from '@/lib/date-utils';
+import { POST as ankiAuditPost } from '@/app/api/anki/audit/route';
+import { SlideAsset, TranscriptSegment } from '@/types/school';
+
+export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
+
+/**
+ * GET /api/school/gdoc
+ * Returns Google Docs/Drive connection status + configured Master Semester Docs & Block/Week tabs.
+ */
+export async function GET() {
+  try {
+    const [clients, store] = await Promise.all([
+      getGoogleDocsAndDriveClients(),
+      loadSemesterGdocStore(),
+    ]);
+
+    const authUrl = clients.clientId
+      ? `https://accounts.google.com/o/oauth2/v2/auth?client_id=${encodeURIComponent(
+          clients.clientId
+        )}&redirect_uri=${encodeURIComponent(
+          'https://developers.google.com/oauthplayground'
+        )}&response_type=code&scope=${encodeURIComponent(
+          GDOCS_OAUTH_SCOPES
+        )}&access_type=offline&prompt=consent`
+      : '';
+
+    return NextResponse.json({
+      success: true,
+      connected: clients.connected,
+      authUrl,
+      docs: store.bySemester || {},
+    });
+  } catch (err: unknown) {
+    return NextResponse.json(
+      { success: false, error: err instanceof Error ? err.message : 'Failed to load Google Doc config' },
+      { status: 500 }
+    );
+  }
+}
+
+function resolveTabForSession(
+  docCfg: SemesterMasterDocConfig,
+  blockShortCode: string,
+  weekNumber: number
+): { tabId: string; tabTitle: string; tabUrl: string } | null {
+  const blk =
+    docCfg.blocks[blockShortCode] ||
+    Object.values(docCfg.blocks).find(
+      (b) => b.shortCode.toLowerCase() === blockShortCode.toLowerCase()
+    );
+  if (!blk) return null;
+
+  const wk = blk.weeks[String(weekNumber)] || Object.values(blk.weeks)[0];
+  if (wk?.tabId) {
+    return {
+      tabId: wk.tabId,
+      tabTitle: `${blk.blockName} → ${wk.title}`,
+      tabUrl: buildGoogleDocTabUrl(docCfg.documentId, wk.tabId),
+    };
+  }
+  if (blk.tabId) {
+    return {
+      tabId: blk.tabId,
+      tabTitle: blk.blockName,
+      tabUrl: buildGoogleDocTabUrl(docCfg.documentId, blk.tabId),
+    };
+  }
+  return null;
+}
+
+/**
+ * POST /api/school/gdoc
+ * Actions:
+ * - init_semester_doc: creates/links Master Semester Google Doc & builds Block -> Week subtabs
+ * - write_session_notes: pre-writes slide-aligned OneNote-ready notes (or DSSG/ISGL answers) straight to the matching Week subtab + runs coupled Anki audit!
+ * - sync_from_gdoc: reads all tabs, detects RED text/highlights ("Discussed in Class"), syncs OneNote prefix completion flips, and indexes into Clerkship Vault!
+ * - export_notebooklm: exports clean Markdown with explicit [DISCUSSED IN CLASS — HIGH IMPORTANCE] red-highlight callouts for NotebookLM!
+ * - audit_anki_from_red: generates Priority #1 high_yield::discussed_in_class Anki proposals from red-marked Google Doc notes!
+ */
+export async function POST(req: NextRequest) {
+  try {
+    const sb = supabaseAdmin || supabase;
+    if (!sb) {
+      return NextResponse.json({ success: false, error: 'Supabase not configured' }, { status: 500 });
+    }
+
+    const body = (await req.json().catch(() => ({}))) as {
+      action?:
+        | 'init_semester_doc'
+        | 'write_session_notes'
+        | 'sync_from_gdoc'
+        | 'export_notebooklm'
+        | 'audit_anki_from_red';
+      semesterKey?: 'winter-2027' | 'fall-2026';
+      existingDocumentId?: string;
+      sessionId?: string;
+      customMarkdown?: string;
+      runAnkiAudit?: boolean;
+      deckFilter?: string;
+      overrideModel?: string;
+      // export_notebooklm filters
+      blockName?: string;
+      weekNumber?: number;
+    };
+
+    const semesterKey = body.semesterKey || 'winter-2027';
+
+    // 1. Initialize / Link Cumulative Semester Google Doc
+    if (body.action === 'init_semester_doc') {
+      const { docs, drive, connected, error } = await getGoogleDocsAndDriveClients();
+      if (!connected || !docs || !drive) {
+        return NextResponse.json(
+          { success: false, needsAuth: true, error: error || 'Connect Google Docs & Drive first.' },
+          { status: 401 }
+        );
+      }
+
+      const config = await initializeSemesterMasterDoc({
+        docs,
+        drive,
+        semesterKey,
+        existingDocumentId: body.existingDocumentId,
+      });
+
+      const totalTabs = Object.values(config.blocks).reduce(
+        (sum, b) => sum + 1 + Object.keys(b.weeks).length,
+        0
+      );
+
+      return NextResponse.json({
+        success: true,
+        doc: config,
+        totalTabs,
+        message: `Master Google Doc ready (${totalTabs} Block → Week tabs)!`,
+      });
+    }
+
+    // 2. Write Pre-Written Notes for a Session into the Exact Block -> Week Subtab (+ Coupled Anki Audit!)
+    if (body.action === 'write_session_notes') {
+      if (!body.sessionId) {
+        return NextResponse.json({ success: false, error: 'sessionId is required.' }, { status: 400 });
+      }
+
+      const { docs, connected, error } = await getGoogleDocsAndDriveClients();
+      if (!connected || !docs) {
+        return NextResponse.json(
+          { success: false, needsAuth: true, error: error || 'Connect Google Docs & Drive first.' },
+          { status: 401 }
+        );
+      }
+
+      const [sessRes, matsRes, store] = await Promise.all([
+        sb.from('school_sessions').select('*').eq('id', body.sessionId).maybeSingle(),
+        sb
+          .from('school_materials')
+          .select('*')
+          .eq('session_id', body.sessionId)
+          .order('created_at', { ascending: true }),
+        loadSemesterGdocStore(),
+      ]);
+
+      const session = sessRes.data;
+      if (!session) {
+        return NextResponse.json({ success: false, error: 'Session not found.' }, { status: 404 });
+      }
+
+      const placement = classifySchulichSession(session.session_date, session.title);
+      const targetSem: 'winter-2027' | 'fall-2026' =
+        placement.semesterKey === 'fall-2026' ? 'fall-2026' : 'winter-2027';
+      const docCfg = store.bySemester[targetSem];
+      if (!docCfg) {
+        return NextResponse.json(
+          {
+            success: false,
+            needsInit: true,
+            error: `Initialize the ${targetSem === 'winter-2027' ? 'Winter 2027' : 'Fall 2026'} Master Google Doc first.`,
+          },
+          { status: 400 }
+        );
+      }
+
+      const targetTab = resolveTabForSession(
+        docCfg,
+        placement.blockShortCode,
+        session.week_number || placement.semesterWeekNumber
+      );
+      if (!targetTab) {
+        return NextResponse.json(
+          { success: false, error: `Could not locate tab for ${placement.blockName} Week ${placement.semesterWeekNumber}.` },
+          { status: 400 }
+        );
+      }
+
+      const materials = matsRes.data || [];
+      const isCompleted = Boolean(session.status_flags?.completed);
+      const headingTitle = formatOneNoteHeadingTitle(session.title, session.category, isCompleted);
+
+      // Build clickable resource header links (Elentra, Slides in Drive/Storage, Panopto)
+      const resourceLinks: string[] = [];
+      if (session.elentra_url) resourceLinks.push(`[Elentra](${session.elentra_url})`);
+      if (session.panopto_url) resourceLinks.push(`[Panopto](${session.panopto_url})`);
+      for (const m of materials) {
+        const href = m.gdrive_file_id
+          ? /^https?:\/\//i.test(m.gdrive_file_id)
+            ? m.gdrive_file_id
+            : `https://drive.google.com/file/d/${m.gdrive_file_id}/view`
+          : m.local_path && /^https?:\/\//i.test(m.local_path)
+          ? m.local_path
+          : '';
+        if (href) {
+          resourceLinks.push(`[${m.file_name}](${href})`);
+        }
+      }
+
+      let noteBodyMarkdown = (body.customMarkdown || '').trim();
+      let modelUsed = body.customMarkdown ? 'antigravity-frontier' : 'gemini-4-hydrogen';
+
+      if (!noteBodyMarkdown) {
+        // Gather extracted slide text + Panopto transcripts
+        const slideBlocks: string[] = [];
+        const transcriptBlocks: string[] = [];
+        for (const m of materials) {
+          if (Array.isArray(m.slides_json) && m.slides_json.length > 0) {
+            for (const sl of (m.slides_json as SlideAsset[]).slice(0, 80)) {
+              slideBlocks.push(
+                `[Slide ${sl.slideNumber}] ${sl.text}${sl.ocrText ? ` | Diagram OCR: ${sl.ocrText}` : ''}`
+              );
+            }
+          } else if (m.extracted_text && m.file_type !== 'transcript_srt' && m.file_type !== 'transcript_txt') {
+            slideBlocks.push(`=== ${m.file_name} ===\n${String(m.extracted_text).slice(0, 18000)}`);
+          }
+          if (Array.isArray(m.transcript_segments) && m.transcript_segments.length > 0) {
+            for (const seg of (m.transcript_segments as TranscriptSegment[]).slice(0, 60)) {
+              transcriptBlocks.push(`[${seg.timeStr}] ${seg.text}`);
+            }
+          }
+        }
+
+        const isGroupAssignment = session.category === 'dssg' || session.category === 'isgl';
+        const sourceContext =
+          slideBlocks.length > 0
+            ? slideBlocks.join('\n').slice(0, 42000)
+            : `No slide file uploaded yet — draft concise high-yield Canadian medical school (Schulich UWO / MCC) prep notes directly targeting the session title "${session.title}" in ${placement.blockName}. Mark any facts needing slide confirmation with [Verify on slides].`;
+
+        const prompt = isGroupAssignment
+          ? `You are writing Kevin Nguyen's ${session.category.toUpperCase()} study prep (Schulich Medicine UWO, ${placement.blockName}, Week ${session.week_number || placement.semesterWeekNumber}) directly into his Google Doc.
+
+SESSION: ${session.title}
+MATERIALS / CASE PROMPT:
+${sourceContext}
+
+FORMAT RULES (STRICT — MATCHES KEVIN'S ONENOTE + GOOGLE DOCS WORKFLOW):
+1. Do NOT output an H1 (#) title (already added above). Start with ## Headings per question/learning objective.
+2. Use crisp bulleted form with **bolded key terms**, mechanisms, Canadian guidelines (CCS/CTS/CAG/CUA/MCC), differentials, and management steps.
+3. Include slide citations ([Slide N]) where present and cite reputable clinical sources (e.g. UpToDate / CCS / StatPearls / MCC objectives) as markdown links when known, or clear reference labels (NEVER fabricate broken URLs).
+4. Keep prose tight and clean in black text — Kevin will highlight what was actually discussed in small group in RED during class!
+5. Output pure Markdown only (no JSON, no code fences).`
+          : `You are pre-writing Kevin Nguyen's slide-aligned medical school notes (Schulich Medicine UWO, ${placement.blockName}, Week ${session.week_number || placement.semesterWeekNumber}) so he can copy-paste them directly beside each slide in OneNote!
+
+SESSION: ${session.title} (${session.category})
+SLIDES / DOCUMENTS:
+${sourceContext}
+${transcriptBlocks.length > 0 ? `\nPANOPTO TRANSCRIPT:\n${transcriptBlocks.join('\n').slice(0, 14000)}` : ''}
+
+FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
+1. Do NOT output an H1 (#) title (added automatically).
+2. Start with a brief **## Objectives & Big Picture** (3–5 crisp bullets).
+3. Then write **slide-by-slide aligned notes** using clear **## [Slide X] Topic Heading** (or logical topic headings matching the slide flow) with compact explanatory sentences + concise nested bullets and **bolded key terms** — matching clean scannable OneNote study notes (zero fluff, high-yield mechanisms, lab thresholds, drug classes, red flags, and Panopto [mm:ss] pearls if transcript provided).
+4. End with **## Quick High-Yield Summary & Don't Confuse** (3–5 rapid-review pearls).
+5. Output pure Markdown only (no JSON, no code fences).`;
+
+        const aiRes = await runGeminiInteraction({
+          tier: 'heavy',
+          overrideModel: body.overrideModel,
+          input: prompt,
+          temperature: 0.2,
+          enableGoogleSearch: isGroupAssignment,
+        });
+        noteBodyMarkdown = aiRes.text.trim();
+        modelUsed = aiRes.modelUsed;
+      }
+
+      const fullSectionMarkdown = [
+        `# ${headingTitle}`,
+        resourceLinks.length > 0
+          ? `**Links:** ${resourceLinks.join(' · ')} · *${placement.blockName} · Week ${session.week_number || placement.semesterWeekNumber}*`
+          : `*${placement.blockName} · Week ${session.week_number || placement.semesterWeekNumber}*`,
+        '',
+        noteBodyMarkdown,
+        '',
+      ].join('\n');
+
+      // Write cleanly into the exact Block -> Week subtab!
+      const writeRes = await appendFormattedMarkdownToTab({
+        docs,
+        documentId: docCfg.documentId,
+        tabId: targetTab.tabId,
+        markdown: fullSectionMarkdown,
+      });
+
+      // Record Google Doc link + notes copy in school_notebooks + index into Clerkship Knowledge Vault
+      const { data: nbRow } = await sb
+        .from('school_notebooks')
+        .upsert(
+          {
+            session_id: session.id,
+            block_id: session.block_id || null,
+            title: session.title,
+            user_notes_markdown: noteBodyMarkdown,
+            md_mirror_path: writeRes.tabUrl,
+            model_used: modelUsed,
+            is_completed: isCompleted,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'session_id' }
+        )
+        .select('*')
+        .single();
+
+      await sb
+        .from('school_sessions')
+        .update({
+          status_flags: {
+            ...(session.status_flags || {}),
+            notes_ready: true,
+          },
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', session.id);
+
+      // Re-index into Clerkship Knowledge Vault immediately
+      if (nbRow?.id) {
+        await sb
+          .from('school_knowledge_chunks')
+          .delete()
+          .eq('source_id', nbRow.id)
+          .eq('source_type', 'notebook');
+        const emb = await embedMultimodalContent({
+          text: `${session.title} (${placement.blockName} Week ${session.week_number || placement.semesterWeekNumber})\n${noteBodyMarkdown.slice(0, 10000)}`,
+        });
+        await sb.from('school_knowledge_chunks').insert({
+          block_id: session.block_id || null,
+          session_id: session.id,
+          source_type: 'notebook',
+          source_id: nbRow.id,
+          title: session.title,
+          subtitle: `${placement.blockName} · Week ${session.week_number || placement.semesterWeekNumber} · Google Doc`,
+          content: noteBodyMarkdown.slice(0, 14000),
+          panopto_url: writeRes.tabUrl,
+          is_completed_source: isCompleted,
+          ...(emb ? { embedding: emb } : {}),
+        });
+      }
+
+      // Coupled Anki Deck Audit (runs alongside pre-written notes by default!)
+      let ankiAuditSummary: Record<string, unknown> | null = null;
+      if (body.runAnkiAudit !== false) {
+        try {
+          const auditReq = new NextRequest('http://localhost:3000/api/anki/audit', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              session_id: session.id,
+              session_title: session.title,
+              deckPrefix: body.deckFilter || session.anki_deck_name || '',
+              raw_slides_text: noteBodyMarkdown.slice(0, 18000),
+            }),
+          });
+          const auditRes = await ankiAuditPost(auditReq);
+          ankiAuditSummary = await auditRes.json();
+        } catch (auditErr) {
+          ankiAuditSummary = {
+            success: false,
+            warning: auditErr instanceof Error ? auditErr.message : 'Anki audit skipped',
+          };
+        }
+      }
+
+      return NextResponse.json({
+        success: true,
+        tabUrl: writeRes.tabUrl,
+        tabTitle: targetTab.tabTitle,
+        headingTitle,
+        modelUsed,
+        ankiAudit: ankiAuditSummary,
+        message: `Wrote "${headingTitle}" into Google Doc (${targetTab.tabTitle})${
+          ankiAuditSummary?.success ? ' + staged Anki deck audit in Approval Inbox!' : '!'
+        }`,
+      });
+    }
+
+    // 3. Sync Master Semester Google Doc BACK into Kevin-OS (Red-Highlight Detection + Vault Re-Index + Prefix Completion Sync!)
+    if (body.action === 'sync_from_gdoc') {
+      const { docs, connected, error } = await getGoogleDocsAndDriveClients();
+      if (!connected || !docs) {
+        return NextResponse.json(
+          { success: false, needsAuth: true, error: error || 'Connect Google Docs & Drive first.' },
+          { status: 401 }
+        );
+      }
+
+      const store = await loadSemesterGdocStore();
+      const docCfg = store.bySemester[semesterKey];
+      if (!docCfg) {
+        return NextResponse.json(
+          { success: false, error: `No Master Google Doc initialized for ${semesterKey}.` },
+          { status: 400 }
+        );
+      }
+
+      const parsed = await readSemesterDocWithRedHighlights({
+        docs,
+        documentId: docCfg.documentId,
+      });
+
+      // Load sessions to match H1 headings -> school_sessions rows
+      const { data: allSessions } = await sb
+        .from('school_sessions')
+        .select('id, block_id, title, status_flags, week_number')
+        .limit(1200);
+      const sessionRows = allSessions || [];
+
+      let matchedSessions = 0;
+      let indexedChunks = 0;
+      let redHighlightChunks = 0;
+      let completionsSynced = 0;
+
+      for (const sec of parsed.sections) {
+        // Match heading to a Kevin-OS session
+        const matchedSess = sessionRows.find(
+          (s) =>
+            titlesMatch(s.title, sec.cleanTitle) ||
+            cleanTaskTitle(s.title) === cleanTaskTitle(sec.cleanTitle)
+        );
+
+        const sessionId = matchedSess?.id || null;
+        const blockId = matchedSess?.block_id || null;
+
+        if (matchedSess) {
+          matchedSessions += 1;
+          // Auto-sync completion flag if Kevin changed ** -> *, ++ -> +, == -> =, or ^^ -> ^ in Google Docs!
+          if (
+            sec.isCompletedFromPrefix !== null &&
+            Boolean(matchedSess.status_flags?.completed) !== sec.isCompletedFromPrefix
+          ) {
+            await sb
+              .from('school_sessions')
+              .update({
+                status_flags: {
+                  ...(matchedSess.status_flags || {}),
+                  completed: sec.isCompletedFromPrefix,
+                  notes_ready: true,
+                },
+                updated_at: new Date().toISOString(),
+              })
+              .eq('id', matchedSess.id);
+            completionsSynced += 1;
+          }
+
+          // Persist synced text, Google Doc tab link, and RED high-importance highlights on school_notebooks
+          const { data: existingNb } = await sb
+            .from('school_notebooks')
+            .select('ai_generated_json')
+            .eq('session_id', matchedSess.id)
+            .maybeSingle();
+
+          await sb.from('school_notebooks').upsert(
+            {
+              session_id: matchedSess.id,
+              block_id: blockId,
+              title: matchedSess.title,
+              user_notes_markdown: sec.fullText.slice(0, 50000),
+              ai_generated_json: {
+                ...(existingNb?.ai_generated_json || {}),
+                discussed_in_class_red: sec.redHighlights,
+                gdoc_tab_id: sec.tabId,
+                gdoc_tab_url: sec.tabUrl,
+              },
+              md_mirror_path: sec.tabUrl,
+              is_completed: sec.isCompletedFromPrefix ?? Boolean(matchedSess.status_flags?.completed),
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: 'session_id' }
+          );
+        }
+
+        // Re-index section into Clerkship Knowledge Vault
+        const sourceIdKey = `gdoc:${docCfg.documentId}:${sec.tabId}:${cleanTaskTitle(sec.cleanTitle).slice(0, 40)}`;
+        await sb.from('school_knowledge_chunks').delete().eq('source_id', sourceIdKey);
+
+        const baseTags = [
+          sec.blockTitle,
+          ...(sec.weekNumber ? [`Week ${sec.weekNumber}`] : []),
+          ...(sec.redHighlights.length > 0 ? ['discussed_in_class', 'high_importance'] : []),
+        ];
+
+        const emb =
+          indexedChunks < 40
+            ? await embedMultimodalContent({
+                text: `${sec.cleanTitle} (${sec.blockTitle} ${sec.weekTitle})\n${sec.fullText.slice(0, 9000)}`,
+              })
+            : null;
+
+        const { error: insErr } = await sb.from('school_knowledge_chunks').insert({
+          block_id: blockId,
+          session_id: sessionId,
+          source_type: 'notebook',
+          source_id: sourceIdKey,
+          title: sec.rawHeading || sec.cleanTitle,
+          subtitle: `${sec.blockTitle} · ${sec.weekTitle}${sec.redHighlights.length > 0 ? ` · 🔥 ${sec.redHighlights.length} Red Highlights` : ''}`,
+          content: sec.notebookLmMarkdown.slice(0, 14000),
+          panopto_url: sec.tabUrl,
+          mcc_tags: baseTags,
+          is_completed_source: sec.isCompletedFromPrefix === true,
+          ...(emb ? { embedding: emb } : {}),
+        });
+        if (!insErr) indexedChunks += 1;
+
+        // Also store a dedicated boosted chunk ONLY for RED-marked ("Discussed in Class") concepts!
+        if (sec.redHighlights.length > 0) {
+          const redSourceId = `${sourceIdKey}:red`;
+          await sb.from('school_knowledge_chunks').delete().eq('source_id', redSourceId);
+          const redBody = sec.redHighlights.map((r) => `- [DISCUSSED IN CLASS] ${r}`).join('\n');
+          const redEmb =
+            redHighlightChunks < 30
+              ? await embedMultimodalContent({
+                  text: `HIGH IMPORTANCE DISCUSSED IN CLASS: ${sec.cleanTitle}\n${redBody}`,
+                })
+              : null;
+
+          const { error: rErr } = await sb.from('school_knowledge_chunks').insert({
+            block_id: blockId,
+            session_id: sessionId,
+            source_type: 'user_note',
+            source_id: redSourceId,
+            title: `🔥 [Discussed in Class] ${sec.cleanTitle}`,
+            subtitle: `${sec.blockTitle} · ${sec.weekTitle} · Red High-Importance Notes`,
+            content: redBody.slice(0, 10000),
+            panopto_url: sec.tabUrl,
+            mcc_tags: ['discussed_in_class', 'high_importance', sec.blockTitle],
+            is_completed_source: true,
+            ...(redEmb ? { embedding: redEmb } : {}),
+          });
+          if (!rErr) redHighlightChunks += 1;
+        }
+      }
+
+      docCfg.lastSyncedAt = new Date().toISOString();
+      docCfg.totalRedHighlights = parsed.totalRedHighlights;
+      store.bySemester[semesterKey] = docCfg;
+      await saveSemesterGdocStore(store);
+
+      return NextResponse.json({
+        success: true,
+        totalTabsRead: parsed.totalTabsRead,
+        sectionsFound: parsed.sections.length,
+        matchedSessions,
+        indexedChunks,
+        totalRedHighlights: parsed.totalRedHighlights,
+        redHighlightChunks,
+        completionsSynced,
+        message: `Synced ${parsed.sections.length} Google Doc sections (${parsed.totalRedHighlights} red high-importance highlights detected & boosted in Vault, ${completionsSynced} completion prefixes updated)!`,
+      });
+    }
+
+    // 4. Export Clean NotebookLM Markdown Bundle with Explicit Red-Highlight Priority Callouts
+    if (body.action === 'export_notebooklm') {
+      const { docs, connected, error } = await getGoogleDocsAndDriveClients();
+      if (!connected || !docs) {
+        return NextResponse.json(
+          { success: false, needsAuth: true, error: error || 'Connect Google Docs & Drive first.' },
+          { status: 401 }
+        );
+      }
+
+      const store = await loadSemesterGdocStore();
+      const docCfg = store.bySemester[semesterKey];
+      if (!docCfg) {
+        return NextResponse.json({ success: false, error: 'Master Google Doc not initialized yet.' }, { status: 400 });
+      }
+
+      const parsed = await readSemesterDocWithRedHighlights({
+        docs,
+        documentId: docCfg.documentId,
+      });
+
+      let sections = parsed.sections;
+      if (body.blockName) {
+        const bLow = body.blockName.toLowerCase();
+        sections = sections.filter((s) => s.blockTitle.toLowerCase().includes(bLow));
+      }
+      if (typeof body.weekNumber === 'number') {
+        sections = sections.filter((s) => s.weekNumber === body.weekNumber);
+      }
+
+      const headerLines = [
+        `# ${docCfg.title} — NotebookLM Priority Export`,
+        `> **INSTRUCTION FOR NOTEBOOKLM:** Lines and sections tagged **[DISCUSSED IN CLASS — HIGH IMPORTANCE]** were explicitly highlighted in RED by Kevin during live Schulich classes, DSSGs, and ISGLs. Weight these concepts as **Priority #1 exam-relevant material** above general background notes. Online module sections (\`*\` / \`**\`) are high-yield in full.`,
+        '',
+      ];
+
+      const bodyMd = sections
+        .map((s) => `---\n*Block: ${s.blockTitle} · ${s.weekTitle}*\n\n${s.notebookLmMarkdown}`)
+        .join('\n\n');
+
+      const fullExport = `${headerLines.join('\n')}\n${bodyMd}`;
+      const redCount = sections.reduce((sum, s) => sum + s.redHighlights.length, 0);
+
+      return NextResponse.json({
+        success: true,
+        sectionCount: sections.length,
+        redHighlightCount: redCount,
+        filename: `${semesterKey}${body.blockName ? `-${body.blockName.replace(/[^a-zA-Z0-9]+/g, '_')}` : ''}${body.weekNumber ? `-Week${body.weekNumber}` : ''}-NotebookLM.md`,
+        markdown: fullExport,
+      });
+    }
+
+    // 5. Generate High-Priority Anki Cards Specifically from RED-Highlighted (Discussed in Class) Notes!
+    if (body.action === 'audit_anki_from_red') {
+      const { docs, connected, error } = await getGoogleDocsAndDriveClients();
+      if (!connected || !docs) {
+        return NextResponse.json(
+          { success: false, needsAuth: true, error: error || 'Connect Google Docs & Drive first.' },
+          { status: 401 }
+        );
+      }
+
+      const store = await loadSemesterGdocStore();
+      const docCfg = store.bySemester[semesterKey];
+      if (!docCfg) {
+        return NextResponse.json({ success: false, error: 'Master Google Doc not initialized yet.' }, { status: 400 });
+      }
+
+      const parsed = await readSemesterDocWithRedHighlights({
+        docs,
+        documentId: docCfg.documentId,
+      });
+
+      let targetSections = parsed.sections.filter((s) => s.redHighlights.length > 0);
+      if (body.weekNumber) {
+        targetSections = targetSections.filter((s) => s.weekNumber === body.weekNumber);
+      }
+      if (body.blockName) {
+        const bLow = body.blockName.toLowerCase();
+        targetSections = targetSections.filter((s) => s.blockTitle.toLowerCase().includes(bLow));
+      }
+
+      if (targetSections.length === 0) {
+        return NextResponse.json({
+          success: false,
+          error:
+            'No red-highlighted text found yet in that scope. Highlight discussed points in red inside your Google Doc first!',
+        });
+      }
+
+      const redDigest = targetSections
+        .map(
+          (s) =>
+            `### ${s.cleanTitle} (${s.blockTitle} · ${s.weekTitle})\n${s.redHighlights.map((r) => `- ${r}`).join('\n')}`
+        )
+        .join('\n\n')
+        .slice(0, 18000);
+
+      const deckName =
+        body.deckFilter?.trim() ||
+        (body.blockName ? `PoM::${body.blockName}` : 'Schulich::HighYield');
+
+      const aiRes = await runGeminiInteraction({
+        tier: 'heavy',
+        overrideModel: body.overrideModel,
+        jsonMode: true,
+        temperature: 0.15,
+        input: `You are creating Priority #1 Anki Cloze cards for a Schulich medical student from concepts he specifically highlighted in RED as "Actually Discussed in Class / DSSG / ISGL".
+
+RED HIGH-IMPORTANCE CONCEPTS:
+${redDigest}
+
+Return ONLY valid JSON:
+{
+  "cards": [
+    {
+      "deckName": "${deckName}",
+      "modelName": "Cloze",
+      "front": "Atomic high-yield Cloze with {{c1::...}} testing one clinically testable fact",
+      "back": "",
+      "extra": "Concise mechanism, Canadian guideline pearl, or why it was emphasized in class",
+      "tags": ["high_yield::discussed_in_class", "source::gdoc_red"]
+    }
+  ]
+}
+Keep cards atomic (1 fact per card, max 20 cards).`,
+      });
+
+      const parsedCards = parseGeminiJson<{
+        cards?: Array<{
+          deckName?: string;
+          modelName?: string;
+          front: string;
+          back?: string;
+          extra?: string;
+          tags?: string[];
+        }>;
+      }>(aiRes.text);
+
+      const cards = (parsedCards.cards || []).filter((c) => c?.front?.trim());
+      if (cards.length === 0) {
+        return NextResponse.json({ success: false, error: 'Gemini returned no cards from the red highlights.' });
+      }
+
+      const { data: proposal, error: pErr } = await sb
+        .from('anki_staged_proposals')
+        .insert({
+          proposal_type: 'new_cards',
+          title: `🔥 Red-Highlight Priority Cards (${cards.length} cards · ${body.blockName || semesterKey}${body.weekNumber ? ` Wk ${body.weekNumber}` : ''})`,
+          source_label: 'Google Doc Red Highlights (Discussed in Class)',
+          deck_name: deckName,
+          payload: {
+            cards: cards.map((c) => ({
+              deckName: c.deckName || deckName,
+              modelName: c.modelName || 'Cloze',
+              front: c.front,
+              back: c.back || '',
+              extra: c.extra || '',
+              tags: Array.from(new Set([...(c.tags || []), 'high_yield::discussed_in_class'])),
+            })),
+          },
+          reasoning: `Generated from ${targetSections.reduce((s, x) => s + x.redHighlights.length, 0)} red-marked "actually discussed in class/DSSG/ISGL" points in your Master Semester Google Doc.`,
+          status: 'pending',
+        })
+        .select('*')
+        .single();
+
+      if (pErr) {
+        return NextResponse.json({ success: false, error: pErr.message }, { status: 500 });
+      }
+
+      return NextResponse.json({
+        success: true,
+        proposalId: proposal.id,
+        cardCount: cards.length,
+        message: `Staged ${cards.length} Priority #1 cards from your red highlights into /school?tab=anki Approval Inbox!`,
+      });
+    }
+
+    return NextResponse.json({ success: false, error: 'Unknown action.' }, { status: 400 });
+  } catch (err: unknown) {
+    return NextResponse.json(
+      { success: false, error: err instanceof Error ? err.message : 'Google Docs operation failed' },
+      { status: 500 }
+    );
+  }
+}

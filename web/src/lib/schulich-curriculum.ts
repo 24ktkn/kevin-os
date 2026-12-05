@@ -347,3 +347,63 @@ export function extractElentraModuleMinutes(summary: string): number | null {
   const n = parseInt(m[1], 10);
   return Number.isFinite(n) && n > 0 ? n : null;
 }
+
+/**
+ * Kevin's exact OneNote prefix convention:
+ * Doubled symbol = Incomplete / needs review; Single symbol = Completed.
+ * - Online Module: `**` -> `*`
+ * - In-Class Lecture / IC / ILGE / Class: `++` -> `+`
+ * - DSSG / Case of the Week: `==` -> `=`
+ * - ISGL: `^^` -> `^`
+ */
+export function getOneNoteSymbolPrefix(
+  category: string,
+  isCompleted: boolean
+): string {
+  switch (category) {
+    case 'module':
+      return isCompleted ? '*' : '**';
+    case 'dssg':
+      return isCompleted ? '=' : '==';
+    case 'isgl':
+      return isCompleted ? '^' : '^^';
+    case 'lecture':
+    case 'class':
+    case 'anatomy':
+    case 'clinical_skills':
+    case 'reading':
+      return isCompleted ? '+' : '++';
+    default:
+      return isCompleted ? '+' : '++';
+  }
+}
+
+export function formatOneNoteHeadingTitle(
+  title: string,
+  category: string,
+  isCompleted: boolean
+): string {
+  const stripped = String(title || '')
+    .replace(/^(?:\*\*|\*|\+\+|\+|==|=|\^\^|\^)\s*/, '')
+    .trim();
+  const prefix = getOneNoteSymbolPrefix(category, isCompleted);
+  return `${prefix}${stripped}`;
+}
+
+/**
+ * Detects whether a heading in Google Docs was flipped from doubled (incomplete)
+ * to single (completed) by Kevin.
+ */
+export function parseOneNoteCompletionFromHeading(heading: string): {
+  cleanTitle: string;
+  isCompleted: boolean | null;
+  symbol: string;
+} {
+  const trimmed = String(heading || '').trim();
+  const m = trimmed.match(/^(\*\*|\*|\+\+|\+|==|=|\^\^|\^)\s*(.+)$/);
+  if (!m) return { cleanTitle: trimmed, isCompleted: null, symbol: '' };
+  const sym = m[1];
+  const isCompleted = sym.length === 1;
+  return { cleanTitle: m[2].trim(), isCompleted, symbol: sym };
+}
+
