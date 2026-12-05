@@ -8,7 +8,9 @@ import {
   PANOPTO_HOST_HINT,
 } from './config.mjs';
 import { ingestLocalStudyFile } from './doc-processor.mjs';
+import { markManagedFilePath } from './folder-watcher.mjs';
 import {
+  classifyModuleAttachment,
   downloadFileWithSchulichSession,
   extractDeepPageResources,
   openAndScrapePanoptoCaptions,
@@ -271,8 +273,8 @@ export class ElentraPanoptoPuller {
     }
   }
 
-  async downloadAuthenticatedFile(fileUrl, destDir, preferredName) {
-    return downloadFileWithSchulichSession(SCHULICH_PARTITION, fileUrl, destDir, preferredName);
+  async downloadAuthenticatedFile(fileUrl, destDir, preferredName, refererUrl = '') {
+    return downloadFileWithSchulichSession(SCHULICH_PARTITION, fileUrl, destDir, preferredName, refererUrl);
   }
 
   async fetchPanoptoCaptions(panoptoUrl, destDir, sessionTitle) {
@@ -293,6 +295,7 @@ export class ElentraPanoptoPuller {
             const safeName = sanitizeFileName(`${sessionTitle}_panopto.srt`, `${deliveryId}.srt`);
             fs.mkdirSync(transcriptDir, { recursive: true });
             const fullPath = path.join(transcriptDir, safeName);
+            markManagedFilePath(fullPath);
             fs.writeFileSync(fullPath, srtText, 'utf8');
             return { deliveryId, localPath: fullPath, srtText, panoptoUrl: fullViewerUrl };
           }
@@ -549,16 +552,20 @@ export class ElentraPanoptoPuller {
 
       for (const f of foundFiles) {
         try {
-          const sub = mapCategorySubfolder(t.title, f.label);
+          const cleanLabel = String(f.label || '').trim();
+          const isGeneric = /^(download|file|attachment|module attachment|embedded pdf|pdf|slides?)$/i.test(cleanLabel);
+          const preferred = !isGeneric && cleanLabel.length >= 3 ? cleanLabel : t.title;
+          const preCls = classifyModuleAttachment(preferred, f.lessonLabel || '', t.category || 'lecture');
+          const sub = preCls.subfolder || mapCategorySubfolder(t.title, cleanLabel);
           const destDir = path.join(eventRoot, sub);
-          const preferred = f.label && !/^download|file|attachment/i.test(f.label)
-            ? `${t.title} - ${f.label}`
-            : t.title;
-          const dl = await this.downloadAuthenticatedFile(f.url, destDir, preferred);
+          const dl = await this.downloadAuthenticatedFile(f.url, destDir, preferred, f.refererUrl || '');
+          const finalCls = classifyModuleAttachment(dl.fileName, f.lessonLabel || '', t.category || 'lecture');
           const ing = await ingestLocalStudyFile(dl.localPath, {
             sessionId: t.id || null,
             blockId: t.block_id || null,
             sessionTitle: t.title,
+            fileType: finalCls.fileType,
+            category: finalCls.category,
             pdfRendererFn: this.pdfRendererFn,
             panoptoUrl: foundPanopto[0]?.url || undefined,
             runVisionOcrOnDiagrams: false,
@@ -598,6 +605,8 @@ export class ElentraPanoptoPuller {
             sessionId: t.id || null,
             blockId: t.block_id || null,
             sessionTitle: t.title,
+            fileType: capItem.kind === 'module_text' ? 'module_txt' : 'slides_pdf',
+            category: t.category || 'module',
             pdfRendererFn: capItem.kind === 'module_pdf' ? this.pdfRendererFn : null,
             panoptoUrl: foundPanopto[0]?.url || undefined,
             runVisionOcrOnDiagrams: false,

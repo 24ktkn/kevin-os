@@ -239,11 +239,28 @@ export async function POST(req: NextRequest) {
       let modelUsed = body.customMarkdown ? 'antigravity-frontier' : 'gemini-4-hydrogen';
 
       if (!noteBodyMarkdown) {
-        // Gather extracted slide text + Panopto transcripts
+        // Cleanly separate Core Slides/Notes, Embedded Module Web Text, Panopto Transcripts, and Supplemental Readings!
         const slideBlocks: string[] = [];
+        const moduleTextBlocks: string[] = [];
         const transcriptBlocks: string[] = [];
+        const readingBlocks: string[] = [];
+
         for (const m of materials) {
-          if (Array.isArray(m.slides_json) && m.slides_json.length > 0) {
+          if (m.file_type === 'module_txt') {
+            if (m.extracted_text) {
+              moduleTextBlocks.push(`=== Embedded Module Content (${m.file_name}) ===\n${String(m.extracted_text).slice(0, 14000)}`);
+            }
+          } else if (m.file_type === 'reading') {
+            const readingText =
+              m.extracted_text ||
+              (Array.isArray(m.slides_json)
+                ? (m.slides_json as SlideAsset[]).map((sl) => sl.text).join('\n')
+                : '');
+            if (readingText) {
+              readingBlocks.push(`=== Supplemental Reading / Case (${m.file_name}) ===\n${String(readingText).slice(0, 8000)}`);
+            }
+          } else if (Array.isArray(m.slides_json) && m.slides_json.length > 0) {
+            slideBlocks.push(`=== Slide Deck: ${m.file_name} ===`);
             for (const sl of (m.slides_json as SlideAsset[]).slice(0, 80)) {
               slideBlocks.push(
                 `[Slide ${sl.slideNumber}] ${sl.text}${sl.ocrText ? ` | Diagram OCR: ${sl.ocrText}` : ''}`
@@ -252,25 +269,38 @@ export async function POST(req: NextRequest) {
           } else if (m.extracted_text && m.file_type !== 'transcript_srt' && m.file_type !== 'transcript_txt') {
             slideBlocks.push(`=== ${m.file_name} ===\n${String(m.extracted_text).slice(0, 18000)}`);
           }
+
           if (Array.isArray(m.transcript_segments) && m.transcript_segments.length > 0) {
-            for (const seg of (m.transcript_segments as TranscriptSegment[]).slice(0, 60)) {
+            for (const seg of (m.transcript_segments as TranscriptSegment[]).slice(0, 75)) {
               transcriptBlocks.push(`[${seg.timeStr}] ${seg.text}`);
             }
+          } else if (m.file_type === 'transcript_txt' && m.extracted_text) {
+            transcriptBlocks.push(String(m.extracted_text).slice(0, 14000));
           }
         }
 
         const isGroupAssignment = session.category === 'dssg' || session.category === 'isgl';
+        const combinedPrimaryParts = [
+          slideBlocks.length > 0 ? slideBlocks.join('\n').slice(0, 32000) : '',
+          moduleTextBlocks.length > 0 ? moduleTextBlocks.join('\n\n').slice(0, 10000) : '',
+        ].filter(Boolean);
+
         const sourceContext =
-          slideBlocks.length > 0
-            ? slideBlocks.join('\n').slice(0, 42000)
+          combinedPrimaryParts.length > 0
+            ? combinedPrimaryParts.join('\n\n')
             : `No slide file uploaded yet — draft concise high-yield Canadian medical school (Schulich UWO / MCC) prep notes directly targeting the session title "${session.title}" in ${placement.blockName}. Mark any facts needing slide confirmation with [Verify on slides].`;
+
+        const supplementalContext =
+          readingBlocks.length > 0
+            ? `\nSUPPLEMENTAL READINGS / CASE REPORTS (secondary context — prioritize lecture slides, module text & Panopto transcript for core examinable content):\n${readingBlocks.join('\n\n').slice(0, 10000)}`
+            : '';
 
         const prompt = isGroupAssignment
           ? `You are writing Kevin Nguyen's ${session.category.toUpperCase()} study prep (Schulich Medicine UWO, ${placement.blockName}, Week ${session.week_number || placement.semesterWeekNumber}) directly into his Google Doc.
 
 SESSION: ${session.title}
 MATERIALS / CASE PROMPT:
-${sourceContext}
+${sourceContext}${supplementalContext}
 
 FORMAT RULES (STRICT — MATCHES KEVIN'S ONENOTE + GOOGLE DOCS WORKFLOW):
 1. Do NOT output an H1 (#) title (already added above). Start with ## Headings per question/learning objective.
@@ -281,16 +311,17 @@ FORMAT RULES (STRICT — MATCHES KEVIN'S ONENOTE + GOOGLE DOCS WORKFLOW):
           : `You are pre-writing Kevin Nguyen's slide-aligned medical school notes (Schulich Medicine UWO, ${placement.blockName}, Week ${session.week_number || placement.semesterWeekNumber}) so he can copy-paste them directly beside each slide in OneNote!
 
 SESSION: ${session.title} (${session.category})
-SLIDES / DOCUMENTS:
+PRIMARY SLIDES, NOTES & EMBEDDED MODULE CONTENT:
 ${sourceContext}
-${transcriptBlocks.length > 0 ? `\nPANOPTO TRANSCRIPT:\n${transcriptBlocks.join('\n').slice(0, 14000)}` : ''}
+${transcriptBlocks.length > 0 ? `\nPANOPTO SPOKEN TRANSCRIPT:\n${transcriptBlocks.join('\n').slice(0, 16000)}` : ''}${supplementalContext}
 
 FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
 1. Do NOT output an H1 (#) title (added automatically).
 2. Start with a brief **## Objectives & Big Picture** (3–5 crisp bullets).
-3. Then write **slide-by-slide aligned notes** using clear **## [Slide X] Topic Heading** (or logical topic headings matching the slide flow) with compact explanatory sentences + concise nested bullets and **bolded key terms** — matching clean scannable OneNote study notes (zero fluff, high-yield mechanisms, lab thresholds, drug classes, red flags, and Panopto [mm:ss] pearls if transcript provided).
-4. End with **## Quick High-Yield Summary & Don't Confuse** (3–5 rapid-review pearls).
-5. Output pure Markdown only (no JSON, no code fences).`;
+3. Then write **slide-by-slide aligned notes** using clear **## [Slide X] Topic Heading** (or logical topic headings matching the slide flow) with compact explanatory sentences + concise nested bullets and **bolded key terms** — matching clean scannable OneNote study notes (zero fluff, high-yield mechanisms, lab thresholds, drug classes, red flags, embedded module self-check takeaways, and Panopto [mm:ss] pearls if transcript provided).
+4. If supplemental readings/case reports were attached, include at most a short **## Supplemental Case / Reading Pearls** note at the bottom (never mistake a case report for the core lecture slides!).
+5. End with **## Quick High-Yield Summary & Don't Confuse** (3–5 rapid-review pearls).
+6. Output pure Markdown only (no JSON, no code fences).`;
 
         const aiRes = await runGeminiInteraction({
           tier: 'heavy',

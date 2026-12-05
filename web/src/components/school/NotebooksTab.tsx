@@ -1855,11 +1855,27 @@ export default function NotebooksTab({
                           className="p-3 rounded-xl bg-[#0A0A0D] border border-zinc-800/90 flex flex-wrap items-center justify-between gap-2"
                         >
                           <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                            <div className="h-8 w-8 rounded-lg bg-cyan-500/10 border border-cyan-500/25 flex items-center justify-center shrink-0">
+                            <div
+                              className={`h-8 w-8 rounded-lg flex items-center justify-center shrink-0 border ${
+                                mat.file_type === 'reading'
+                                  ? 'bg-amber-500/10 border-amber-500/30'
+                                  : mat.file_type === 'module_txt'
+                                  ? 'bg-indigo-500/15 border-indigo-500/35'
+                                  : mat.file_type === 'transcript_srt' || mat.file_type === 'transcript_txt'
+                                  ? 'bg-violet-500/15 border-violet-500/35'
+                                  : mat.file_type === 'handout' || mat.file_type === 'docx'
+                                  ? 'bg-sky-500/10 border-sky-500/30'
+                                  : 'bg-cyan-500/10 border-cyan-500/25'
+                              }`}
+                            >
                               {mat.file_type === 'pptx' ? (
                                 <FileSpreadsheet className="h-4 w-4 text-amber-300" />
                               ) : mat.file_type === 'transcript_srt' || mat.file_type === 'transcript_txt' ? (
                                 <Video className="h-4 w-4 text-violet-300" />
+                              ) : mat.file_type === 'module_txt' ? (
+                                <BookOpen className="h-4 w-4 text-indigo-300" />
+                              ) : mat.file_type === 'reading' ? (
+                                <FileText className="h-4 w-4 text-amber-300" />
                               ) : (
                                 <FileText className="h-4 w-4 text-cyan-300" />
                               )}
@@ -1869,10 +1885,32 @@ export default function NotebooksTab({
                                 {mat.file_name}
                               </div>
                               <div className="flex flex-wrap items-center gap-2 text-[10px] text-zinc-400 mt-0.5">
-                                <span className="uppercase font-mono text-cyan-300/90">
-                                  {mat.file_type.replace('_', ' ')}
+                                <span
+                                  className={`uppercase font-mono font-semibold ${
+                                    mat.file_type === 'reading'
+                                      ? 'text-amber-300'
+                                      : mat.file_type === 'module_txt'
+                                      ? 'text-indigo-300'
+                                      : mat.file_type === 'transcript_srt' || mat.file_type === 'transcript_txt'
+                                      ? 'text-violet-300'
+                                      : mat.file_type === 'handout' || mat.file_type === 'docx'
+                                      ? 'text-sky-300'
+                                      : 'text-cyan-300/90'
+                                  }`}
+                                >
+                                  {mat.file_type === 'module_txt'
+                                    ? 'MODULE TXT'
+                                    : mat.file_type === 'reading'
+                                    ? 'READING / CASE'
+                                    : mat.file_type === 'handout'
+                                    ? 'NOTES / HANDOUT'
+                                    : mat.file_type.replace('_', ' ')}
                                 </span>
-                                {slidesCount > 0 && <span>{slidesCount} slides/pages</span>}
+                                {slidesCount > 0 && (
+                                  <span>
+                                    {slidesCount} {mat.file_type === 'reading' ? 'pages' : 'slides/pages'}
+                                  </span>
+                                )}
                                 {segCount > 0 && <span>{segCount} transcript blocks</span>}
                                 {mat.extracted_text?.length > 0 && (
                                   <span className="text-emerald-400/90">

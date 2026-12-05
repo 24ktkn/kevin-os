@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { BrowserWindow, session } from 'electron';
+import { markManagedFilePath } from './folder-watcher.mjs';
 
 export function sanitizeFileName(name, fallback = 'document.pdf') {
   const cleaned = String(name || '')
@@ -66,9 +67,11 @@ function detectExtensionFromBuffer(buf, contentType = '') {
     return 'HTML';
   }
   if (buf.slice(0, 5).toString('ascii') === '%PDF-') return '.pdf';
-  // Office Open XML (ZIP container: .pptx, .docx, .xlsx)
+  // Office Open XML (ZIP container: .pptx, .docx, .xlsx) — scan BOTH start and ZIP central directory at end!
   if (buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) {
-    const sample = buf.slice(0, Math.min(buf.length, 65536)).toString('latin1');
+    const headSample = buf.slice(0, Math.min(buf.length, 65536)).toString('latin1');
+    const tailSample = buf.length > 65536 ? buf.slice(Math.max(0, buf.length - 65536)).toString('latin1') : '';
+    const sample = `${headSample}\n${tailSample}`;
     if (sample.includes('ppt/') || sample.includes('presentation.xml')) return '.pptx';
     if (sample.includes('word/') || sample.includes('document.xml')) return '.docx';
     if (sample.includes('xl/') || sample.includes('workbook.xml')) return '.xlsx';
@@ -87,12 +90,95 @@ function detectExtensionFromBuffer(buf, contentType = '') {
 }
 
 /**
+ * Smartly classifies an embedded module attachment using BOTH the Rise 360 sidebar tab/lesson name
+ * (e.g., "Slides" vs "Case Reports" vs "Readings") AND the filename + extension.
+ */
+export function classifyModuleAttachment(fileName = '', lessonLabel = '', sessionCategory = 'lecture') {
+  const ext = path.extname(String(fileName || '')).toLowerCase();
+  const fn = String(fileName || '').toLowerCase();
+  const tab = String(lessonLabel || '').toLowerCase();
+  const combined = `${tab} ${fn}`;
+
+  if (ext === '.srt' || ext === '.vtt') {
+    return { fileType: 'transcript_srt', category: sessionCategory || 'lecture', subfolder: 'Transcripts' };
+  }
+  if (ext === '.txt') {
+    if (/module\s*(content|text|notes)/i.test(combined)) {
+      return { fileType: 'module_txt', category: sessionCategory || 'module', subfolder: 'Module Content' };
+    }
+    return { fileType: 'transcript_txt', category: sessionCategory || 'lecture', subfolder: 'Transcripts' };
+  }
+
+  const isReadingLike =
+    /\bcase\s*reports?\b|\bcase\s*presentations?\b|\bcase\s*stud(y|ies)\b|\breadings?\b|\bfollow[\s-]*up\b|\barticles?\b|\bpapers?\b|\bjournals?\b|\bsupplement(al|ary)?\b|\bfurther\s*reading\b|\boptional\b|\breferences?\b|\bappendix\b/i.test(
+      combined
+    );
+  const isSlidesLike =
+    /\bslides?\b|\blecture\b|\bdeck\b|\bpresentation\b|\bpowerpoint\b|\bppt\b/i.test(combined);
+  const isHandoutNotesLike =
+    /\bnotes?\b|\bhandouts?\b|\bsummar(y|ies)\b|\bstudy\s*guide\b|\bworksheets?\b|\bcheat\s*sheet\b/i.test(
+      fn
+    );
+
+  if (ext === '.pptx' || ext === '.ppt') {
+    return { fileType: 'pptx', category: sessionCategory || 'lecture', subfolder: 'Lecture Slides' };
+  }
+
+  if (ext === '.docx' || ext === '.doc') {
+    if (sessionCategory === 'dssg' || /\bdssg\b|\bcotw\b|\bcow\b/.test(combined)) {
+      return { fileType: 'dssg_guide', category: 'dssg', subfolder: 'DSSG' };
+    }
+    if (isReadingLike) {
+      return { fileType: 'reading', category: 'reading', subfolder: 'Readings' };
+    }
+    if (isHandoutNotesLike) {
+      return { fileType: 'handout', category: sessionCategory || 'lecture', subfolder: 'Lecture Slides' };
+    }
+    return { fileType: 'docx', category: sessionCategory || 'lecture', subfolder: 'Lecture Slides' };
+  }
+
+  // PDF (or other document)
+  if (isReadingLike && !/\bslides?\b/i.test(fn)) {
+    return { fileType: 'reading', category: 'reading', subfolder: 'Readings' };
+  }
+  if (isSlidesLike && !isHandoutNotesLike) {
+    return { fileType: 'slides_pdf', category: sessionCategory || 'lecture', subfolder: 'Lecture Slides' };
+  }
+  if (isHandoutNotesLike) {
+    return { fileType: 'handout', category: sessionCategory || 'lecture', subfolder: 'Lecture Slides' };
+  }
+  if (sessionCategory === 'dssg') {
+    return { fileType: 'dssg_guide', category: 'dssg', subfolder: 'DSSG' };
+  }
+  if (sessionCategory === 'isgl') {
+    return { fileType: 'isgl_module', category: 'isgl', subfolder: 'ISGL' };
+  }
+  if (sessionCategory === 'anatomy') {
+    return { fileType: 'anatomy_lab', category: 'anatomy', subfolder: 'Anatomy' };
+  }
+  if (sessionCategory === 'practice') {
+    return { fileType: 'practice_qs', category: 'practice', subfolder: 'Practice' };
+  }
+  return { fileType: 'slides_pdf', category: sessionCategory || 'lecture', subfolder: 'Lecture Slides' };
+}
+
+/**
  * Downloads a real binary document (.pdf, .pptx, .docx, .xlsx, .srt, .vtt) using Kevin's
  * authenticated Electron partition (`persist:schulich`), validating magic bytes & rejecting HTML pages.
  */
-export async function downloadFileWithSchulichSession(partition, fileUrl, destDir, preferredName = '') {
+export async function downloadFileWithSchulichSession(
+  partition,
+  fileUrl,
+  destDir,
+  preferredName = '',
+  refererUrl = ''
+) {
   const ses = session.fromPartition(partition);
-  const res = await ses.fetch(fileUrl, { method: 'GET', redirect: 'follow' });
+  const headers = {};
+  if (refererUrl && /^https?:\/\//i.test(refererUrl)) {
+    headers.Referer = refererUrl;
+  }
+  const res = await ses.fetch(fileUrl, { method: 'GET', redirect: 'follow', headers });
   if (!res.ok) throw new Error(`Download HTTP ${res.status}`);
 
   const contentType = String(res.headers.get('content-type') || '').toLowerCase();
@@ -161,6 +247,7 @@ export async function downloadFileWithSchulichSession(partition, fileUrl, destDi
   const safeName = sanitizeFileName(rawName, `document${ext || '.pdf'}`);
   fs.mkdirSync(destDir, { recursive: true });
   const fullPath = path.join(destDir, safeName);
+  markManagedFilePath(fullPath);
   fs.writeFileSync(fullPath, buf);
   return { fileName: safeName, localPath: fullPath, size: buf.length, ext };
 }
@@ -182,6 +269,7 @@ export async function generateVisualModulePdf(webContents, destDir, sessionTitle
         'module_snapshot.pdf'
       );
       const pdfFilePath = path.join(destDir, pdfName);
+      markManagedFilePath(pdfFilePath);
       fs.writeFileSync(pdfFilePath, pdfBuf);
       return pdfFilePath;
     }
@@ -341,12 +429,16 @@ export async function extractDeepPageResources(webContents) {
               (/\\.(pdf|pptx?|docx?|xlsx?)\\b/i.test(downloadAttr + ' ' + text) && !href.includes('#/lessons')) ||
               (/\\bdownload\\s+(slides?|pdf|file|handout|ppt|pptx|doc|docx|notes|transcript|powerpoint|deck|worksheet|case)/i.test(text) && !href.includes('#/lessons'))
             ) {
+              const firstLine = (containerText.split('\\n').map((s) => s.trim()).filter(Boolean)[0] || '').trim();
+              const titleEl = container?.querySelector('[class*="filename"], [class*="title"], [class*="name"]');
+              const titleElText = (titleEl?.innerText || titleEl?.textContent || '').replace(/\\s+/g, ' ').trim();
               const label =
                 downloadAttr ||
+                titleElText ||
+                firstLine ||
                 text.replace(/\\s+/g, ' ').trim() ||
-                containerText.split('\\n')[0]?.trim() ||
                 'Module Attachment';
-              add(files, { url: href, label });
+              add(files, { url: href, label, refererUrl: window.location.href });
             } else if (
               (/click here to begin|begin (the )?module|launch module|open module|start module|view module|go to module|access module|digital module|e-?module/i.test(text) ||
                 (/elentra\\.schulich\\.uwo\\.ca|owl\\.uwo\\.ca|brightspace|rise\\.articulate|schulich\\.uwo\\.ca|mediacommons|pressbooks|uwo\\.ca/i.test(href) &&
@@ -460,9 +552,10 @@ export async function extractDeepPageResources(webContents) {
 
 /**
  * Walks an Articulate Rise 360 / Schulich HTML multi-lesson sidebar module (across main frame or iframe!),
- * clicking each lesson, expanding accordions/tabs, discovering ALL embedded PDF/PPTX/DOCX attachment links
- * AND embedded Panopto videos hidden inside individual lessons, capturing structured text AND (optionally)
- * printing a visual PDF snapshot ONLY for web-only modules with no downloadable slides!
+ * collecting ONLY real lesson routes (`#/lessons/...` — never the `#/` course title overview link that caused
+ * Lesson 1 "Slides" to be skipped!), clicking each lesson cleanly, expanding accordions/tabs, tagging EVERY
+ * discovered attachment with its exact Rise sidebar `lessonLabel` (e.g. "Slides" vs "Case Reports"),
+ * discovering ALL embedded Panopto videos, and capturing structured text (plus visual PDF ONLY for web-only modules!).
  */
 export async function walkRiseModuleAndCapture(
   webContents,
@@ -476,92 +569,76 @@ export async function walkRiseModuleAndCapture(
   const lessonSections = [];
   const seenFileUrls = new Set();
   const seenPanoptoUrls = new Set();
+  const seenLessonHashes = new Set();
 
   let moduleFrame = null;
-  let lessonCount = 0;
+  let lessonList = [];
+  let originalHash = '';
 
   for (const f of frames) {
     try {
-      const count = await f.executeJavaScript(`
-        (() => {
-          const selectors = [
-            '.overview-sidebar a',
-            '.lesson-list a',
-            '.nav-sidebar a',
-            '[class*="sidebar"] a[href*="#/lessons"]',
-            '[class*="lesson"] a[href*="#/lessons"]',
-            'nav a[href*="#/lessons"]',
-          ];
-          for (const s of selectors) {
-            const items = document.querySelectorAll(s);
-            if (items.length >= 2) return items.length;
+      const info = await f.executeJavaScript(`
+        (async () => {
+          // 1. Expand any collapsed sidebar section toggles (e.g. RESOURCES / CONTENT) WITHOUT clicking #/ overview!
+          const toggles = Array.from(
+            document.querySelectorAll('.nav-sidebar button[aria-expanded="false"], [class*="sidebar"] button[aria-expanded="false"], .overview-sidebar button[aria-expanded="false"]')
+          );
+          for (const btn of toggles.slice(0, 12)) {
+            try { btn.click(); } catch {}
           }
-          return 0;
+          if (toggles.length > 0) {
+            await new Promise((r) => setTimeout(r, 250));
+          }
+
+          // 2. Strictly collect ONLY genuine Rise lesson links (#/lessons/...), deduped by exact hash!
+          const anchors = Array.from(document.querySelectorAll('a[href*="#/lessons"]'));
+          const lessons = [];
+          const seen = new Set();
+          for (const a of anchors) {
+            const rawHref = a.getAttribute('href') || a.href || '';
+            const hashIdx = rawHref.indexOf('#/lessons');
+            if (hashIdx === -1) continue;
+            const hash = rawHref.slice(hashIdx).split('?')[0];
+            if (!hash || seen.has(hash)) continue;
+            const rawText = (a.innerText || a.textContent || a.getAttribute('aria-label') || '')
+              .replace(/\\s+/g, ' ')
+              .trim();
+            // Skip "Start Course" / "Resume Course" CTA buttons on overview page
+            if (/^(start|resume|continue)(\\s+(course|module|lesson))?$/i.test(rawText)) continue;
+            seen.add(hash);
+            lessons.push({
+              hash,
+              label: rawText || ('Lesson ' + (lessons.length + 1)),
+            });
+          }
+
+          return {
+            lessons,
+            originalHash: window.location.hash || '',
+            hasOverviewLink: Boolean(document.querySelector('a[href="#/"], a[href="#"]')),
+          };
         })();
       `);
-      if (count >= 2) {
+
+      if (Array.isArray(info?.lessons) && info.lessons.length >= 1) {
         moduleFrame = f;
-        lessonCount = Math.min(20, count);
+        lessonList = info.lessons.slice(0, 24);
+        originalHash = String(info.originalHash || '');
         break;
       }
     } catch {
-      // continue
+      // continue checking frames
     }
   }
 
-  if (moduleFrame && lessonCount >= 2) {
-    for (let i = 0; i < lessonCount; i += 1) {
-      try {
-        const lessonLabel = await moduleFrame.executeJavaScript(`
-          (() => {
-            const selectors = [
-              '.overview-sidebar a',
-              '.lesson-list a',
-              '.nav-sidebar a',
-              '[class*="sidebar"] a[href*="#/lessons"]',
-              '[class*="lesson"] a[href*="#/lessons"]',
-              'nav a[href*="#/lessons"]',
-            ];
-            for (const s of selectors) {
-              const items = Array.from(document.querySelectorAll(s));
-              if (items.length >= 2 && items[${i}]) {
-                items[${i}].click();
-                return (items[${i}].innerText || items[${i}].textContent || 'Lesson ${i + 1}').trim();
-              }
-            }
-            return 'Lesson ${i + 1}';
-          })();
-        `);
-
-        await new Promise((r) => setTimeout(r, 950));
-        const deep = await extractDeepPageResources(webContents);
-
-        for (const fl of deep.files) {
-          if (!seenFileUrls.has(fl.url)) {
-            seenFileUrls.add(fl.url);
-            discoveredFiles.push(fl);
-          }
-        }
-        for (const p of deep.panoptoUrls) {
-          if (!seenPanoptoUrls.has(p.url)) {
-            seenPanoptoUrls.add(p.url);
-            discoveredPanopto.push(p);
-          }
-        }
-        const combinedLessonText = deep.textBlocks.map((b) => b.text).join('\n\n').trim();
-        if (combinedLessonText.length > 40) {
-          lessonSections.push(`=== ${lessonLabel} ===\n${combinedLessonText}`);
-        }
-      } catch {
-        // continue
-      }
-    }
-  } else {
-    const deep = await extractDeepPageResources(webContents);
+  const recordDeepResults = (deep, lessonLabel, sectionKey) => {
     for (const fl of deep.files) {
       if (!seenFileUrls.has(fl.url)) {
         seenFileUrls.add(fl.url);
-        discoveredFiles.push(fl);
+        discoveredFiles.push({
+          ...fl,
+          lessonLabel: lessonLabel || '',
+        });
       }
     }
     for (const p of deep.panoptoUrls) {
@@ -570,10 +647,99 @@ export async function walkRiseModuleAndCapture(
         discoveredPanopto.push(p);
       }
     }
-    const combined = deep.textBlocks.map((b) => b.text).join('\n\n').trim();
-    if (combined.length > 60) {
-      lessonSections.push(combined);
+    if (!seenLessonHashes.has(sectionKey)) {
+      seenLessonHashes.add(sectionKey);
+      const combinedLessonText = deep.textBlocks.map((b) => b.text).join('\n\n').trim();
+      if (combinedLessonText.length > 40) {
+        lessonSections.push(lessonLabel ? `=== ${lessonLabel} ===\n${combinedLessonText}` : combinedLessonText);
+      }
     }
+  };
+
+  if (moduleFrame && lessonList.length >= 1) {
+    // Capture current page first ONLY if it's the Course Overview (#/) containing learning objectives & author!
+    if (!originalHash || originalHash === '#/' || originalHash === '#') {
+      const overviewDeep = await extractDeepPageResources(webContents);
+      recordDeepResults(overviewDeep, 'Module Overview & Objectives', '__overview__');
+    }
+
+    // Visit EVERY single Rise lesson by exact `#/lessons/...` hash (never skipping Lesson 1 "Slides"!)
+    for (let i = 0; i < lessonList.length; i += 1) {
+      const { hash, label } = lessonList[i];
+      try {
+        await moduleFrame.executeJavaScript(`
+          (async () => {
+            const targetHash = ${JSON.stringify(hash)};
+            // Try clicking the exact sidebar anchor for this hash first (triggers Rise's React router cleanly)
+            const matchingAnchors = Array.from(document.querySelectorAll('a[href*="#/lessons"]')).filter((a) => {
+              const h = a.getAttribute('href') || a.href || '';
+              return h.includes(targetHash);
+            });
+            const sidebarAnchor = matchingAnchors.find((a) => a.closest('[class*="sidebar"], nav')) || matchingAnchors[0];
+            if (sidebarAnchor) {
+              try { sidebarAnchor.click(); } catch {}
+            }
+            if (!window.location.hash.includes(targetHash)) {
+              window.location.hash = targetHash;
+            }
+
+            // Wait up to 2.2s for hash + React lesson view to settle
+            for (let t = 0; t < 11; t += 1) {
+              if (window.location.hash.includes(targetHash)) break;
+              await new Promise((r) => setTimeout(r, 200));
+            }
+            await new Promise((r) => setTimeout(r, 850));
+
+            // Light scroll sweep so any lazy-rendered Rise blocks mount cleanly
+            const scroller = document.querySelector('.page__content, .lesson-main, main') || document.scrollingElement;
+            if (scroller && scroller.scrollHeight > scroller.clientHeight + 80) {
+              scroller.scrollTop = Math.floor(scroller.scrollHeight * 0.5);
+              await new Promise((r) => setTimeout(r, 180));
+              scroller.scrollTop = scroller.scrollHeight;
+              await new Promise((r) => setTimeout(r, 180));
+              scroller.scrollTop = 0;
+            }
+          })();
+        `);
+
+        const deep = await extractDeepPageResources(webContents);
+        recordDeepResults(deep, label, hash);
+      } catch {
+        // continue to next lesson
+      }
+    }
+
+    // Also grab Module Overview objectives if we didn't start on #/
+    if (!seenLessonHashes.has('__overview__')) {
+      try {
+        await moduleFrame.executeJavaScript(`
+          (async () => {
+            window.location.hash = '#/';
+            await new Promise((r) => setTimeout(r, 750));
+          })();
+        `);
+        const overviewDeep = await extractDeepPageResources(webContents);
+        const overviewText = overviewDeep.textBlocks.map((b) => b.text).join('\n\n').trim();
+        if (overviewText.length > 40) {
+          // Prepend overview objectives right at the top of Module Content.txt!
+          lessonSections.unshift(`=== Module Overview & Objectives ===\n${overviewText}`);
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+
+    // Restore Kevin back to the exact lesson he was viewing!
+    if (originalHash && originalHash.includes('#/lessons')) {
+      try {
+        await moduleFrame.executeJavaScript(`window.location.hash = ${JSON.stringify(originalHash)};`);
+      } catch {
+        // ignore
+      }
+    }
+  } else {
+    const deep = await extractDeepPageResources(webContents);
+    recordDeepResults(deep, '', '__single__');
   }
 
   fs.mkdirSync(destDir, { recursive: true });
@@ -584,6 +750,7 @@ export async function walkRiseModuleAndCapture(
   if (fullText.length >= 120) {
     const txtName = sanitizeFileName(`${sessionTitle} - Module Content.txt`, 'module_content.txt');
     textFilePath = path.join(destDir, txtName);
+    markManagedFilePath(textFilePath);
     fs.writeFileSync(textFilePath, fullText, 'utf8');
   }
 
@@ -597,7 +764,7 @@ export async function walkRiseModuleAndCapture(
     discoveredPanopto,
     textFilePath,
     pdfFilePath,
-    lessonsWalked: Math.max(1, lessonSections.length),
+    lessonsWalked: Math.max(1, lessonList.length || lessonSections.length),
     extractedChars: fullText.length,
   };
 }
@@ -949,6 +1116,7 @@ export async function openAndScrapePanoptoCaptions(partition, panoptoUrl, destDi
     fs.mkdirSync(destDir, { recursive: true });
     const safeName = sanitizeFileName(`${sessionTitle}_panopto.srt`, 'panopto_captions.srt');
     const fullPath = path.join(destDir, safeName);
+    markManagedFilePath(fullPath);
     fs.writeFileSync(fullPath, scraped.srtText, 'utf8');
 
     return {

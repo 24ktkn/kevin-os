@@ -4,6 +4,31 @@ import chokidar from 'chokidar';
 import { ONEDRIVE_SCHULICH_ROOT } from './config.mjs';
 import { ingestLocalStudyFile, isSupportedStudyFile } from './doc-processor.mjs';
 
+// Tracks file paths currently being written/ingested by Capture Window or Weekly Compiler
+// so Chokidar never races against them and steals files onto bogus auto-created sessions!
+const managedPaths = new Map();
+
+function normalizePathKey(p) {
+  return path.resolve(String(p || '')).toLowerCase();
+}
+
+export function markManagedFilePath(filePath, ttlMs = 180_000) {
+  if (!filePath) return;
+  managedPaths.set(normalizePathKey(filePath), Date.now() + ttlMs);
+}
+
+export function isManagedFilePath(filePath) {
+  if (!filePath) return false;
+  const key = normalizePathKey(filePath);
+  const exp = managedPaths.get(key);
+  if (!exp) return false;
+  if (Date.now() > exp) {
+    managedPaths.delete(key);
+    return false;
+  }
+  return true;
+}
+
 export class OneDriveFolderWatcher {
   constructor(pdfRendererFn = null, onActivity = () => {}) {
     this.rootDir = ONEDRIVE_SCHULICH_ROOT;
@@ -38,6 +63,9 @@ export class OneDriveFolderWatcher {
         /(^|[\/\\])\../,
         /~\$.*/,
         /[\/\\]Notes[\/\\]/i, // Avoid loops on our own mirrored .md notes
+        /[\/\\]Downloads[\/\\]/i, // Exclusively managed with exact sessionId by Capture Window
+        /[\/\\]Module Content[\/\\]/i, // Exclusively managed with exact sessionId by Module Extractor
+        /[\/\\]Transcripts[\/\\]/i, // Exclusively managed with exact sessionId by Panopto Extractor
         /\.apkg$/i,
         /\.mp4$/i,
         /\.wav$/i,
@@ -63,6 +91,10 @@ export class OneDriveFolderWatcher {
 
   async handleFileEvent(filePath) {
     if (!isSupportedStudyFile(filePath)) return;
+    if (isManagedFilePath(filePath)) {
+      this.log(`Skipping managed download (handled by Capture Window / Compiler): ${path.basename(filePath)}`);
+      return;
+    }
     try {
       this.log(`Detected study file: ${path.basename(filePath)}`);
       const res = await ingestLocalStudyFile(filePath, {

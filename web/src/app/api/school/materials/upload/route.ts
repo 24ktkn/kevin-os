@@ -26,11 +26,26 @@ function sanitizeFileName(name: string): string {
   return name.replace(/[^a-zA-Z0-9._ -]/g, '_').replace(/\s+/g, '_').slice(0, 140) || 'material';
 }
 
-function inferMaterialType(ext: string, category: string): SchoolMaterialType {
+function inferMaterialType(ext: string, category: string, fileName = ''): SchoolMaterialType {
+  const fn = fileName.toLowerCase();
   if (ext === '.srt' || ext === '.vtt') return 'transcript_srt';
-  if (ext === '.txt') return 'transcript_txt';
+  if (ext === '.txt') {
+    if (/module[\s_-]*(content|text|notes)/i.test(fn)) return 'module_txt';
+    return 'transcript_txt';
+  }
   if (ext === '.pptx') return 'pptx';
-  if (ext === '.docx') return category === 'dssg' ? 'dssg_guide' : 'docx';
+  if (ext === '.docx') {
+    if (category === 'dssg') return 'dssg_guide';
+    if (/\bcase\s*reports?\b|\breadings?\b|\barticles?\b|\bfollow[\s-]*up\b/i.test(fn)) return 'reading';
+    if (/\bnotes?\b|\bhandouts?\b|\bsummar(y|ies)\b|\bstudy\s*guide\b/i.test(fn)) return 'handout';
+    return 'docx';
+  }
+  if (/\bcase\s*reports?\b|\bcase\s*presentations?\b|\breadings?\b|\barticles?\b|\bfollow[\s-]*up\b/i.test(fn) && !/\bslides?\b/i.test(fn)) {
+    return 'reading';
+  }
+  if (/\bhandouts?\b|\bnotes?\b|\bsummar(y|ies)\b|\bstudy\s*guide\b/i.test(fn) && !/\bslides?\b/i.test(fn)) {
+    return 'handout';
+  }
   if (category === 'dssg') return 'dssg_guide';
   if (category === 'isgl') return 'isgl_module';
   if (category === 'anatomy') return 'anatomy_lab';
@@ -270,7 +285,7 @@ export async function POST(req: NextRequest) {
 
     const ext = getExt(fileName);
     const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
-    const fileType = inferMaterialType(ext, category);
+    const fileType = inferMaterialType(ext, category, fileName);
 
     let extractedText = '';
     let slides: SlideAsset[] = [];

@@ -273,8 +273,21 @@ export async function POST(req: NextRequest) {
       blockId = activeBlock?.id || null;
     }
 
-    // Resolve or auto-create session_id if session_title provided
+    // Protect existing session linkage: if a background folder-watcher scan re-ingests a file WITHOUT an explicit
+    // session_id, preserve its existing session_id instead of creating a bogus orphan session and stealing the file!
     let sessionId = body.session_id || null;
+    if (!sessionId) {
+      const { data: existingMat } = await sb
+        .from('school_materials')
+        .select('session_id')
+        .eq('sha256_hash', sha256)
+        .maybeSingle();
+      if (existingMat?.session_id) {
+        sessionId = existingMat.session_id;
+      }
+    }
+
+    // Resolve or auto-create session_id if session_title provided
     if (!sessionId && body.session_title?.trim()) {
       const cleanTitle = body.session_title.trim();
       const { data: existingSession } = await sb
@@ -533,7 +546,7 @@ export async function POST(req: NextRequest) {
             source_type: body.category === 'dssg' || body.category === 'isgl' ? 'assignment' : 'slide',
             source_id: materialRow.id,
             title: fileName.replace(/\.[^.]+$/, ''),
-            subtitle: `Part ${chunksToInsert.length + 1}`,
+            subtitle: body.file_type === 'module_txt' ? `Module Text · Part ${chunksToInsert.length + 1}` : `Part ${chunksToInsert.length + 1}`,
             content: piece,
             is_completed_source: false,
             ...(embedding ? { embedding } : {}),

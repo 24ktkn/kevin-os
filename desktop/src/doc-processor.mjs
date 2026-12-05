@@ -30,15 +30,38 @@ export function inferCategoryFromPath(filePath) {
 }
 
 export function inferFileType(filePath, category) {
-  const ext = path.extname(filePath).toLowerCase();
+  const norm = filePath.replace(/\\/g, '/').toLowerCase();
+  const base = path.basename(norm);
+  const ext = path.extname(base).toLowerCase();
+
   if (ext === '.srt' || ext === '.vtt') return 'transcript_srt';
-  if (ext === '.txt') return 'transcript_txt';
+  if (ext === '.txt') {
+    if (norm.includes('/module content/') || /module[\s_-]*(content|text|notes)/i.test(base)) {
+      return 'module_txt';
+    }
+    return 'transcript_txt';
+  }
   if (ext === '.pptx') return 'pptx';
-  if (ext === '.docx') return category === 'dssg' ? 'dssg_guide' : 'docx';
+  if (ext === '.docx') {
+    if (category === 'dssg') return 'dssg_guide';
+    if (/\bcase\s*report|\breading|\barticle|\bfollow[\s-]*up/i.test(base)) return 'reading';
+    if (/\bnotes?|\bhandout|\bsummary|\bstudy\s*guide/i.test(base)) return 'handout';
+    return 'docx';
+  }
   if (category === 'practice') return 'practice_qs';
   if (category === 'isgl') return 'isgl_module';
   if (category === 'anatomy') return 'anatomy_lab';
-  if (category === 'reading') return 'reading';
+  if (
+    category === 'reading' ||
+    norm.includes('/readings/') ||
+    (/\bcase\s*reports?\b|\bcase\s*presentations?\b|\breadings?\b|\barticles?\b|\bfollow[\s-]*up\b/i.test(base) &&
+      !/\bslides?\b/i.test(base))
+  ) {
+    return 'reading';
+  }
+  if (/\bhandout\b|\bnotes?\b|\bsummary\b|\bstudy\s*guide\b/i.test(base) && !/\bslides?\b/i.test(base)) {
+    return 'handout';
+  }
   return 'slides_pdf';
 }
 

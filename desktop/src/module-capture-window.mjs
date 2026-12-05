@@ -4,7 +4,9 @@ import { fileURLToPath } from 'node:url';
 import { BaseWindow, WebContentsView, ipcMain, session } from 'electron';
 import { ELENTRA_BASE_URL, KEVIN_OS_URL, ONEDRIVE_SCHULICH_ROOT } from './config.mjs';
 import { ingestLocalStudyFile } from './doc-processor.mjs';
+import { markManagedFilePath } from './folder-watcher.mjs';
 import {
+  classifyModuleAttachment,
   downloadFileWithSchulichSession,
   extractDeepPageResources,
   extractPanoptoDeliveryId,
@@ -94,6 +96,7 @@ export class InteractiveModuleCaptureManager {
         'download.pdf'
       );
       const savePath = path.join(destDir, safeName);
+      markManagedFilePath(savePath);
       item.setSavePath(savePath);
       this.sendToolbarStatus(`Downloading "${safeName}" → Drive & Kevin-OS card...`, 'info');
 
@@ -104,10 +107,13 @@ export class InteractiveModuleCaptureManager {
         }
         this.sessionDownloadCount += 1;
         try {
+          const cls = classifyModuleAttachment(safeName, '', ctx.category || 'lecture');
           const ing = await ingestLocalStudyFile(savePath, {
             sessionId: ctx.sessionId,
             blockId: ctx.blockId || null,
             sessionTitle: ctx.sessionTitle,
+            fileType: cls.fileType,
+            category: cls.category,
             pdfRendererFn: this.pdfRendererFn,
             panoptoUrl: this.discoveredPanoptoUrls[0] || ctx.panoptoUrl || undefined,
             runVisionOcrOnDiagrams: false,
@@ -172,12 +178,13 @@ export class InteractiveModuleCaptureManager {
           }
         }
 
-        // 2. Actually DOWNLOAD every real embedded PDF/PPTX/DOCX/XLSX/SRT/VTT file found inside the module!
-        const downloadedNames = [];
+        // 2. Actually DOWNLOAD every real embedded PDF/PPTX/DOCX/XLSX/SRT/VTT file found across ALL lessons!
+        const downloadedItems = [];
+        const failedCount = { count: 0 };
         const discoveredFiles = result.discoveredFiles || [];
         if (discoveredFiles.length > 0) {
           this.sendToolbarStatus(
-            `Found ${discoveredFiles.length} embedded file link(s) — downloading real files to Drive...`,
+            `Found ${discoveredFiles.length} embedded file(s) across ${result.lessonsWalked} lesson(s) — downloading & classifying...`,
             'info'
           );
           for (const f of discoveredFiles) {
@@ -188,30 +195,43 @@ export class InteractiveModuleCaptureManager {
                 ? cleanLabel
                 : ctx.sessionTitle;
 
+              // Pre-classify by Rise tab (e.g., "Slides" vs "Case Reports") to pick the cleanest OneDrive subfolder
+              const preCls = classifyModuleAttachment(preferredName, f.lessonLabel || '', ctx.category || 'lecture');
+              const targetDir = path.join(baseDir, preCls.subfolder || 'Downloads');
+
               const dl = await downloadFileWithSchulichSession(
                 SCHULICH_PARTITION,
                 f.url,
-                downloadsDir,
-                preferredName
+                targetDir,
+                preferredName,
+                f.refererUrl || ''
               );
+              const finalCls = classifyModuleAttachment(dl.fileName, f.lessonLabel || '', ctx.category || 'lecture');
               const ing = await ingestLocalStudyFile(dl.localPath, {
                 sessionId: ctx.sessionId,
                 blockId: ctx.blockId || null,
                 sessionTitle: ctx.sessionTitle,
+                fileType: finalCls.fileType,
+                category: finalCls.category,
                 pdfRendererFn: this.pdfRendererFn,
                 panoptoUrl: this.discoveredPanoptoUrls[0] || ctx.panoptoUrl || undefined,
                 runVisionOcrOnDiagrams: false,
               });
-              downloadedNames.push(ing?.cleanFileName || dl.fileName);
-            } catch {
-              // Skip non-binary links cleanly (e.g., HTML web links inside attachment blocks)
+              downloadedItems.push({
+                name: ing?.cleanFileName || dl.fileName,
+                fileType: finalCls.fileType,
+                lessonLabel: f.lessonLabel || '',
+              });
+            } catch (dlErr) {
+              failedCount.count += 1;
+              console.warn(`[CaptureWindow] Skipped link (${f.label || f.url}):`, dlErr?.message || dlErr);
             }
           }
         }
 
         // 3. Fallback for JS-button / blob: attachment downloads: click Rise attachment buttons & watch will-download
         let clickTriggeredDownloads = 0;
-        if (downloadedNames.length === 0) {
+        if (downloadedItems.length === 0) {
           const beforeCount = this.sessionDownloadCount;
           const clicked = await triggerEmbeddedAttachmentClicks(wc);
           if (clicked > 0) {
@@ -221,15 +241,17 @@ export class InteractiveModuleCaptureManager {
           }
         }
 
-        const totalRealFiles = downloadedNames.length + clickTriggeredDownloads;
+        const totalRealFiles = downloadedItems.length + clickTriggeredDownloads;
         let attachedCount = totalRealFiles;
 
-        // 4. Always attach extracted module web text if substantial (supplements slides OR serves web-only modules)
+        // 4. Always attach extracted module web text explicitly as `module_txt` (NEVER transcript_txt!)
         if (result.textFilePath && result.extractedChars >= 120) {
           await ingestLocalStudyFile(result.textFilePath, {
             sessionId: ctx.sessionId,
             blockId: ctx.blockId || null,
             sessionTitle: ctx.sessionTitle,
+            fileType: 'module_txt',
+            category: ctx.category || 'module',
             runVisionOcrOnDiagrams: false,
           });
           attachedCount += 1;
@@ -245,6 +267,8 @@ export class InteractiveModuleCaptureManager {
               sessionId: ctx.sessionId,
               blockId: ctx.blockId || null,
               sessionTitle: ctx.sessionTitle,
+              fileType: 'slides_pdf',
+              category: ctx.category || 'module',
               pdfRendererFn: this.pdfRendererFn,
               runVisionOcrOnDiagrams: false,
             });
@@ -258,8 +282,17 @@ export class InteractiveModuleCaptureManager {
 
         let msg = '';
         if (totalRealFiles > 0) {
-          const preview = downloadedNames.slice(0, 2).join(', ');
-          msg = `Downloaded ${totalRealFiles} real embedded file(s)${preview ? ` (${preview})` : ''}${result.textFilePath ? ` + module text (${result.lessonsWalked} lessons)` : ''} → attached to card!${panoptoHint}`;
+          const slidesCount = downloadedItems.filter((x) => x.fileType === 'slides_pdf' || x.fileType === 'pptx').length;
+          const notesCount = downloadedItems.filter((x) => x.fileType === 'handout' || x.fileType === 'docx').length;
+          const readingsCount = downloadedItems.filter((x) => x.fileType === 'reading').length;
+          const breakdown = [
+            slidesCount > 0 ? `${slidesCount} slide deck${slidesCount > 1 ? 's' : ''}` : '',
+            notesCount > 0 ? `${notesCount} notes/doc${notesCount > 1 ? 's' : ''}` : '',
+            readingsCount > 0 ? `${readingsCount} reading${readingsCount > 1 ? 's' : ''}` : '',
+          ]
+            .filter(Boolean)
+            .join(', ');
+          msg = `Attached ${totalRealFiles} file(s)${breakdown ? ` (${breakdown})` : ''}${result.textFilePath ? ` + module text (${result.lessonsWalked} lessons)` : ''}!${panoptoHint}`;
         } else {
           msg = `Web-only module: captured ${result.lessonsWalked} lesson(s) (${result.extractedChars.toLocaleString()} chars)${visualPdfPath ? ' + Visual PDF' : ''} → attached to card!${panoptoHint}`;
         }
@@ -268,7 +301,7 @@ export class InteractiveModuleCaptureManager {
         this.onCaptureEvent({
           sessionId: ctx.sessionId,
           kind: totalRealFiles > 0 ? 'download' : 'module_snapshot',
-          fileName: downloadedNames[0] || path.basename(visualPdfPath || result.textFilePath || 'Module Content'),
+          fileName: downloadedItems[0]?.name || path.basename(visualPdfPath || result.textFilePath || 'Module Content'),
           detail: msg,
         });
         return {
@@ -334,6 +367,7 @@ export class InteractiveModuleCaptureManager {
 
           const safeName = sanitizeFileName(`${ctx.sessionTitle}_panopto.srt`, 'panopto_captions.srt');
           const fullPath = path.join(transcriptDir, safeName);
+          markManagedFilePath(fullPath);
           fs.writeFileSync(fullPath, directScraped.srtText, 'utf8');
 
           await ingestLocalStudyFile(fullPath, {

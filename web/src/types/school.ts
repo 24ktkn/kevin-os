@@ -16,6 +16,7 @@ export type SchoolMaterialType =
   | 'slides_pdf'
   | 'pptx'
   | 'docx'
+  | 'module_txt'
   | 'transcript_srt'
   | 'transcript_txt'
   | 'practice_qs'
