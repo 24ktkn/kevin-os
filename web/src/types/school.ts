@@ -450,6 +450,25 @@ export interface DesktopBridgeApi {
       detail: string;
     }) => void
   ) => () => void;
+  openModuleCaptureWindow?: (opts: {
+    sessionId: string;
+    sessionTitle: string;
+    elentraUrl?: string;
+    panoptoUrl?: string;
+    blockId?: string | null;
+    blockName?: string;
+    weekNumber?: number | null;
+    semesterKey?: string;
+    category?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onCaptureUpdate?: (
+    callback: (event: {
+      sessionId: string;
+      kind: 'download' | 'module_snapshot' | 'panopto_captions' | 'error';
+      fileName?: string;
+      detail: string;
+    }) => void
+  ) => () => void;
   scanLocalFolder: (opts?: { subpath?: string; maxFiles?: number }) => Promise<{
     ok: boolean;
     processed: number;

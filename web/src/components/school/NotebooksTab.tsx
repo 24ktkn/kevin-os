@@ -123,7 +123,7 @@ export default function NotebooksTab({
   const [legacyNotebook, setLegacyNotebook] = useState<SchoolNotebook | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
 
-  // Upload & Drive linking states
+  // Upload, Drive linking & Paste Panopto Captions states
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [uploadingFiles, setUploadingFiles] = useState<string[]>([]);
@@ -131,6 +131,9 @@ export default function NotebooksTab({
   const [driveLinkTitle, setDriveLinkTitle] = useState('');
   const [driveLinkUrl, setDriveLinkUrl] = useState('');
   const [savingDriveLink, setSavingDriveLink] = useState(false);
+  const [panoptoPasteOpen, setPanoptoPasteOpen] = useState(false);
+  const [panoptoPasteText, setPanoptoPasteText] = useState('');
+  const [savingPanoptoPaste, setSavingPanoptoPaste] = useState(false);
   const [deletingMatId, setDeletingMatId] = useState<string | null>(null);
 
   // Preview states
@@ -849,6 +852,77 @@ export default function NotebooksTab({
     return () => unsub();
   }, []);
 
+  // Subscribe to live Interactive Module Capture Window updates (auto-refresh card when captured!)
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.kevinDesktop?.onCaptureUpdate) return;
+    const unsub = window.kevinDesktop.onCaptureUpdate((ev) => {
+      setStatusMsg(`✅ Capture Window: ${ev.detail}`);
+      void loadSessions();
+      if (selectedSession && selectedSession.id === ev.sessionId) {
+        void loadSessionDetail(selectedSession);
+      }
+    });
+    return () => unsub();
+  }, [loadSessions, loadSessionDetail, selectedSession]);
+
+  const handleOpenCaptureWindow = async (sess: SchoolSession) => {
+    if (typeof window === 'undefined' || !window.kevinDesktop?.openModuleCaptureWindow) {
+      setErrorMsg('Open Kevin-OS Desktop (start-desktop.bat) to use the Interactive Module Capture Window.');
+      return;
+    }
+    setErrorMsg(null);
+    const res = await window.kevinDesktop.openModuleCaptureWindow({
+      sessionId: sess.id,
+      sessionTitle: sess.title,
+      elentraUrl: sess.elentra_url || undefined,
+      panoptoUrl: sess.panopto_url || undefined,
+      blockId: sess.block_id || null,
+      blockName: sess.block_name,
+      weekNumber: sess.week_number || null,
+      semesterKey: sess.semester_key,
+      category: sess.category,
+    });
+    if (!res?.ok) {
+      setErrorMsg(res?.error || 'Could not open Module Capture Window.');
+    }
+  };
+
+  const handleSavePastedPanoptoCaptions = async () => {
+    if (!selectedSession || !panoptoPasteText.trim()) return;
+    setSavingPanoptoPaste(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch('/api/school/materials', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          session_id: selectedSession.id,
+          block_id: selectedSession.block_id || null,
+          file_name: `${selectedSession.title} - Panopto Captions.srt`,
+          original_file_name: 'panopto_pasted_captions.txt',
+          file_type: 'transcript_srt',
+          category: selectedSession.category,
+          raw_srt: panoptoPasteText.trim(),
+          panopto_url: selectedSession.panopto_url || undefined,
+          indexToVault: true,
+        }),
+      });
+      const data = await res.json();
+      if (!data.success) {
+        setErrorMsg(data.error || 'Could not parse Panopto captions.');
+      } else {
+        setPanoptoPasteText('');
+        setPanoptoPasteOpen(false);
+        setStatusMsg(
+          `Saved & indexed Panopto captions (${data.transcriptSegmentsCount || 0} timestamped segments, ${data.indexedChunks || 0} Vault chunks)!`
+        );
+        await Promise.all([loadSessionDetail(selectedSession), loadSessions()]);
+      }
+    } finally {
+      setSavingPanoptoPaste(false);
+    }
+  };
+
   const openCompileWeekModal = (preferredWeekKey?: string) => {
     const targetGrp =
       (preferredWeekKey ? weekGroups.find((g) => g.key === preferredWeekKey) : null) ||
@@ -1521,8 +1595,18 @@ export default function NotebooksTab({
                   </div>
                 </div>
 
-                {/* Quick External Links Row (Elentra / Panopto) */}
+                {/* Quick External Links Row (Elentra / Capture Window / Panopto) */}
                 <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {typeof window !== 'undefined' && window.kevinDesktop?.openModuleCaptureWindow && (
+                    <button
+                      onClick={() => void handleOpenCaptureWindow(selectedSession)}
+                      className="inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-gradient-to-r from-emerald-500/20 to-cyan-500/20 text-emerald-200 border border-emerald-500/40 hover:from-emerald-500/30 hover:to-cyan-500/30 cursor-pointer"
+                      title="Opens Elentra/Module inside Kevin-OS Desktop with pinned Capture Module Text+PDF, Grab Panopto Captions & Auto-Download toolbar"
+                    >
+                      <FolderSync className="h-3 w-3 text-emerald-300" />
+                      <span>Open Module Capture Window</span>
+                    </button>
+                  )}
                   {selectedSession.elentra_url && (
                     <a
                       href={selectedSession.elentra_url}
@@ -1595,13 +1679,28 @@ export default function NotebooksTab({
                       Upload PDF, PowerPoint (.pptx), Word (.docx), or Panopto captions (.srt/.vtt) straight onto this card — automatically extracted & indexed into your Clerkship Vault.
                     </p>
                   </div>
-                  <button
-                    onClick={() => setDriveLinkOpen((v) => !v)}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-zinc-900 text-zinc-200 border border-zinc-700 hover:border-cyan-500/50 transition cursor-pointer"
-                  >
-                    <Link2 className="h-3.5 w-3.5 text-cyan-400" />
-                    <span>Link Google Drive File</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      onClick={() => {
+                        setPanoptoPasteOpen((v) => !v);
+                        setDriveLinkOpen(false);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-violet-500/15 text-violet-200 border border-violet-500/35 hover:bg-violet-500/25 transition cursor-pointer"
+                    >
+                      <Video className="h-3.5 w-3.5 text-violet-300" />
+                      <span>Paste Panopto Captions</span>
+                    </button>
+                    <button
+                      onClick={() => {
+                        setDriveLinkOpen((v) => !v);
+                        setPanoptoPasteOpen(false);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-zinc-900 text-zinc-200 border border-zinc-700 hover:border-cyan-500/50 transition cursor-pointer"
+                    >
+                      <Link2 className="h-3.5 w-3.5 text-cyan-400" />
+                      <span>Link Google Drive File</span>
+                    </button>
+                  </div>
                 </div>
 
                 {/* Drag-and-Drop / File Picker Upload Zone */}
@@ -1659,6 +1758,40 @@ export default function NotebooksTab({
                     </div>
                   )}
                 </div>
+
+                {/* Inline Paste Panopto Captions Form (handles copy-pasted timestamps like 0:04 ...) */}
+                {panoptoPasteOpen && (
+                  <div className="p-3.5 rounded-xl bg-[#0A0A0D] border border-violet-500/35 space-y-2.5">
+                    <div className="text-xs font-semibold text-violet-200">
+                      Paste Copy-Pasted Panopto Captions (With Timestamps)
+                    </div>
+                    <p className="text-[11px] text-zinc-400">
+                      Copy straight from Panopto&apos;s Captions sidebar and paste below — Kevin-OS parses timestamps (<code>0:04</code>, <code>12:35</code>, <code>1:02:10</code>) into clickable jump segments &amp; indexes them into your Clerkship Vault!
+                    </p>
+                    <textarea
+                      rows={5}
+                      value={panoptoPasteText}
+                      onChange={(e) => setPanoptoPasteText(e.target.value)}
+                      placeholder={'0:04\nWelcome everyone to today\'s lecture on ECGs...\n0:18\nLet\'s start with the normal P wave...'}
+                      className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-xs text-white font-mono"
+                    />
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={handleSavePastedPanoptoCaptions}
+                        disabled={savingPanoptoPaste || !panoptoPasteText.trim()}
+                        className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-violet-500/25 text-violet-100 border border-violet-500/45 hover:bg-violet-500/35 disabled:opacity-50 cursor-pointer"
+                      >
+                        {savingPanoptoPaste ? 'Parsing & Indexing...' : 'Save & Index Captions'}
+                      </button>
+                      <button
+                        onClick={() => setPanoptoPasteOpen(false)}
+                        className="px-2.5 py-1.5 rounded-lg text-xs text-zinc-400 hover:text-white cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {/* Inline Link Google Drive URL Form */}
                 {driveLinkOpen && (
@@ -2293,6 +2426,19 @@ export default function NotebooksTab({
                                   Inspect Card →
                                 </button>
                               )}
+                              {sr.sessionId &&
+                                typeof window !== 'undefined' &&
+                                window.kevinDesktop?.openModuleCaptureWindow && (
+                                  <button
+                                    onClick={() => {
+                                      const match = sessions.find((s) => s.id === sr.sessionId);
+                                      if (match) void handleOpenCaptureWindow(match);
+                                    }}
+                                    className="text-[11px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-200 border border-emerald-500/35 hover:bg-emerald-500/25 cursor-pointer"
+                                  >
+                                    Capture Window
+                                  </button>
+                                )}
                             </div>
                           </div>
 

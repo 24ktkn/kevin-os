@@ -77,27 +77,108 @@ async function uploadSlideJpegToStorage(
   }
 }
 
+function parseTimestampToSecs(ts: string): number | null {
+  const parts = ts.trim().split(':').map((p) => parseInt(p, 10));
+  if (parts.some((n) => !Number.isFinite(n))) return null;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return null;
+}
+
 function parseSrtToSegments(rawSrt: string): TranscriptSegment[] {
-  const blocks = rawSrt.replace(/\r\n/g, '\n').trim().split(/\n\s*\n/);
+  const normalized = rawSrt.replace(/\r\n/g, '\n').trim();
   const rawCues: Array<{ startSecs: number; text: string }> = [];
 
-  for (const blk of blocks) {
-    const lines = blk.split('\n').map((l) => l.trim()).filter(Boolean);
-    const timeLineIdx = lines.findIndex((l) => l.includes('-->'));
-    if (timeLineIdx === -1) continue;
-    const m = lines[timeLineIdx].match(/(\d{1,2}):(\d{2}):(\d{2})/);
-    if (!m) continue;
-    const startSecs = parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + parseInt(m[3], 10);
-    const text = lines
-      .slice(timeLineIdx + 1)
-      .join(' ')
-      .replace(/<[^>]+>/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (text) rawCues.push({ startSecs, text });
+  if (normalized.includes('-->')) {
+    // Format 1: Standard SRT / VTT
+    const blocks = normalized.split(/\n\s*\n/);
+    for (const blk of blocks) {
+      const lines = blk.split('\n').map((l) => l.trim()).filter(Boolean);
+      const timeLineIdx = lines.findIndex((l) => l.includes('-->'));
+      if (timeLineIdx === -1) continue;
+      const m = lines[timeLineIdx].match(/(\d{1,2}:\d{2}(?::\d{2})?)/);
+      if (!m) continue;
+      const startSecs = parseTimestampToSecs(m[1]);
+      if (startSecs === null) continue;
+      const text = lines
+        .slice(timeLineIdx + 1)
+        .join(' ')
+        .replace(/<[^>]+>/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (text) rawCues.push({ startSecs, text });
+    }
+  } else {
+    // Format 2 & 3: Raw copy-pasted Panopto Captions with timestamps!
+    // Supports:
+    //   "0:04\nWelcome everyone..."
+    //   "Welcome everyone...\n0:04"
+    //   "0:04 Welcome everyone..."
+    //   "[01:15] Welcome everyone..."
+    const lines = normalized.split('\n').map((l) => l.trim()).filter(Boolean);
+    const tsOnlyRe = /^\[?(\d{1,2}:\d{2}(?::\d{2})?)\]?$/;
+    const tsLeadRe = /^\[?(\d{1,2}:\d{2}(?::\d{2})?)\]?\s+(.+)$/;
+    const tsTrailRe = /^(.+?)\s+\[?(\d{1,2}:\d{2}(?::\d{2})?)\]?$/;
+
+    let pendingSecs: number | null = null;
+    let pendingTextLines: string[] = [];
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const lead = line.match(tsLeadRe);
+      if (lead) {
+        const secs = parseTimestampToSecs(lead[1]);
+        if (secs !== null) {
+          rawCues.push({ startSecs: secs, text: lead[2].trim() });
+          pendingSecs = null;
+          pendingTextLines = [];
+          continue;
+        }
+      }
+
+      const only = line.match(tsOnlyRe);
+      if (only) {
+        const secs = parseTimestampToSecs(only[1]);
+        if (secs !== null) {
+          // Panopto sometimes places timestamp AFTER the caption text, or BEFORE it
+          if (pendingTextLines.length > 0 && pendingSecs === null) {
+            rawCues.push({ startSecs: secs, text: pendingTextLines.join(' ').trim() });
+            pendingTextLines = [];
+          } else {
+            if (pendingSecs !== null && pendingTextLines.length > 0) {
+              rawCues.push({ startSecs: pendingSecs, text: pendingTextLines.join(' ').trim() });
+              pendingTextLines = [];
+            }
+            pendingSecs = secs;
+          }
+          continue;
+        }
+      }
+
+      const trail = line.match(tsTrailRe);
+      if (trail && trail[1].length >= 4) {
+        const secs = parseTimestampToSecs(trail[2]);
+        if (secs !== null) {
+          rawCues.push({ startSecs: secs, text: trail[1].trim() });
+          pendingSecs = null;
+          pendingTextLines = [];
+          continue;
+        }
+      }
+
+      pendingTextLines.push(line);
+      if (pendingSecs !== null) {
+        rawCues.push({ startSecs: pendingSecs, text: pendingTextLines.join(' ').trim() });
+        pendingSecs = null;
+        pendingTextLines = [];
+      }
+    }
+    if (pendingTextLines.length > 0) {
+      rawCues.push({ startSecs: pendingSecs ?? 0, text: pendingTextLines.join(' ').trim() });
+    }
   }
 
-  // Group into ~60-second readable paragraphs with [mm:ss] timestamps
+  // Group into ~55-second readable paragraphs with [mm:ss] timestamps
   const segments: TranscriptSegment[] = [];
   let bucketStart = -1;
   let bucketTexts: string[] = [];

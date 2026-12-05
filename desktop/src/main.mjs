@@ -11,6 +11,7 @@ import { AnkiDesktopWorker } from './anki-worker.mjs';
 import { OneDriveFolderWatcher } from './folder-watcher.mjs';
 import { ElentraPanoptoPuller } from './elentra-panopto-puller.mjs';
 import { renderPdfSlidesToJpegs } from './pdf-renderer.mjs';
+import { InteractiveModuleCaptureManager } from './module-capture-window.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,6 +32,12 @@ const elentraPuller = new ElentraPanoptoPuller(renderPdfSlidesToJpegs, () => {
 
 const folderWatcher = new OneDriveFolderWatcher(renderPdfSlidesToJpegs, () => {
   refreshTrayMenu();
+});
+
+const captureManager = new InteractiveModuleCaptureManager(renderPdfSlidesToJpegs, (ev) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('elentra:capture-update', ev);
+  }
 });
 
 async function reportDesktopHeartbeat() {
@@ -198,6 +205,10 @@ function registerIpcHandlers() {
       }
     };
     return elentraPuller.pullWeekMaterials(opts || {}, reportProgress);
+  });
+
+  ipcMain.handle('elentra:open-capture-window', async (_e, opts) => {
+    return captureManager.openForSession(opts || {});
   });
 
   ipcMain.handle('watcher:scan-folder', async (_e, opts) => {
