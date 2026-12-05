@@ -192,7 +192,12 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('elentra:pull-week', async (_e, opts) => {
-    return elentraPuller.pullWeekMaterials(opts || {});
+    const reportProgress = (payload) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('elentra:compile-progress', payload);
+      }
+    };
+    return elentraPuller.pullWeekMaterials(opts || {}, reportProgress);
   });
 
   ipcMain.handle('watcher:scan-folder', async (_e, opts) => {

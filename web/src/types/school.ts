@@ -41,6 +41,7 @@ export interface SchoolEvent {
   summary: string;
   description: string;
   location?: string;
+  url?: string;
   dateStr: string;
   isAllDay: boolean;
   dateObj: string; // ISO string
@@ -388,13 +389,67 @@ export interface DesktopBridgeApi {
     appVersion: string;
   }>;
   openElentraLogin: () => Promise<{ ok: boolean; status: string }>;
-  pullElentraWeek: (opts: { startDate: string; endDate: string; sessionUids?: string[] }) => Promise<{
+  pullElentraWeek: (opts: {
+    startDate?: string;
+    endDate?: string;
+    weekNumber?: number;
+    blockName?: string;
+    sessionUids?: string[];
+    sessions?: Array<{
+      id: string;
+      title: string;
+      elentra_uid?: string | null;
+      elentra_url?: string;
+      block_id?: string | null;
+      block_name?: string;
+      week_number?: number | null;
+      semester_key?: string;
+      category?: string;
+      session_date?: string | null;
+    }>;
+  }) => Promise<{
     ok: boolean;
-    pulledFiles: Array<{ fileName: string; localPath: string; category: string; sessionTitle?: string }>;
-    pulledCaptions: Array<{ sessionTitle: string; deliveryId: string; localPath: string; segmentCount: number }>;
+    ssoExpired?: boolean;
+    pulledFiles: Array<{
+      fileName: string;
+      localPath: string;
+      category: string;
+      sessionTitle?: string;
+      sessionId?: string;
+      materialId?: string;
+      slideCount?: number;
+    }>;
+    pulledCaptions: Array<{
+      sessionTitle: string;
+      sessionId?: string;
+      deliveryId: string;
+      localPath: string;
+      segmentCount: number;
+    }>;
     missingRecordings: string[];
+    sessionResults?: Array<{
+      sessionId?: string;
+      sessionTitle: string;
+      elentraUrl?: string;
+      filesFound: number;
+      filesDownloaded: Array<{ fileName: string; localPath: string; slideCount?: number }>;
+      captionsDownloaded: number;
+      panoptoUrls: string[];
+      status: 'downloaded' | 'no_files_posted' | 'no_url' | 'error';
+      note?: string;
+    }>;
     error?: string;
   }>;
+  onCompileProgress?: (
+    callback: (event: {
+      index: number;
+      total: number;
+      sessionId?: string;
+      sessionTitle: string;
+      stage: 'opening' | 'downloading' | 'captions' | 'done' | 'empty' | 'error';
+      detail: string;
+    }) => void
+  ) => () => void;
   scanLocalFolder: (opts?: { subpath?: string; maxFiles?: number }) => Promise<{
     ok: boolean;
     processed: number;

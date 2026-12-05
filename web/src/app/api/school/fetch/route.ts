@@ -102,6 +102,7 @@ export async function GET(request: NextRequest) {
             summary,
             description,
             location: currentEvent['LOCATION'] || '',
+            url: (currentEvent['URL'] || '').trim(),
             dateStr: dateObj.toISOString(),
             isAllDay,
             dateObj: dateObj.toISOString(),

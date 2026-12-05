@@ -32,6 +32,23 @@ function extractFirstUrl(text: string): string {
   return m ? m[0] : '';
 }
 
+function extractObjectivesFromDescription(desc: string): string[] {
+  const clean = String(desc || '').replace(/\r\n/g, '\n');
+  const idx = clean.search(/students will be able to:?/i);
+  if (idx === -1) return [];
+  const after = clean.slice(idx).replace(/^[^\n]*\n?/, '');
+  return after
+    .split('\n')
+    .map((l) => l.replace(/^[\t\s•\-*]+/, '').trim())
+    .filter(
+      (l) =>
+        l.length >= 12 &&
+        l.length <= 240 &&
+        !/^click here|^----|^\.\.\./i.test(l)
+    )
+    .slice(0, 12);
+}
+
 async function fetchAllSchoolSessions(sb: NonNullable<typeof supabaseAdmin>) {
   const allRows: SchoolSession[] = [];
   const pageSize = 500;
@@ -292,8 +309,10 @@ export async function POST(req: NextRequest) {
         seqByBlockWeek.set(seqKey, seqNum);
 
         const descUrl = extractFirstUrl(ev.description || '');
+        const directEventUrl = (ev.url || '').trim();
         const isPanopto = /panopto/i.test(descUrl);
         const modMins = extractElentraModuleMinutes(ev.summary);
+        const objectives = extractObjectivesFromDescription(ev.description || '');
 
         return {
           block_id: matchedBlockId,
@@ -304,8 +323,9 @@ export async function POST(req: NextRequest) {
           category: inferSchulichCategory(ev.summary, ev.category),
           session_date: cleanDate,
           duration_mins: modMins ?? ev.duration ?? 60,
-          elentra_url: !isPanopto ? descUrl : '',
+          elentra_url: directEventUrl || (!isPanopto ? descUrl : ''),
           panopto_url: isPanopto ? descUrl : '',
+          ...(objectives.length > 0 ? { objectives } : {}),
           updated_at: new Date().toISOString(),
         };
       });

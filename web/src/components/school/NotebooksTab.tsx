@@ -171,6 +171,35 @@ export default function NotebooksTab({
   const [coupleAnkiOnWrite, setCoupleAnkiOnWrite] = useState(true);
   const [ankiDeckHint, setAnkiDeckHint] = useState('');
 
+  // Compile Resources for the Week (Elentra SSO crawler + Verification Checklist before Google Docs!)
+  const [compileModalOpen, setCompileModalOpen] = useState(false);
+  const [compileWeekKey, setCompileWeekKey] = useState('');
+  const [compileSelectedIds, setCompileSelectedIds] = useState<Set<string>>(new Set());
+  const [compilingWeek, setCompilingWeek] = useState(false);
+  const [compileProgress, setCompileProgress] = useState<{
+    index: number;
+    total: number;
+    sessionTitle: string;
+    stage: string;
+    detail: string;
+  } | null>(null);
+  const [compileResults, setCompileResults] = useState<{
+    pulledFilesCount: number;
+    pulledCaptionsCount: number;
+    sessionResults: Array<{
+      sessionId?: string;
+      sessionTitle: string;
+      elentraUrl?: string;
+      filesFound: number;
+      filesDownloaded: Array<{ fileName: string; localPath: string; slideCount?: number }>;
+      captionsDownloaded: number;
+      panoptoUrls: string[];
+      status: 'downloaded' | 'no_files_posted' | 'no_url' | 'error';
+      note?: string;
+    }>;
+  } | null>(null);
+  const [compileError, setCompileError] = useState<string | null>(null);
+
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -805,6 +834,130 @@ export default function NotebooksTab({
     [materials, previewMaterialId]
   );
 
+  // Subscribe to real-time Electron Elentra resource compiler progress events
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.kevinDesktop?.onCompileProgress) return;
+    const unsub = window.kevinDesktop.onCompileProgress((ev) => {
+      setCompileProgress({
+        index: ev.index,
+        total: ev.total,
+        sessionTitle: ev.sessionTitle,
+        stage: ev.stage,
+        detail: ev.detail,
+      });
+    });
+    return () => unsub();
+  }, []);
+
+  const openCompileWeekModal = (preferredWeekKey?: string) => {
+    const targetGrp =
+      (preferredWeekKey ? weekGroups.find((g) => g.key === preferredWeekKey) : null) ||
+      (selectedSession
+        ? weekGroups.find((g) => g.items.some((it) => it.id === selectedSession.id))
+        : null) ||
+      weekGroups[0] ||
+      null;
+
+    if (targetGrp) {
+      setCompileWeekKey(targetGrp.key);
+      // Pre-select all non-optional academic sessions in the week
+      setCompileSelectedIds(
+        new Set(
+          targetGrp.items
+            .filter((s) => !/optional office hours|town hall|mission statement/i.test(s.title))
+            .map((s) => s.id)
+        )
+      );
+    } else {
+      setCompileWeekKey('');
+      setCompileSelectedIds(new Set());
+    }
+    setCompileProgress(null);
+    setCompileResults(null);
+    setCompileError(null);
+    setCompileModalOpen(true);
+  };
+
+  const activeCompileWeekGroup = useMemo(
+    () => weekGroups.find((g) => g.key === compileWeekKey) || weekGroups[0] || null,
+    [weekGroups, compileWeekKey]
+  );
+
+  const handleRunCompileWeekResources = async () => {
+    if (!activeCompileWeekGroup) return;
+    const chosen = activeCompileWeekGroup.items.filter((s) => compileSelectedIds.has(s.id));
+    if (chosen.length === 0) {
+      setCompileError('Select at least one module, lecture, or assignment to compile.');
+      return;
+    }
+
+    if (typeof window === 'undefined' || !window.kevinDesktop?.pullElentraWeek) {
+      setCompileError(
+        'Open Kevin-OS Desktop (start-desktop.bat) to run automated Elentra SSO downloads. From the web browser, click any Elentra link below and drag-and-drop the files onto each card.'
+      );
+      return;
+    }
+
+    setCompilingWeek(true);
+    setCompileError(null);
+    setCompileResults(null);
+    setCompileProgress({
+      index: 0,
+      total: chosen.length,
+      sessionTitle: 'Checking Western / Elentra SSO session...',
+      stage: 'opening',
+      detail: `Preparing ${chosen.length} session(s) in Week ${activeCompileWeekGroup.weekNumber}...`,
+    });
+
+    try {
+      // Ensure every session has fresh Elentra event URLs before crawling
+      const missingUrls = chosen.filter((s) => !s.elentra_url).length;
+      if (missingUrls === chosen.length) {
+        await fetch('/api/school/sessions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'sync_from_elentra' }),
+        }).catch(() => {});
+      }
+
+      const res = await window.kevinDesktop.pullElentraWeek({
+        weekNumber: activeCompileWeekGroup.weekNumber,
+        blockName: activeCompileWeekGroup.blockCodes[0] || undefined,
+        sessions: chosen.map((s) => ({
+          id: s.id,
+          title: s.title,
+          elentra_uid: s.elentra_uid,
+          elentra_url: s.elentra_url,
+          block_id: s.block_id,
+          block_name: s.block_name,
+          week_number: s.week_number,
+          semester_key: s.semester_key,
+          category: s.category,
+          session_date: s.session_date,
+        })),
+      });
+
+      if (!res.ok) {
+        setCompileError(res.error || 'Could not compile Elentra resources.');
+      } else {
+        setCompileResults({
+          pulledFilesCount: res.pulledFiles?.length || 0,
+          pulledCaptionsCount: res.pulledCaptions?.length || 0,
+          sessionResults: res.sessionResults || [],
+        });
+        setStatusMsg(
+          `Compiled Week ${activeCompileWeekGroup.weekNumber}: ${res.pulledFiles?.length || 0} file(s) & ${res.pulledCaptions?.length || 0} Panopto transcript(s) attached for verification!`
+        );
+        await loadSessions();
+        if (selectedSession) await loadSessionDetail(selectedSession);
+      }
+    } catch (err) {
+      setCompileError(err instanceof Error ? err.message : 'Compile failed.');
+    } finally {
+      setCompilingWeek(false);
+    }
+  };
+
   // Check if Winter 2027 hasn't been synced yet (only Fall 2026 up to Oct 22 exists in DB)
   const needsResyncBanner = !loadingSessions && semesterCounts['winter-2027'] === 0 && sessions.length > 0;
 
@@ -847,6 +1000,15 @@ export default function NotebooksTab({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={() => openCompileWeekModal()}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-gradient-to-r from-emerald-500/25 to-cyan-500/25 text-emerald-100 border border-emerald-500/40 hover:from-emerald-500/35 hover:to-cyan-500/35 transition cursor-pointer"
+              title="Opens every module, lecture, and assignment for the selected week in Elentra, downloads all resources into Drive, and attaches them to your cards for verification before pre-writing Google Doc notes"
+            >
+              <Download className="h-3.5 w-3.5 text-emerald-300" />
+              <span>Compile Resources for the Week</span>
+            </button>
+
             <button
               onClick={handleSyncElentraSessions}
               disabled={syncingElentra}
@@ -1148,13 +1310,13 @@ export default function NotebooksTab({
                 const isCollapsed = Boolean(collapsedWeeks[grp.key]);
                 return (
                   <div key={grp.key}>
-                    <button
-                      onClick={() =>
-                        setCollapsedWeeks((prev) => ({ ...prev, [grp.key]: !prev[grp.key] }))
-                      }
-                      className="w-full px-3.5 py-2.5 bg-[#0D0D13] hover:bg-[#14141D] flex items-center justify-between gap-2 text-left sticky top-0 z-10 border-b border-zinc-800/50 cursor-pointer"
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
+                    <div className="w-full px-3.5 py-2.5 bg-[#0D0D13] hover:bg-[#14141D] flex items-center justify-between gap-2 sticky top-0 z-10 border-b border-zinc-800/50">
+                      <button
+                        onClick={() =>
+                          setCollapsedWeeks((prev) => ({ ...prev, [grp.key]: !prev[grp.key] }))
+                        }
+                        className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                      >
                         {isCollapsed ? (
                           <ChevronRight className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
                         ) : (
@@ -1168,8 +1330,19 @@ export default function NotebooksTab({
                             {grp.weekRange}
                           </span>
                         )}
-                      </div>
+                      </button>
                       <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openCompileWeekModal(grp.key);
+                          }}
+                          className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 hover:bg-emerald-500/25 font-semibold cursor-pointer"
+                          title={`Compile all Elentra resources for Week ${grp.weekNumber}`}
+                        >
+                          <Download className="h-2.5 w-2.5" />
+                          <span>Compile</span>
+                        </button>
                         {grp.blockCodes.map((bc) => (
                           <span
                             key={bc}
@@ -1184,7 +1357,7 @@ export default function NotebooksTab({
                           {grp.items.length}
                         </span>
                       </div>
-                    </button>
+                    </div>
 
                     {!isCollapsed && (
                       <div className="divide-y divide-zinc-800/40">
@@ -1939,6 +2112,311 @@ export default function NotebooksTab({
               >
                 {creatingSession ? 'Creating...' : 'Create Session'}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Compile Resources for the Week Modal (Elentra SSO Crawler + Pre-Write Verification) */}
+      {compileModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-[#121218] border border-emerald-500/35 rounded-2xl w-full max-w-3xl max-h-[88vh] flex flex-col overflow-hidden">
+            <div className="px-5 py-4 border-b border-zinc-800 flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                  <Download className="h-4 w-4 text-emerald-400" />
+                  Compile Elentra Resources for the Week
+                </h3>
+                <p className="text-[11px] text-zinc-400 mt-0.5">
+                  Opens each checked module, lecture, DSSG, and ISGL on Elentra, downloads all attached PDFs/PPTXs/DOCXs &amp; Panopto captions to Drive, and attaches them to your Kevin-OS cards for verification <strong>before</strong> you pre-write Google Doc notes.
+                </p>
+              </div>
+              <button
+                onClick={() => !compilingWeek && setCompileModalOpen(false)}
+                className="text-zinc-400 hover:text-white cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 overflow-y-auto flex-1">
+              {/* Week Selector */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 flex-1 min-w-[240px]">
+                  <label className="text-xs text-zinc-400 shrink-0">Target Week:</label>
+                  <select
+                    value={activeCompileWeekGroup?.key || ''}
+                    disabled={compilingWeek}
+                    onChange={(e) => {
+                      const nextKey = e.target.value;
+                      setCompileWeekKey(nextKey);
+                      const grp = weekGroups.find((g) => g.key === nextKey);
+                      if (grp) {
+                        setCompileSelectedIds(
+                          new Set(
+                            grp.items
+                              .filter((s) => !/optional office hours|town hall|mission statement/i.test(s.title))
+                              .map((s) => s.id)
+                          )
+                        );
+                      }
+                      setCompileResults(null);
+                      setCompileError(null);
+                    }}
+                    className="flex-1 bg-[#0A0A0D] border border-zinc-700 rounded-xl px-3 py-2 text-xs text-white"
+                  >
+                    {weekGroups.map((g) => (
+                      <option key={g.key} value={g.key}>
+                        {g.semesterLabel} · Week {g.weekNumber} ({g.weekRange}) — {g.blockCodes.join('/')} ({g.items.length} items)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {activeCompileWeekGroup && !compilingWeek && (
+                  <div className="flex items-center gap-2 text-[11px]">
+                    <button
+                      onClick={() =>
+                        setCompileSelectedIds(new Set(activeCompileWeekGroup.items.map((s) => s.id)))
+                      }
+                      className="text-cyan-300 hover:text-cyan-200 cursor-pointer"
+                    >
+                      Select all
+                    </button>
+                    <span className="text-zinc-600">·</span>
+                    <button
+                      onClick={() => setCompileSelectedIds(new Set())}
+                      className="text-zinc-400 hover:text-white cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {typeof window !== 'undefined' && !window.kevinDesktop?.isDesktop && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs text-amber-200">
+                  <strong>Desktop Companion Required for Auto-Download:</strong> Automated Elentra SSO crawling uses your local persistent Western session inside <strong>Kevin-OS Desktop</strong> (<code>start-desktop.bat</code>). From a regular browser, you can still click the direct Elentra links below and drag-and-drop files onto each card.
+                </div>
+              )}
+
+              {compileError && (
+                <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs text-rose-200">
+                  ⚠️ {compileError}
+                </div>
+              )}
+
+              {/* Live Progress Bar while Crawling Elentra */}
+              {compilingWeek && compileProgress && (
+                <div className="p-4 rounded-xl bg-cyan-500/10 border border-cyan-500/30 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-cyan-200 flex items-center gap-2">
+                      <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                      {compileProgress.index}/{compileProgress.total} — {compileProgress.sessionTitle}
+                    </span>
+                    <span className="font-mono text-[11px] text-cyan-300">
+                      {Math.round(
+                        (compileProgress.index / Math.max(1, compileProgress.total)) * 100
+                      )}
+                      %
+                    </span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-zinc-900 overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-emerald-400 to-cyan-400 transition-all duration-300"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.round((compileProgress.index / Math.max(1, compileProgress.total)) * 100)
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                  <p className="text-[11px] text-zinc-300">{compileProgress.detail}</p>
+                </div>
+              )}
+
+              {/* Post-Compile Verification Checklist (Review every downloaded file before pre-writing!) */}
+              {compileResults ? (
+                <div className="space-y-3">
+                  <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/35 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-emerald-200 font-semibold">
+                      ✅ Compiled {compileResults.pulledFilesCount} file(s) &amp;{' '}
+                      {compileResults.pulledCaptionsCount} Panopto transcript(s) — verify below before pre-writing Google Doc notes!
+                    </span>
+                    <button
+                      onClick={() => setCompileResults(null)}
+                      className="text-[11px] text-cyan-300 underline cursor-pointer"
+                    >
+                      Run another week
+                    </button>
+                  </div>
+
+                  <div className="space-y-2 max-h-[45vh] overflow-y-auto pr-1">
+                    {compileResults.sessionResults.map((sr, i) => {
+                      const ok = sr.status === 'downloaded';
+                      return (
+                        <div
+                          key={sr.sessionId || i}
+                          className={`p-3 rounded-xl border text-xs space-y-1.5 ${
+                            ok
+                              ? 'bg-emerald-500/5 border-emerald-500/30'
+                              : 'bg-[#0A0A0D] border-zinc-800'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-medium text-white">
+                              {ok ? '✅' : sr.status === 'error' ? '❌' : '⏳'} {sr.sessionTitle}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              {sr.elentraUrl && (
+                                <a
+                                  href={sr.elentraUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="text-[11px] px-2 py-0.5 rounded bg-zinc-900 text-cyan-300 border border-zinc-700 hover:border-cyan-500/40"
+                                >
+                                  Elentra ↗
+                                </a>
+                              )}
+                              {sr.sessionId && (
+                                <button
+                                  onClick={() => {
+                                    const match = sessions.find((s) => s.id === sr.sessionId);
+                                    if (match) {
+                                      setCompileModalOpen(false);
+                                      void loadSessionDetail(match);
+                                    }
+                                  }}
+                                  className="text-[11px] px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-200 border border-cyan-500/35 hover:bg-cyan-500/25 cursor-pointer"
+                                >
+                                  Inspect Card →
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {sr.filesDownloaded.length > 0 ? (
+                            <div className="flex flex-wrap gap-1.5">
+                              {sr.filesDownloaded.map((fd, fi) => (
+                                <span
+                                  key={fi}
+                                  className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-200 border border-emerald-500/30"
+                                >
+                                  <Paperclip className="h-2.5 w-2.5" />
+                                  {fd.fileName}
+                                  {fd.slideCount ? ` (${fd.slideCount} slides)` : ''}
+                                </span>
+                              ))}
+                              {sr.captionsDownloaded > 0 && (
+                                <span className="text-[10px] px-2 py-0.5 rounded bg-violet-500/15 text-violet-200 border border-violet-500/30">
+                                  🎥 {sr.captionsDownloaded} Panopto .srt
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <p className="text-[11px] text-zinc-400">{sr.note}</p>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                /* Pre-Compile Session Selection Checklist */
+                activeCompileWeekGroup && (
+                  <div className="space-y-1.5 max-h-[45vh] overflow-y-auto pr-1">
+                    {activeCompileWeekGroup.items.map((sess) => {
+                      const checked = compileSelectedIds.has(sess.id);
+                      const cat = CATEGORY_BADGES[sess.category] || CATEGORY_BADGES.lecture;
+                      return (
+                        <label
+                          key={sess.id}
+                          className="flex items-center justify-between gap-2.5 p-2.5 rounded-xl bg-[#0A0A0D] border border-zinc-800 hover:border-zinc-700 text-xs cursor-pointer"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={compilingWeek}
+                              onChange={() =>
+                                setCompileSelectedIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(sess.id)) next.delete(sess.id);
+                                  else next.add(sess.id);
+                                  return next;
+                                })
+                              }
+                              className="accent-emerald-400"
+                            />
+                            <div className="min-w-0">
+                              <div className="text-zinc-100 font-medium truncate">
+                                <span className="font-mono text-cyan-400 mr-1">
+                                  {getOneNoteSymbolPrefix(sess.category, Boolean(sess.status_flags?.completed))}
+                                </span>
+                                {sess.title}
+                              </div>
+                              <div className="flex items-center gap-1.5 mt-0.5">
+                                <span className={`text-[10px] px-1.5 py-0.2 rounded border ${cat.cls}`}>
+                                  {cat.label}
+                                </span>
+                                <span className="text-[10px] text-zinc-500">
+                                  {formatDateShort(sess.session_date)}
+                                </span>
+                                {(sess.material_count || 0) > 0 && (
+                                  <span className="text-[10px] text-emerald-300 font-mono">
+                                    📎 {sess.material_count} already attached
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                          {sess.elentra_url && (
+                            <a
+                              href={sess.elentra_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                              className="text-[10px] px-2 py-1 rounded bg-zinc-900 text-cyan-300 border border-zinc-700 hover:border-cyan-500/40 shrink-0"
+                            >
+                              Elentra ↗
+                            </a>
+                          )}
+                        </label>
+                      );
+                    })}
+                  </div>
+                )
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-zinc-800 flex items-center justify-between gap-2 bg-[#0E0E14]">
+              <span className="text-[11px] text-zinc-400">
+                {compileSelectedIds.size} session(s) selected · Saves to OneDrive/Drive + Kevin-OS cards (does not pre-write Google Doc notes yet)
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setCompileModalOpen(false)}
+                  disabled={compilingWeek}
+                  className="px-3 py-1.5 rounded-lg text-xs text-zinc-400 hover:text-white cursor-pointer"
+                >
+                  Close
+                </button>
+                {!compileResults && (
+                  <button
+                    onClick={handleRunCompileWeekResources}
+                    disabled={compilingWeek || compileSelectedIds.size === 0}
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-semibold bg-gradient-to-r from-emerald-500 to-cyan-500 text-black hover:from-emerald-400 hover:to-cyan-400 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Download className={`h-3.5 w-3.5 ${compilingWeek ? 'animate-bounce' : ''}`} />
+                    <span>
+                      {compilingWeek
+                        ? 'Compiling from Elentra...'
+                        : `Compile ${compileSelectedIds.size} Session(s)`}
+                    </span>
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>
