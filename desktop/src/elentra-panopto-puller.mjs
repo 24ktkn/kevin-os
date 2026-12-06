@@ -20,6 +20,45 @@ import {
 
 export const SCHULICH_PARTITION = 'persist:schulich';
 
+let schulichSessionConfigured = false;
+
+/**
+ * Configures the persistent Schulich Chromium partition with a standard desktop Chrome User-Agent
+ * (removing `Electron/...` branding so Microsoft Entra ID "Stay signed in" and Duo "Trust this browser"
+ * persistent cookies are accepted and retained across restarts).
+ */
+export function configureSchulichSession(ses = session.fromPartition(SCHULICH_PARTITION)) {
+  if (!ses || schulichSessionConfigured) return ses;
+  schulichSessionConfigured = true;
+  try {
+    const rawUa = ses.getUserAgent() || '';
+    const cleanChromeUa = rawUa
+      .replace(/\s*Electron\/[^\s]+/gi, '')
+      .replace(/\s*kevin-os-desktop\/[^\s]+/gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    if (cleanChromeUa) {
+      ses.setUserAgent(cleanChromeUa);
+    }
+  } catch {
+    // non-fatal
+  }
+  return ses;
+}
+
+/**
+ * Flushes persistent cookies & storage for `persist:schulich` cleanly to disk so SSO sessions survive restarts.
+ */
+export async function flushSchulichSessionCookies() {
+  try {
+    const ses = session.fromPartition(SCHULICH_PARTITION);
+    await ses.cookies.flushStore();
+    ses.flushStorageData();
+  } catch {
+    // non-fatal
+  }
+}
+
 function sanitizeFileName(name, fallback = 'document.pdf') {
   const clean = String(name || fallback)
     .replace(/[<>:"/\\|?*\x00-\x1f]+/g, ' ')
@@ -75,7 +114,7 @@ export class ElentraPanoptoPuller {
   }
 
   getSchulichSession() {
-    return session.fromPartition(SCHULICH_PARTITION);
+    return configureSchulichSession(session.fromPartition(SCHULICH_PARTITION));
   }
 
   /**
@@ -149,12 +188,12 @@ export class ElentraPanoptoPuller {
           url.startsWith(ELENTRA_BASE_URL) &&
           !/login|shibboleth|auth|saml/i.test(url)
         ) {
-          this.log('Western SSO authenticated on Elentra! Persisting session...');
-          // Briefly warm Panopto SSO on the same partition? Wait for user or let dashboard settle.
-          setTimeout(() => {
+          this.log('Western SSO authenticated on Elentra! Flushing persistent cookies to disk...');
+          setTimeout(async () => {
+            await flushSchulichSessionCookies();
             if (!win.isDestroyed()) win.close();
             finish('connected');
-          }, 1500);
+          }, 2200);
         }
       });
 

@@ -18,7 +18,11 @@ import {
   triggerEmbeddedAttachmentClicks,
   walkRiseModuleAndCapture,
 } from './module-extractors.mjs';
-import { SCHULICH_PARTITION } from './elentra-panopto-puller.mjs';
+import {
+  configureSchulichSession,
+  flushSchulichSessionCookies,
+  SCHULICH_PARTITION,
+} from './elentra-panopto-puller.mjs';
 
 const TOOLBAR_HEIGHT = 60;
 
@@ -42,8 +46,78 @@ export class InteractiveModuleCaptureManager {
     this.activeContext = null;
     this.discoveredPanoptoUrls = [];
     this.sessionDownloadCount = 0;
+    this.autoJumpedForSessionId = null;
     this.downloadHooked = false;
     this.ipcRegistered = false;
+  }
+
+  /**
+   * Resolves a direct `https://elentra.schulich.uwo.ca/events?id=...` URL from the live Elentra iCal feed
+   * whenever a card's `elentra_url` wasn't passed in `ctx`, so Capture Window NEVER falls back to /dashboard!
+   */
+  async resolveDirectElentraUrl(ctx) {
+    if (ctx?.elentraUrl && /^https?:\/\//i.test(ctx.elentraUrl)) {
+      return ctx.elentraUrl;
+    }
+    try {
+      const res = await fetch(`${KEVIN_OS_URL}/api/school/fetch`);
+      const data = await res.json();
+      const events = Array.isArray(data?.events) ? data.events : [];
+      const normTitle = String(ctx?.sessionTitle || '').trim().toLowerCase();
+      const matched =
+        (ctx?.elentraUid ? events.find((e) => e.uid === ctx.elentraUid && e.url) : null) ||
+        events.find((e) => String(e.summary || '').trim().toLowerCase() === normTitle && e.url) ||
+        events.find((e) => String(e.summary || '').toLowerCase().includes(normTitle.slice(0, 32)) && e.url);
+
+      if (matched?.url) {
+        if (ctx?.sessionId) {
+          void fetch(`${KEVIN_OS_URL}/api/school/sessions`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: ctx.sessionId, elentra_url: matched.url }),
+          }).catch(() => {});
+        }
+        return matched.url;
+      }
+    } catch {
+      // non-fatal
+    }
+    return ctx?.panoptoUrl || `${ELENTRA_BASE_URL}/dashboard`;
+  }
+
+  /**
+   * When landing on an Elentra event page (`/events?id=...`), automatically jumps straight into the
+   * embedded Rise 360 / Schulich module link (`Click HERE to Begin`, `/object/...`, `link-event.php`)
+   * so Kevin doesn't have to hunt or click through intermediate pages! (Back `←` still returns to the event.)
+   */
+  async maybeAutoJumpIntoModule(wc) {
+    const ctx = this.activeContext;
+    if (!ctx || !wc || wc.isDestroyed()) return;
+    if (this.autoJumpedForSessionId === ctx.sessionId) return;
+
+    const currentUrl = String(wc.getURL() || '');
+    if (!/elentra\.schulich\.uwo\.ca\/events\?id=\d+/i.test(currentUrl)) return;
+
+    try {
+      await new Promise((r) => setTimeout(r, 700));
+      if (wc.isDestroyed() || this.activeContext?.sessionId !== ctx.sessionId) return;
+      const deep = await extractDeepPageResources(wc);
+      const links = Array.isArray(deep?.moduleLinks) ? deep.moduleLinks : [];
+      if (links.length === 0) return;
+
+      // Pick the primary module launch link (Rise /object/, "Click HERE to Begin", or link-event.php on module sessions)
+      const primary =
+        links.find((l) => /\/object\/|rise\.articulate|click here to begin|begin (the )?module|launch module|open module/i.test(`${l.url} ${l.label}`)) ||
+        (ctx.category === 'module' ? links.find((l) => /link-event\.php|link-course\.php/i.test(l.url)) : null);
+
+      if (!primary?.url) return;
+
+      this.autoJumpedForSessionId = ctx.sessionId;
+      this.sendToolbarStatus(`🚀 Auto-opening module: ${primary.label || 'Module'}... (click ← anytime for Event page)`, 'info');
+      void wc.loadURL(primary.url);
+    } catch {
+      // non-fatal
+    }
   }
 
   getDestDir(ctx) {
@@ -542,17 +616,35 @@ export class InteractiveModuleCaptureManager {
   }
 
   async openForSession(ctx) {
+    configureSchulichSession();
     this.ensureIpc();
     this.ensureDownloadInterceptor();
     this.activeContext = ctx;
     this.discoveredPanoptoUrls = [];
     this.sessionDownloadCount = 0;
+    this.autoJumpedForSessionId = null;
     if (ctx.panoptoUrl) this.rememberPanoptoUrls([ctx.panoptoUrl]);
 
-    const startUrl = ctx.elentraUrl || ctx.panoptoUrl || `${ELENTRA_BASE_URL}/dashboard`;
+    const startUrl = await this.resolveDirectElentraUrl(ctx);
 
-    if (this.activeWindow && !this.activeWindow.isDestroyed()) {
-      this.activeWindow.close();
+    // Reuse existing Capture Window if already open (preserves position/size & feels instant!)
+    if (
+      this.activeWindow &&
+      !this.activeWindow.isDestroyed() &&
+      this.toolbarView &&
+      !this.toolbarView.webContents.isDestroyed() &&
+      this.contentView &&
+      !this.contentView.webContents.isDestroyed()
+    ) {
+      this.activeWindow.setTitle(`Kevin-OS Capture · ${ctx.sessionTitle}`);
+      this.activeWindow.show();
+      this.activeWindow.focus();
+      await this.toolbarView.webContents.loadURL(
+        `data:text/html;charset=utf-8,${encodeURIComponent(this.buildToolbarHtml(ctx))}`
+      );
+      this.sendToolbarStatus(`Opening ${startUrl}...`, 'info');
+      await this.contentView.webContents.loadURL(startUrl);
+      return { ok: true };
     }
 
     const win = new BaseWindow({
@@ -628,7 +720,24 @@ export class InteractiveModuleCaptureManager {
     contentView.webContents.on('did-navigate', (_e, url) => this.sendToolbarUrl(url));
     contentView.webContents.on('did-navigate-in-page', (_e, url) => this.sendToolbarUrl(url));
 
+    // Persist Western/Elentra SSO cookies immediately after landing on Elentra/Panopto AND auto-jump straight into the module!
+    contentView.webContents.on('did-finish-load', () => {
+      const url = String(contentView.webContents.getURL() || '');
+      if (
+        /(elentra\.schulich\.uwo\.ca|panopto\.com)/i.test(url) &&
+        !/login|shibboleth|idp\.uwo|microsoftonline|duosecurity/i.test(url)
+      ) {
+        void flushSchulichSessionCookies();
+        if (/elentra\.schulich\.uwo\.ca\/events\?id=\d+/i.test(url)) {
+          void this.maybeAutoJumpIntoModule(contentView.webContents);
+        }
+      } else if (/login\.microsoftonline|idp\.uwo|duosecurity/i.test(url)) {
+        this.sendToolbarStatus('Sign in once with Western SSO (check "Stay signed in" / "Trust browser") — Capture Window will auto-jump straight to the module!', 'info');
+      }
+    });
+
     win.on('closed', () => {
+      void flushSchulichSessionCookies();
       this.activeWindow = null;
       this.toolbarView = null;
       this.contentView = null;

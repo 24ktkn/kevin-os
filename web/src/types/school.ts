@@ -454,6 +454,7 @@ export interface DesktopBridgeApi {
   openModuleCaptureWindow?: (opts: {
     sessionId: string;
     sessionTitle: string;
+    elentraUid?: string;
     elentraUrl?: string;
     panoptoUrl?: string;
     blockId?: string | null;

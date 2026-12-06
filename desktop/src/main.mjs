@@ -9,7 +9,11 @@ import {
 } from './config.mjs';
 import { AnkiDesktopWorker } from './anki-worker.mjs';
 import { OneDriveFolderWatcher } from './folder-watcher.mjs';
-import { ElentraPanoptoPuller } from './elentra-panopto-puller.mjs';
+import {
+  configureSchulichSession,
+  ElentraPanoptoPuller,
+  flushSchulichSessionCookies,
+} from './elentra-panopto-puller.mjs';
 import { renderPdfSlidesToJpegs } from './pdf-renderer.mjs';
 import { InteractiveModuleCaptureManager } from './module-capture-window.mjs';
 
@@ -249,6 +253,7 @@ if (!gotLock) {
     tray.on('double-click', () => showMainWindow('/school'));
     refreshTrayMenu();
 
+    configureSchulichSession();
     createMainWindow();
     ankiWorker.start();
     folderWatcher.start();
@@ -259,11 +264,19 @@ if (!gotLock) {
     setInterval(() => {
       void reportDesktopHeartbeat();
     }, 5 * 60_000);
+
+    // Gentle 10-minute Elentra keep-alive ping while Desktop is running so PHP session doesn't idle out
+    setInterval(() => {
+      if (elentraPuller.ssoStatus === 'connected') {
+        void elentraPuller.checkSsoStatus();
+      }
+    }, 10 * 60_000);
   });
 
   app.on('before-quit', () => {
     isQuitting = true;
     ankiWorker.stop();
     folderWatcher.stop();
+    void flushSchulichSessionCookies();
   });
 }

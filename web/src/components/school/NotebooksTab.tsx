@@ -874,6 +874,7 @@ export default function NotebooksTab({
     const res = await window.kevinDesktop.openModuleCaptureWindow({
       sessionId: sess.id,
       sessionTitle: sess.title,
+      elentraUid: sess.elentra_uid || undefined,
       elentraUrl: sess.elentra_url || undefined,
       panoptoUrl: sess.panopto_url || undefined,
       blockId: sess.block_id || null,
