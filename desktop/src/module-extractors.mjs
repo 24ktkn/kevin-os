@@ -365,6 +365,16 @@ export async function extractDeepPageResources(webContents) {
       const res = await frame.executeJavaScript(`
         (async () => {
           // 1. Click Elentra resource tabs & expand Rise 360 / HTML accordions, tabs, flip-cards, <details>
+          //    (STRICTLY ignore global site header/nav/sidebar links so we never trigger Elentra site navigation!)
+          const isInElentraChrome = (el) => {
+            if (!/elentra\\.schulich\\.uwo\\.ca/i.test(window.location.hostname) || /\\/object\\//i.test(window.location.pathname)) {
+              return false;
+            }
+            return Boolean(
+              el.closest('header, footer, nav:not(.nav-tabs), .navbar, #navigation, #header, #footer, .elentra-nav, .breadcrumb, .breadcrumbs, .user-menu, #sidebar-nav, .main-nav')
+            );
+          };
+
           const clickSelectors = [
             '.nav-tabs a',
             'li[role="tab"]',
@@ -379,11 +389,14 @@ export async function extractDeepPageResources(webContents) {
           const clicked = new Set();
           for (const sel of clickSelectors) {
             for (const el of Array.from(document.querySelectorAll(sel)).slice(0, 60)) {
-              if (clicked.has(el)) continue;
+              if (clicked.has(el) || isInElentraChrome(el)) continue;
               const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
-              if (/logout|sign out|cancel|close|delete|submit|quiz/.test(txt)) continue;
+              if (/logout|sign out|cancel|close|delete|submit|quiz|search|curriculum|courses|dashboard|calendar/.test(txt)) continue;
               if (sel === '.nav-tabs a' || sel === 'li[role="tab"]') {
-                if (txt.length > 0 && txt.length < 60 && !/calendar|dashboard|courses|profile/.test(txt)) {
+                const hrefAttr = el.getAttribute('href') || '';
+                // Only click in-page tab switches (#tab-...) or event resource tabs, never external page navigations!
+                if (hrefAttr && !hrefAttr.startsWith('#') && !/section=resources/i.test(hrefAttr)) continue;
+                if (txt.length > 0 && txt.length < 60) {
                   clicked.add(el);
                   try { el.click(); } catch {}
                 }
@@ -408,24 +421,34 @@ export async function extractDeepPageResources(webContents) {
             arr.push(item);
           };
 
-          // 2. Scan every hyperlink (including Rise attachment blocks with hashed asset URLs!)
+          const isElentraGlobalNavUrl = (u) => {
+            if (!/elentra\\.schulich\\.uwo\\.ca/i.test(u)) return false;
+            if (/file-event\\.php|file-course\\.php|link-event\\.php|link-course\\.php|\\/object\\/|resource_files\\?section=(view-file|download)/i.test(u)) {
+              return false;
+            }
+            return /elentra\\.schulich\\.uwo\\.ca\\/(curriculum|courses|dashboard|calendar|events\\/?($|\\?|#)|assessments|evaluations|gradebook|clerkship|community\\/?$|admin|notices|polls|people|profile|logout|login|search|help|support|my-)/i.test(u) && !/\\/events\\?id=\\d+/i.test(u);
+          };
+
+          // 2. Scan hyperlinks INSIDE content (skipping Elentra header/nav/footer chrome!)
           for (const a of Array.from(document.querySelectorAll('a[href]'))) {
+            if (isInElentraChrome(a)) continue;
             const href = a.href || '';
             const downloadAttr = (a.getAttribute('download') || '').trim();
             const text = (a.innerText || a.textContent || a.getAttribute('title') || a.getAttribute('aria-label') || '').trim();
             const container = a.closest('[class*="attachment"], [class*="file"], [class*="resource"], [class*="download"], .block-attachment');
             const containerText = (container?.innerText || '').trim();
-            const isAttachmentBlock = Boolean(container);
+            const isAttachmentBlock = Boolean(container && !container.closest('#event-details-container, body > .container'));
             const combined = (href + ' ' + text + ' ' + downloadAttr + ' ' + containerText).toLowerCase();
 
             if (!href || href.startsWith('javascript:') || href.startsWith('mailto:') || href === window.location.href) continue;
+            if (isElentraGlobalNavUrl(href)) continue;
 
             if (/panopto\\.com/i.test(href) && /(viewer|embed|sessions|pages|podcast|id=[a-f0-9-]{20,})/i.test(href)) {
               add(panoptoUrls, { url: href, label: text || 'Panopto Recording' });
             } else if (
               a.hasAttribute('download') ||
-              /file-event\\.php|action=download|getfile|download=|viewfile|\\.pdf(\\?|#|$)|\\.pptx?(\\?|#|$)|\\.docx?(\\?|#|$)|\\.xlsx?(\\?|#|$)|\\.srt(\\?|#|$)|\\.vtt(\\?|#|$)/i.test(href) ||
-              (isAttachmentBlock && /^https?:/i.test(href) && !href.includes('#/lessons')) ||
+              /file-event\\.php|file-course\\.php|action=download|section=download|getfile|download=|viewfile|\\.pdf(\\?|#|$)|\\.pptx?(\\?|#|$)|\\.docx?(\\?|#|$)|\\.xlsx?(\\?|#|$)|\\.srt(\\?|#|$)|\\.vtt(\\?|#|$)/i.test(href) ||
+              (container?.matches?.('.block-attachment, [class*="block-attachment"], [class*="attachment"]') && /^https?:/i.test(href) && !href.includes('#/lessons')) ||
               (/\\.(pdf|pptx?|docx?|xlsx?)\\b/i.test(downloadAttr + ' ' + text) && !href.includes('#/lessons')) ||
               (/\\bdownload\\s+(slides?|pdf|file|handout|ppt|pptx|doc|docx|notes|transcript|powerpoint|deck|worksheet|case)/i.test(text) && !href.includes('#/lessons'))
             ) {
@@ -435,19 +458,23 @@ export async function extractDeepPageResources(webContents) {
               const label =
                 downloadAttr ||
                 titleElText ||
-                firstLine ||
                 text.replace(/\\s+/g, ' ').trim() ||
+                firstLine ||
                 'Module Attachment';
               add(files, { url: href, label, refererUrl: window.location.href });
             } else if (
-              (/click here to begin|begin (the )?module|launch module|open module|start module|view module|go to module|access module|digital module|e-?module/i.test(text) ||
-                (/elentra\\.schulich\\.uwo\\.ca|owl\\.uwo\\.ca|brightspace|rise\\.articulate|schulich\\.uwo\\.ca|mediacommons|pressbooks|uwo\\.ca/i.test(href) &&
-                  /(module|learning|course|resource|curriculum|isgl|dssg|unit|lesson|scorm|rise|articulate|story\\.html|index\\.html)/i.test(combined))) &&
-              !/logout|profile|calendar|dashboard|notifications|help|privacy|accessibility/i.test(href)
+              /link-event\\.php|link-course\\.php|\\/object\\/|resource_files\\?section=view-file|rise\\.articulate|story\\.html|scorm|pressbooks|mediacommons|owl\\.uwo\\.ca|brightspace/i.test(href) ||
+              /click here to begin|begin (the )?module|launch module|open module|start module|view module|go to module|access module|digital module|e-?module|watch (video|recording|lecture)|lecture recording|panopto/i.test(text)
             ) {
-              add(moduleLinks, { url: href, label: text || 'Module Link' });
+              const priority =
+                /\\/object\\/|link-event\\.php|click here to begin|begin (the )?module|launch module|open module/i.test(href + ' ' + text)
+                  ? 1
+                  : 2;
+              add(moduleLinks, { url: href, label: text || 'Module Link', priority });
             }
           }
+
+          moduleLinks.sort((a, b) => (a.priority || 9) - (b.priority || 9));
 
           // 3. Scan <embed>, <object>, <iframe> (including lazy data-src!) for PDFs, Panopto, and nested modules
           for (const el of Array.from(document.querySelectorAll('embed[src], object[data], iframe[src], iframe[data-src]'))) {

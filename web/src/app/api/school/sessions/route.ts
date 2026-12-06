@@ -293,6 +293,29 @@ export async function POST(req: NextRequest) {
       let fallCount = 0;
       let winterCount = 0;
 
+      // Fetch existing custom elentra_url / panopto_url values so syncing the iCal feed NEVER clobbers
+      // a manually linked Rise 360 /object/ URL or discovered Panopto Viewer.aspx URL!
+      const existingUrlMap = new Map<string, { elentra_url: string; panopto_url: string }>();
+      let exOffset = 0;
+      while (true) {
+        const { data: exRows } = await sb
+          .from('school_sessions')
+          .select('elentra_uid, elentra_url, panopto_url')
+          .not('elentra_uid', 'is', null)
+          .range(exOffset, exOffset + 999);
+        if (!exRows || exRows.length === 0) break;
+        for (const r of exRows) {
+          if (r.elentra_uid) {
+            existingUrlMap.set(String(r.elentra_uid), {
+              elentra_url: String(r.elentra_url || ''),
+              panopto_url: String(r.panopto_url || ''),
+            });
+          }
+        }
+        if (exRows.length < 1000) break;
+        exOffset += 1000;
+      }
+
       const rows = filtered.map((ev) => {
         const cleanDate = String(ev.dateObj || '').slice(0, 10);
         const placement = classifySchulichSession(cleanDate, ev.summary);
@@ -313,6 +336,10 @@ export async function POST(req: NextRequest) {
         const isPanopto = /panopto/i.test(descUrl);
         const modMins = extractElentraModuleMinutes(ev.summary);
         const objectives = extractObjectivesFromDescription(ev.description || '');
+        const prev = existingUrlMap.get(String(ev.uid || ''));
+        const hasCustomElentra = Boolean(
+          prev?.elentra_url && /\/object\/|resource_files|rise\.articulate/i.test(prev.elentra_url)
+        );
 
         return {
           block_id: matchedBlockId,
@@ -323,8 +350,10 @@ export async function POST(req: NextRequest) {
           category: inferSchulichCategory(ev.summary, ev.category),
           session_date: cleanDate,
           duration_mins: modMins ?? ev.duration ?? 60,
-          elentra_url: directEventUrl || (!isPanopto ? descUrl : ''),
-          panopto_url: isPanopto ? descUrl : '',
+          elentra_url: hasCustomElentra
+            ? prev!.elentra_url
+            : directEventUrl || (!isPanopto ? descUrl : '') || prev?.elentra_url || '',
+          panopto_url: prev?.panopto_url || (isPanopto ? descUrl : ''),
           ...(objectives.length > 0 ? { objectives } : {}),
           updated_at: new Date().toISOString(),
         };

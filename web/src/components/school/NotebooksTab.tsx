@@ -984,9 +984,9 @@ export default function NotebooksTab({
     });
 
     try {
-      // Ensure every session has fresh Elentra event URLs before crawling
+      // Ensure every session has fresh Elentra event URLs before crawling (preserving any custom /object/ links!)
       const missingUrls = chosen.filter((s) => !s.elentra_url).length;
-      if (missingUrls === chosen.length) {
+      if (missingUrls > 0) {
         await fetch('/api/school/sessions', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

@@ -254,7 +254,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'file_name is required.' }, { status: 400 });
     }
 
-    const sha256 =
+    const rawSha256 =
       body.sha256_hash ||
       crypto
         .createHash('sha256')
@@ -273,18 +273,22 @@ export async function POST(req: NextRequest) {
       blockId = activeBlock?.id || null;
     }
 
-    // Protect existing session linkage: if a background folder-watcher scan re-ingests a file WITHOUT an explicit
-    // session_id, preserve its existing session_id instead of creating a bogus orphan session and stealing the file!
+    // Protect existing session linkage AND prevent cross-session sha256 collisions:
+    //  1) If background watcher sends no session_id, preserve existingMat.session_id.
+    //  2) If a DIFFERENT session explicitly attaches a file with the same raw hash, scope the hash per-session
+    //     so attaching to Session B NEVER steals the row off Session A!
+    let sha256 = rawSha256;
     let sessionId = body.session_id || null;
-    if (!sessionId) {
-      const { data: existingMat } = await sb
-        .from('school_materials')
-        .select('session_id')
-        .eq('sha256_hash', sha256)
-        .maybeSingle();
-      if (existingMat?.session_id) {
-        sessionId = existingMat.session_id;
-      }
+    const { data: existingMat } = await sb
+      .from('school_materials')
+      .select('id, session_id')
+      .eq('sha256_hash', rawSha256)
+      .maybeSingle();
+
+    if (!sessionId && existingMat?.session_id) {
+      sessionId = existingMat.session_id;
+    } else if (sessionId && existingMat?.session_id && existingMat.session_id !== sessionId) {
+      sha256 = crypto.createHash('sha256').update(`${rawSha256}:${sessionId}`).digest('hex');
     }
 
     // Resolve or auto-create session_id if session_title provided

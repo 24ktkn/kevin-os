@@ -172,15 +172,33 @@ export class ElentraPanoptoPuller {
 
   /**
    * Loads an Elentra event or linked module page in a hidden persistent-session window,
-   * inspects ALL nested iframes (`framesInSubtree`), follows "Click HERE to Begin the Module"
-   * links, walks Articulate Rise / Schulich HTML sidebar lessons & accordions, and captures
-   * embedded PDFs, Panopto iframes, AND web-only module text + visual PDF snapshots!
+   * inspects ALL nested iframes (`framesInSubtree`), follows REAL event resource links
+   * (`link-event.php`, `/object/.../index.html`, Rise 360 modules, community syllabus files —
+   * NEVER global Elentra nav pages like Curriculum Search!), walks Articulate Rise sidebar lessons
+   * & accordions, and captures embedded PDFs/DOCXs/PPTXs, Panopto iframes, and genuine web-only module text!
    */
   async inspectPageInHiddenWindow(
     targetUrl,
-    followModuleDepth = 2,
-    captureOptions = null
+    followModuleDepth = 1,
+    captureOptions = null,
+    visitedUrls = new Set()
   ) {
+    const normTarget = String(targetUrl || '').trim();
+    if (!normTarget || visitedUrls.has(normTarget)) {
+      return { ssoExpired: false, files: [], panoptoUrls: [], moduleLinks: [], capturedLocalPaths: [] };
+    }
+    visitedUrls.add(normTarget);
+
+    // Block global Elentra chrome pages upfront so we NEVER waste time crawling Curriculum Search / Courses!
+    const isElentraChromePage = (u) =>
+      /elentra\.schulich\.uwo\.ca\/(curriculum|courses|dashboard|calendar|assessments|evaluations|gradebook|clerkship|admin|notices|polls|people|profile|search|help|support|my-)/i.test(
+        u
+      ) && !/\/object\/|file-event\.php|link-event\.php|resource_files\?section=(view-file|download)/i.test(u);
+
+    if (isElentraChromePage(normTarget)) {
+      return { ssoExpired: false, files: [], panoptoUrls: [], moduleLinks: [], capturedLocalPaths: [] };
+    }
+
     const win = new BrowserWindow({
       show: false,
       width: 1320,
@@ -193,15 +211,45 @@ export class ElentraPanoptoPuller {
     });
 
     try {
-      await win.loadURL(targetUrl);
-      // Wait for Elentra widgets / Articulate Rise / React module frames to hydrate
-      await new Promise((r) => setTimeout(r, 1800));
+      await win.loadURL(normTarget).catch(() => {});
+      // Wait for Elentra widgets / Articulate Rise / React module frames or link-event.php redirects to settle
+      await new Promise((r) => setTimeout(r, 2000));
 
-      const finalUrl = win.webContents.getURL();
+      const finalUrl = String(win.webContents.getURL() || normTarget);
+      visitedUrls.add(finalUrl);
+
       if (/login\.microsoftonline|idp\.uwo|shibboleth/i.test(finalUrl)) {
         return {
           ssoExpired: true,
           files: [],
+          panoptoUrls: [],
+          moduleLinks: [],
+          capturedLocalPaths: [],
+        };
+      }
+
+      if (isElentraChromePage(finalUrl)) {
+        return { ssoExpired: false, files: [], panoptoUrls: [], moduleLinks: [], capturedLocalPaths: [] };
+      }
+
+      // Fast path: if link-event.php redirected straight to Panopto, record full Viewer.aspx URL & skip module walk!
+      if (/panopto\.com/i.test(finalUrl)) {
+        return {
+          ssoExpired: false,
+          pageTitle: 'Panopto Recording',
+          files: [],
+          panoptoUrls: [{ url: toPanoptoViewerUrl(finalUrl), rawUrl: finalUrl, label: 'Panopto Recording' }],
+          moduleLinks: [],
+          capturedLocalPaths: [],
+        };
+      }
+
+      // Fast path: if link-event.php redirected straight to a PDF/PPTX/DOCX file
+      if (/\.(pdf|pptx?|docx?|xlsx?|srt|vtt)(\?|#|$)|file-event\.php|section=download/i.test(finalUrl)) {
+        return {
+          ssoExpired: false,
+          pageTitle: '',
+          files: [{ url: finalUrl, label: captureOptions?.sessionTitle || 'Document', refererUrl: normTarget }],
           panoptoUrls: [],
           moduleLinks: [],
           capturedLocalPaths: [],
@@ -213,17 +261,22 @@ export class ElentraPanoptoPuller {
       const allPanopto = [...(deep.panoptoUrls || [])];
       const capturedLocalPaths = [];
 
-      // Check if THIS page (or a nested iframe) is an embedded Schulich HTML / Articulate Rise module!
-      const isRiseOrModulePage =
-        !/elentra\.schulich\.uwo\.ca\/events\?id=/i.test(finalUrl) ||
-        deep.textBlocks.some((b) => b.hasRiseSidebar);
+      // Check if THIS page (or a nested iframe) is ACTUALLY an embedded Articulate Rise / HTML module
+      // (NEVER walk a raw Elentra /events?id=... summary page or Elentra community file wrapper!)
+      const isElentraEventSummary = /elentra\.schulich\.uwo\.ca\/events\?id=/i.test(finalUrl);
+      const isCommunityWrapper = /elentra\.schulich\.uwo\.ca\/community\//i.test(finalUrl);
+      const isGenuineRiseOrModule =
+        /\/object\/|rise\.articulate|story\.html|scorm|owl\.uwo\.ca|brightspace|pressbooks|mediacommons/i.test(finalUrl) ||
+        deep.textBlocks.some((b) => b.hasRiseSidebar) ||
+        (!isElentraEventSummary && !isCommunityWrapper && !/elentra\.schulich\.uwo\.ca/i.test(finalUrl));
 
-      if (isRiseOrModulePage && captureOptions?.destDir) {
+      if (isGenuineRiseOrModule && captureOptions?.destDir) {
         try {
           const walked = await walkRiseModuleAndCapture(
             win.webContents,
             path.join(captureOptions.destDir, 'Module Content'),
-            captureOptions.sessionTitle || 'Schulich Module'
+            captureOptions.sessionTitle || 'Schulich Module',
+            { generateVisualPdf: true }
           );
           for (const f of walked.discoveredFiles) {
             if (!allFiles.some((x) => x.url === f.url)) allFiles.push(f);
@@ -231,21 +284,34 @@ export class ElentraPanoptoPuller {
           for (const p of walked.discoveredPanopto) {
             if (!allPanopto.some((x) => x.url === p.url)) allPanopto.push(p);
           }
-          if (walked.textFilePath) capturedLocalPaths.push({ path: walked.textFilePath, kind: 'module_text' });
-          if (walked.pdfFilePath) capturedLocalPaths.push({ path: walked.pdfFilePath, kind: 'module_pdf' });
+          // Guard against capturing Elentra Curriculum Search help boilerplate
+          if (walked.textFilePath && walked.extractedChars >= 120) {
+            const snippet = fs.readFileSync(walked.textFilePath, 'utf8').slice(0, 300);
+            if (!/# Curriculum Search/i.test(snippet)) {
+              capturedLocalPaths.push({
+                path: walked.textFilePath,
+                kind: 'module_text',
+                chars: walked.extractedChars,
+              });
+            }
+          }
+          if (walked.pdfFilePath && allFiles.length === 0) {
+            capturedLocalPaths.push({ path: walked.pdfFilePath, kind: 'module_pdf' });
+          }
         } catch (err) {
           this.log(`Module walk warning (${finalUrl}): ${err.message}`);
         }
       }
 
-      // Follow up to 4 linked module pages inside an Elentra learning event page (e.g. "Click HERE to Begin the Module")
+      // Follow up to 6 REAL linked event resources (e.g. link-event.php, /object/.../index.html, community syllabus files)
       if (followModuleDepth > 0 && Array.isArray(deep.moduleLinks)) {
-        for (const mod of deep.moduleLinks.slice(0, 4)) {
-          if (mod.url === targetUrl || mod.url === finalUrl) continue;
+        for (const mod of deep.moduleLinks.slice(0, 6)) {
+          if (!mod.url || visitedUrls.has(mod.url) || isElentraChromePage(mod.url)) continue;
           const sub = await this.inspectPageInHiddenWindow(
             mod.url,
             followModuleDepth - 1,
-            captureOptions
+            captureOptions,
+            visitedUrls
           );
           if (sub.ssoExpired) return sub;
           for (const f of sub.files) {
@@ -255,7 +321,12 @@ export class ElentraPanoptoPuller {
             if (!allPanopto.some((x) => x.url === p.url)) allPanopto.push(p);
           }
           for (const cp of sub.capturedLocalPaths || []) {
-            if (!capturedLocalPaths.some((x) => x.path === cp.path)) capturedLocalPaths.push(cp);
+            const existingIdx = capturedLocalPaths.findIndex((x) => x.kind === cp.kind);
+            if (existingIdx === -1) {
+              capturedLocalPaths.push(cp);
+            } else if ((cp.chars || 0) > (capturedLocalPaths[existingIdx].chars || 0)) {
+              capturedLocalPaths[existingIdx] = cp;
+            }
           }
         }
       }
@@ -386,6 +457,7 @@ export class ElentraPanoptoPuller {
           id: s.id,
           title: s.title,
           uid: s.elentra_uid || null,
+          storedElentraUrl: s.elentra_url || '',
           elentraUrl: s.elentra_url || matchedEv?.url || extractElentraEventUrl(matchedEv?.description || ''),
           description: matchedEv?.description || '',
           block_id: s.block_id || null,
@@ -476,7 +548,7 @@ export class ElentraPanoptoPuller {
 
       if (eventUrl) {
         try {
-          const inspected = await this.inspectPageInHiddenWindow(eventUrl, 2, {
+          const inspected = await this.inspectPageInHiddenWindow(eventUrl, 1, {
             destDir: eventRoot,
             sessionTitle: t.title,
           });
@@ -525,15 +597,15 @@ export class ElentraPanoptoPuller {
         }
       }
 
-      // Save newly discovered Panopto URL back onto the session card in Kevin-OS
-      if (t.id && foundPanopto[0]?.url) {
+      // Persist resolved Elentra URL (if card didn't have one yet) + any discovered Panopto Viewer URL onto the card!
+      if (t.id && (foundPanopto[0]?.url || (eventUrl && !t.storedElentraUrl))) {
         await fetch(`${KEVIN_OS_URL}/api/school/sessions`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             id: t.id,
-            elentra_url: eventUrl,
-            panopto_url: foundPanopto[0].url,
+            ...(!t.storedElentraUrl && eventUrl ? { elentra_url: eventUrl } : {}),
+            ...(foundPanopto[0]?.url ? { panopto_url: foundPanopto[0].url } : {}),
           }),
         }).catch(() => {});
       }
