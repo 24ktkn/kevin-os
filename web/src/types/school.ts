@@ -29,6 +29,7 @@ export type SchoolMaterialType =
 
 export type SchoolCommandTab =
   | 'planner'
+  | 'study'
   | 'notebooks'
   | 'assignments'
   | 'qbank'

@@ -22,6 +22,7 @@ import {
   Scale,
   Search,
   Sparkles,
+  Timer,
   UtensilsCrossed,
   X,
 } from 'lucide-react';
@@ -38,6 +39,7 @@ const PAGES = [
   { name: 'Home Dashboard', href: '/', icon: Home, keywords: 'home overview morning brief readiness' },
   { name: 'Mission Control (Tasks)', href: '/tasks', icon: Rocket, keywords: 'tasks calendar schedule todo' },
   { name: 'Med School Command Center', href: '/school', icon: GraduationCap, keywords: 'school modules lectures elentra schulich planner' },
+  { name: 'Study Timer & Subject Totals', href: '/study', icon: Timer, keywords: 'study timer stopwatch pomodoro focus latent projects subjects hours calendar' },
   { name: 'Lecture Notebooks & Slides', href: '/school?tab=notebooks', icon: BookOpen, keywords: 'notebooks slides panopto notes onenote' },
   { name: 'DSSG & ISGL Prep Studio', href: '/school?tab=assignments', icon: Sparkles, keywords: 'dssg isgl case of the week cow assignments' },
   { name: 'Question Bank & Weak Spots', href: '/school?tab=qbank', icon: Brain, keywords: 'qbank practice questions nbme errata weak spots' },

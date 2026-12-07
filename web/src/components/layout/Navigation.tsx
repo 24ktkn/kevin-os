@@ -18,12 +18,14 @@ import {
   Rocket,
   Search,
   Sparkles,
+  Timer,
   UtensilsCrossed,
   X,
 } from 'lucide-react';
 import CommandPalette from '@/components/layout/CommandPalette';
 import GlobalGeminiAssistant from '@/components/layout/GlobalGeminiAssistant';
 import ActiveWorkoutPill from '@/components/workouts/ActiveWorkoutPill';
+import ActiveStudyPill from '@/components/school/ActiveStudyPill';
 
 interface NavItem {
   name: string;
@@ -38,6 +40,7 @@ const NAV_ITEMS: NavItem[] = [
   { name: 'Home', href: '/', icon: Home, activeMatch: (p) => p === '/', group: 'Core' },
   { name: 'Mission Control', shortName: 'Tasks', href: '/tasks', icon: Rocket, activeMatch: (p) => p.startsWith('/tasks'), group: 'Core' },
   { name: 'Med School & Anki', shortName: 'School', href: '/school', icon: GraduationCap, activeMatch: (p) => p.startsWith('/school') || p.startsWith('/anki'), group: 'Core' },
+  { name: 'Study Timer', shortName: 'Study', href: '/study', icon: Timer, activeMatch: (p) => p.startsWith('/study'), group: 'Core' },
   { name: 'Email Hub', shortName: 'Email', href: '/email', icon: Mail, activeMatch: (p) => p.startsWith('/email'), group: 'Core' },
   { name: 'AI Scheduler', shortName: 'AI Plan', href: '/ai', icon: Bot, activeMatch: (p) => p.startsWith('/ai'), group: 'Core' },
 
@@ -284,6 +287,9 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
 
       {/* Floating Active Live Workout Pill (when user checks another page mid-rest) */}
       <ActiveWorkoutPill />
+
+      {/* Floating Active Study Session Pill (ticks across every page while studying) */}
+      <ActiveStudyPill />
 
       {/* Floating Gemini Assistant Quick Button (Mobile & Desktop) */}
       {!assistantOpen && (

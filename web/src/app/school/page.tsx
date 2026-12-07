@@ -17,6 +17,7 @@ import {
   Settings,
   Sparkles,
   Target,
+  Timer,
 } from 'lucide-react';
 import { SchoolCommandTab, SchoolStudyProfile } from '@/types/school';
 import SchoolPlannerTab from '@/components/school/SchoolPlannerTab';
@@ -27,11 +28,13 @@ import QuestionBankTab from '@/components/school/QuestionBankTab';
 import WeakSpotsTab from '@/components/school/WeakSpotsTab';
 import KnowledgeVaultTab from '@/components/school/KnowledgeVaultTab';
 import MedTutorTab from '@/components/school/MedTutorTab';
+import StudyTimerTab from '@/components/school/StudyTimerTab';
 import WeeklyPrepWizardModal from '@/components/school/WeeklyPrepWizardModal';
 import AnkiCommandCenter from '@/components/anki/AnkiCommandCenter';
 
 const VALID_TABS: SchoolCommandTab[] = [
   'planner',
+  'study',
   'notebooks',
   'assignments',
   'qbank',
@@ -156,6 +159,7 @@ function MedSchoolCommandCenterInner() {
     icon: React.ComponentType<{ className?: string }>;
   }> = [
     { key: 'planner', label: 'Planner & Elentra', shortLabel: 'Planner', icon: Calendar },
+    { key: 'study', label: 'Study Timer', shortLabel: 'Study', icon: Timer },
     { key: 'notebooks', label: 'Lectures & Files', shortLabel: 'Lectures', icon: BookOpen },
     { key: 'assignments', label: 'DSSG & ISGL Prep', shortLabel: 'DSSG/ISGL', icon: FileText },
     { key: 'qbank', label: 'Question Bank', shortLabel: 'Q-Bank', icon: ClipboardCheck },
@@ -290,6 +294,8 @@ function MedSchoolCommandCenterInner() {
             }}
           />
         )}
+
+        {activeTab === 'study' && <StudyTimerTab />}
 
         {activeTab === 'notebooks' && (
           <NotebooksTab
