@@ -155,7 +155,9 @@ function buildCalendarEventBody(params: {
     : new Date(validEnd.getTime() - blockSeconds * 1000);
 
   const modeLabel =
-    session.mode === 'timer'
+    session.mode === 'pomodoro'
+      ? 'Pomodoro'
+      : session.mode === 'timer'
       ? 'Countdown Timer'
       : session.mode === 'manual'
       ? 'Manual Retroactive Log'
@@ -298,7 +300,7 @@ export async function POST(req: NextRequest) {
 
       const modeRaw = String(body.mode || 'stopwatch');
       const mode: StudyTimerMode =
-        modeRaw === 'timer' || modeRaw === 'manual' ? modeRaw : 'stopwatch';
+        modeRaw === 'timer' || modeRaw === 'pomodoro' || modeRaw === 'manual' ? modeRaw : 'stopwatch';
       const endedAtDate = body.ended_at ? new Date(String(body.ended_at)) : new Date();
       const safeEnd = Number.isNaN(endedAtDate.getTime()) ? new Date() : endedAtDate;
       const startedAtDate = body.started_at

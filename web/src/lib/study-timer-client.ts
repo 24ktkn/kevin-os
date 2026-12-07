@@ -1,9 +1,39 @@
 'use client';
 
-import { ActiveStudyDraft } from '@/types/study';
+import { ActiveStudyDraft, DEFAULT_POMODORO_CONFIG, PomodoroConfig } from '@/types/study';
 
 export const ACTIVE_STUDY_STORAGE_KEY = 'kevin_os_active_study_timer_v1';
 export const ACTIVE_STUDY_EVENT = 'kevin-os-active-study-timer-changed';
+export const POMODORO_CONFIG_STORAGE_KEY = 'kevin_os_pomodoro_config_v1';
+
+export function loadPomodoroConfigLocal(): PomodoroConfig {
+  if (typeof window === 'undefined') return { ...DEFAULT_POMODORO_CONFIG };
+  try {
+    const raw = window.localStorage.getItem(POMODORO_CONFIG_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_POMODORO_CONFIG };
+    const p = JSON.parse(raw) as Partial<PomodoroConfig>;
+    return {
+      focusMins: Math.min(180, Math.max(1, Number(p.focusMins) || DEFAULT_POMODORO_CONFIG.focusMins)),
+      shortBreakMins: Math.min(60, Math.max(1, Number(p.shortBreakMins) || DEFAULT_POMODORO_CONFIG.shortBreakMins)),
+      longBreakMins: Math.min(90, Math.max(1, Number(p.longBreakMins) || DEFAULT_POMODORO_CONFIG.longBreakMins)),
+      roundsBeforeLongBreak: Math.min(8, Math.max(1, Math.round(Number(p.roundsBeforeLongBreak) || DEFAULT_POMODORO_CONFIG.roundsBeforeLongBreak))),
+      autoStartBreaks: Boolean(p.autoStartBreaks),
+      autoStartFocus: Boolean(p.autoStartFocus),
+      autoLogEachRound: Boolean(p.autoLogEachRound),
+    };
+  } catch {
+    return { ...DEFAULT_POMODORO_CONFIG };
+  }
+}
+
+export function savePomodoroConfigLocal(cfg: PomodoroConfig): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(POMODORO_CONFIG_STORAGE_KEY, JSON.stringify(cfg));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function loadActiveStudyDraftLocal(): ActiveStudyDraft | null {
   if (typeof window === 'undefined') return null;
@@ -43,6 +73,21 @@ export function computeDraftElapsedSeconds(draft: ActiveStudyDraft | null, nowMs
     return Math.floor(base + delta);
   }
   return Math.floor(base);
+}
+
+/**
+ * Total active FOCUS study seconds that have NOT yet been saved to the server.
+ * For Pomodoro mode, excludes short/long break phases and sums all banked unlogged focus rounds
+ * plus the currently running focus phase!
+ */
+export function computeDraftTotalFocusSeconds(draft: ActiveStudyDraft | null, nowMs = Date.now()): number {
+  if (!draft) return 0;
+  const phaseElapsed = computeDraftElapsedSeconds(draft, nowMs);
+  if (draft.mode === 'pomodoro' && draft.pomo) {
+    const banked = Math.max(0, Math.floor(draft.pomo.bankedFocusSeconds || 0));
+    return draft.pomo.phase === 'focus' ? banked + phaseElapsed : banked;
+  }
+  return phaseElapsed;
 }
 
 /**

@@ -3,7 +3,7 @@
 import React, { Suspense, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useSearchParams } from 'next/navigation';
-import { Pause, Timer } from 'lucide-react';
+import { Coffee, Pause, Timer } from 'lucide-react';
 import {
   ACTIVE_STUDY_EVENT,
   computeDraftElapsedSeconds,
@@ -36,9 +36,9 @@ function ActiveStudyPillInner() {
     const id = window.setInterval(() => {
       const t = Date.now();
       setNowMs(t);
-      // Chime once if a countdown timer completes while browsing another page
+      // Chime once if a countdown timer or Pomodoro phase completes while browsing another page
       if (
-        draft.mode === 'timer' &&
+        (draft.mode === 'timer' || draft.mode === 'pomodoro') &&
         draft.runningSinceMs &&
         draft.chimeEnabled &&
         !draft.chimePlayed &&
@@ -64,46 +64,77 @@ function ActiveStudyPillInner() {
 
   const isRunning = Boolean(draft.runningSinceMs);
   const elapsed = computeDraftElapsedSeconds(draft, nowMs);
-  const isTimerDone = draft.mode === 'timer' && draft.targetSeconds > 0 && elapsed >= draft.targetSeconds;
-  const displayClock =
-    draft.mode === 'timer'
-      ? isTimerDone
-        ? `+${formatTimerClock(elapsed - draft.targetSeconds)}`
-        : formatTimerClock(Math.max(0, draft.targetSeconds - elapsed))
-      : formatTimerClock(elapsed, elapsed >= 3600);
+  const isPomo = draft.mode === 'pomodoro' && Boolean(draft.pomo);
+  const isPomoBreak = isPomo && draft.pomo?.phase !== 'focus';
+  const isCountdown = draft.mode === 'timer' || isPomo;
+  const isTimerDone = isCountdown && draft.targetSeconds > 0 && elapsed >= draft.targetSeconds;
+  const displayClock = isCountdown
+    ? isTimerDone
+      ? `+${formatTimerClock(elapsed - draft.targetSeconds)}`
+      : formatTimerClock(Math.max(0, draft.targetSeconds - elapsed))
+    : formatTimerClock(elapsed, elapsed >= 3600);
+
+  const pillAccent = isTimerDone
+    ? '#f59e0b'
+    : isPomoBreak
+    ? '#10b981'
+    : draft.projectColor;
 
   return (
     <Link
       href="/study"
       className="fixed bottom-20 md:bottom-6 right-16 md:right-20 z-40 flex items-center gap-2.5 px-3.5 py-2 rounded-2xl bg-[#12121A]/95 hover:bg-[#191926] text-white border shadow-2xl backdrop-blur-md transition"
       style={{
-        borderColor: isTimerDone ? 'rgba(245,158,11,0.7)' : `${draft.projectColor}88`,
-        boxShadow: `0 12px 32px -10px ${draft.projectColor}55`,
+        borderColor: `${pillAccent}99`,
+        boxShadow: `0 12px 32px -10px ${pillAccent}55`,
       }}
       title="Return to active study session"
     >
       <span
         className={`h-2.5 w-2.5 rounded-full shrink-0 ${isRunning ? 'animate-pulse' : 'opacity-50'}`}
-        style={{ backgroundColor: isTimerDone ? '#f59e0b' : draft.projectColor }}
+        style={{ backgroundColor: pillAccent }}
       />
-      <span className="text-sm leading-none">{draft.projectEmoji}</span>
+      <span className="text-sm leading-none">
+        {isPomoBreak ? (draft.pomo?.phase === 'long_break' ? '🌿' : '☕') : draft.projectEmoji}
+      </span>
       <div className="text-left leading-tight">
         <div className="text-[11px] font-bold tracking-tight flex items-center gap-1.5">
-          <span className="max-w-[110px] truncate">{draft.projectName}</span>
-          <span className="font-mono tabular-nums text-cyan-200">{displayClock}</span>
+          <span className="max-w-[110px] truncate">
+            {isPomoBreak
+              ? draft.pomo?.phase === 'long_break'
+                ? 'Long Break'
+                : 'Short Break'
+              : draft.projectName}
+          </span>
+          <span className={`font-mono tabular-nums ${isPomoBreak ? 'text-emerald-200' : 'text-cyan-200'}`}>
+            {displayClock}
+          </span>
         </div>
         <div className="text-[10px] text-zinc-400 flex items-center gap-1">
           {isTimerDone ? (
-            <span className="text-amber-300 font-semibold">Timer done · Finish &amp; log</span>
+            <span className="text-amber-300 font-semibold">
+              {isPomoBreak ? 'Break done · Start focus' : isPomo ? 'Round done · Take break' : 'Timer done · Finish & log'}
+            </span>
           ) : isRunning ? (
-            <>
-              <Timer className="h-2.5 w-2.5 text-cyan-400" />
-              <span>Studying · Tap to open</span>
-            </>
+            isPomoBreak ? (
+              <>
+                <Coffee className="h-2.5 w-2.5 text-emerald-400" />
+                <span>Next: {draft.projectName}</span>
+              </>
+            ) : (
+              <>
+                <Timer className="h-2.5 w-2.5 text-cyan-400" />
+                <span>
+                  {isPomo && draft.pomo
+                    ? `Pomo ${draft.pomo.currentRound}/${draft.pomo.config.roundsBeforeLongBreak} · Focusing`
+                    : 'Studying · Tap to open'}
+                </span>
+              </>
+            )
           ) : (
             <>
               <Pause className="h-2.5 w-2.5 text-zinc-400" />
-              <span>Paused · {formatTimerClock(elapsed)} logged</span>
+              <span>Paused · {formatTimerClock(elapsed)}</span>
             </>
           )}
         </div>

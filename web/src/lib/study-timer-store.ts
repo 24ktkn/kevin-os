@@ -96,7 +96,8 @@ function normalizeProject(raw: Record<string, unknown>, idx = 0): StudyProject {
 function normalizeSession(raw: Record<string, unknown>): StudyTimerSession {
   const now = new Date().toISOString();
   const modeStr = String(raw.mode || 'stopwatch');
-  const mode: StudyTimerMode = modeStr === 'timer' || modeStr === 'manual' ? modeStr : 'stopwatch';
+  const mode: StudyTimerMode =
+    modeStr === 'timer' || modeStr === 'pomodoro' || modeStr === 'manual' ? modeStr : 'stopwatch';
   const cal = String(raw.calendar_name || 'School');
   const validCal: StudyCalendarName =
     cal === 'Kevin Nguyen' || cal === 'Volunteering' || cal === 'Family' ? cal : 'School';

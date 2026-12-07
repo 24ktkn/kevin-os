@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
@@ -11,6 +11,7 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  Coffee,
   Flame,
   Hourglass,
   Pause,
@@ -18,6 +19,8 @@ import {
   Play,
   Plus,
   RotateCcw,
+  SkipForward,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Timer,
@@ -30,17 +33,24 @@ import {
   ACTIVE_STUDY_EVENT,
   computeDraftElapsedSeconds,
   computeDraftPausedSeconds,
+  computeDraftTotalFocusSeconds,
   formatShortDateEt,
   formatShortTimeEt,
   formatTimerClock,
   formatTotalDuration,
   loadActiveStudyDraftLocal,
+  loadPomodoroConfigLocal,
   saveActiveStudyDraftLocal,
+  savePomodoroConfigLocal,
 } from '@/lib/study-timer-client';
 import { getTodayDateStr } from '@/lib/date-utils';
 import { playRestCompleteChime, playSetCompleteTick, unlockWorkoutAudio } from '@/lib/workout-audio';
 import {
   ActiveStudyDraft,
+  DEFAULT_POMODORO_CONFIG,
+  POMODORO_PRESETS,
+  PomodoroConfig,
+  PomodoroPhase,
   STUDY_COLOR_PALETTE,
   STUDY_EMOJI_OPTIONS,
   StudyCalendarName,
@@ -122,9 +132,11 @@ export default function StudyTimerTab() {
 
   // Active timer preferences (when idle) & persistent draft (when active/paused)
   const [selectedProjectId, setSelectedProjectId] = useState<string>('');
-  const [idleMode, setIdleMode] = useState<'stopwatch' | 'timer'>('stopwatch');
+  const [idleMode, setIdleMode] = useState<'stopwatch' | 'timer' | 'pomodoro'>('stopwatch');
   const [timerPresetMins, setTimerPresetMins] = useState<number>(25);
   const [customMinsInput, setCustomMinsInput] = useState<string>('25');
+  const [pomoConfig, setPomoConfig] = useState<PomodoroConfig>(() => ({ ...DEFAULT_POMODORO_CONFIG }));
+  const [pomoSettingsOpen, setPomoSettingsOpen] = useState(false);
   const [notes, setNotes] = useState<string>('');
   const [syncToCalendar, setSyncToCalendar] = useState<boolean>(true);
   const [chimeEnabled, setChimeEnabled] = useState<boolean>(true);
@@ -132,6 +144,7 @@ export default function StudyTimerTab() {
   const [draft, setDraft] = useState<ActiveStudyDraft | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [savingSession, setSavingSession] = useState(false);
+  const autoAdvanceLockRef = useRef<string>('');
 
   // Toast feedback
   const [toast, setToast] = useState<{ tone: 'success' | 'warn' | 'error'; text: string } | null>(null);
@@ -218,18 +231,22 @@ export default function StudyTimerTab() {
     }
   }, [applyServerPayload, showToast]);
 
-  // Initial server load + restore localStorage running draft
+  // Initial server load + restore localStorage running draft & saved Pomodoro config
   useEffect(() => {
     void loadData();
+    setPomoConfig(loadPomodoroConfigLocal());
     const existing = loadActiveStudyDraftLocal();
     if (existing) {
       setDraft(existing);
       setSelectedProjectId(existing.projectId);
       setIdleMode(existing.mode);
-      if (existing.targetSeconds > 0) {
+      if (existing.mode === 'timer' && existing.targetSeconds > 0) {
         const mins = Math.max(1, Math.round(existing.targetSeconds / 60));
         setTimerPresetMins(mins);
         setCustomMinsInput(String(mins));
+      }
+      if (existing.mode === 'pomodoro' && existing.pomo?.config) {
+        setPomoConfig(existing.pomo.config);
       }
       setNotes(existing.notes || '');
       setSyncToCalendar(existing.syncToCalendar !== false);
@@ -247,6 +264,133 @@ export default function StudyTimerTab() {
     };
   }, [loadData]);
 
+  const updatePomoConfig = useCallback((patch: Partial<PomodoroConfig>) => {
+    setPomoConfig((prev) => {
+      const next: PomodoroConfig = { ...prev, ...patch };
+      savePomodoroConfigLocal(next);
+      return next;
+    });
+  }, []);
+
+  const projectById = useMemo(() => {
+    const map = new Map<string, StudyProjectWithStats>();
+    for (const p of projects) map.set(p.id, p);
+    return map;
+  }, [projects]);
+
+  /**
+   * Transitions a Pomodoro draft cleanly between focus -> short/long break -> next focus.
+   * Excludes breaks from focus totals and supports optional auto-logging of each completed round.
+   */
+  const advancePomodoroPhase = useCallback(
+    async (fromDraft: ActiveStudyDraft, autoStartNext: boolean, now = Date.now(), skipCurrent = false) => {
+      if (fromDraft.mode !== 'pomodoro' || !fromDraft.pomo) return;
+      const pState = fromDraft.pomo;
+      const cfg = pState.config;
+
+      if (pState.phase === 'focus') {
+        const roundFocusSecs = skipCurrent ? 0 : computeDraftElapsedSeconds(fromDraft, now);
+        const countedRound = roundFocusSecs >= 30 || !skipCurrent;
+        const nextCompleted = countedRound && roundFocusSecs > 0 ? pState.completedRounds + 1 : pState.completedRounds;
+        const isLongBreak =
+          nextCompleted > 0 && nextCompleted % Math.max(1, cfg.roundsBeforeLongBreak) === 0;
+        const nextPhase: PomodoroPhase = isLongBreak ? 'long_break' : 'short_break';
+        const nextTargetSecs = (isLongBreak ? cfg.longBreakMins : cfg.shortBreakMins) * 60;
+
+        let nextBanked = pState.bankedFocusSeconds + roundFocusSecs;
+        let nextUnloggedRounds =
+          roundFocusSecs > 0 ? pState.unloggedRounds + 1 : pState.unloggedRounds;
+
+        // Optional: immediately log this completed focus round to Supabase & School Google Calendar
+        if (cfg.autoLogEachRound && roundFocusSecs >= 30) {
+          const targetProj = projectById.get(fromDraft.projectId);
+          const targetCal = targetProj?.calendar_name || 'School';
+          const roundTag = `Pomodoro round #${nextCompleted} (${cfg.focusMins}/${cfg.shortBreakMins})`;
+          const combinedNote = fromDraft.notes?.trim()
+            ? `${fromDraft.notes.trim()} · ${roundTag}`
+            : roundTag;
+          try {
+            const res = await fetch('/api/school/study-timer', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                action: 'log_session',
+                project_id: fromDraft.projectId,
+                mode: 'pomodoro',
+                duration_seconds: roundFocusSecs,
+                paused_seconds: computeDraftPausedSeconds(fromDraft, now),
+                target_seconds: cfg.focusMins * 60,
+                started_at: new Date(now - Math.max(60, roundFocusSecs) * 1000).toISOString(),
+                ended_at: new Date(now).toISOString(),
+                notes: combinedNote,
+                sync_to_calendar: fromDraft.syncToCalendar,
+                calendar_name: targetCal,
+              }),
+            });
+            const data = await res.json();
+            if (data.success) {
+              applyServerPayload(data);
+              nextBanked = 0;
+              nextUnloggedRounds = 0;
+              showToast(
+                'success',
+                `Auto-logged ${formatTotalDuration(roundFocusSecs, true)} (${roundTag}) to ${fromDraft.projectEmoji} ${fromDraft.projectName}${
+                  data.calendarSynced ? ` & Google Calendar (${targetCal})` : ''
+                }!`
+              );
+            }
+          } catch {
+            // Keep banked locally so zero focus time is ever lost!
+          }
+        }
+
+        const nextDraft: ActiveStudyDraft = {
+          ...fromDraft,
+          targetSeconds: nextTargetSecs,
+          accumulatedSeconds: 0,
+          runningSinceMs: autoStartNext ? now : null,
+          pausedAccumulatedSeconds: cfg.autoLogEachRound ? 0 : fromDraft.pausedAccumulatedSeconds,
+          pausedSinceMs: null,
+          chimePlayed: false,
+          pomo: {
+            ...pState,
+            phase: nextPhase,
+            completedRounds: nextCompleted,
+            unloggedRounds: nextUnloggedRounds,
+            bankedFocusSeconds: nextBanked,
+          },
+        };
+        setNowMs(now);
+        setDraft(nextDraft);
+        saveActiveStudyDraftLocal(nextDraft);
+        return;
+      }
+
+      // Finishing or skipping a short/long break -> next focus round!
+      const nextRound =
+        pState.phase === 'long_break'
+          ? 1
+          : (pState.currentRound % Math.max(1, cfg.roundsBeforeLongBreak)) + 1;
+      const nextDraft: ActiveStudyDraft = {
+        ...fromDraft,
+        targetSeconds: cfg.focusMins * 60,
+        accumulatedSeconds: 0,
+        runningSinceMs: autoStartNext ? now : null,
+        pausedSinceMs: null,
+        chimePlayed: false,
+        pomo: {
+          ...pState,
+          phase: 'focus',
+          currentRound: nextRound,
+        },
+      };
+      setNowMs(now);
+      setDraft(nextDraft);
+      saveActiveStudyDraftLocal(nextDraft);
+    },
+    [applyServerPayload, projectById, showToast]
+  );
+
   // 250ms smooth tick while a draft exists
   useEffect(() => {
     if (!draft) return;
@@ -254,15 +398,52 @@ export default function StudyTimerTab() {
       const t = Date.now();
       setNowMs(t);
       if (
-        draft.mode === 'timer' &&
+        (draft.mode === 'timer' || draft.mode === 'pomodoro') &&
         draft.runningSinceMs &&
-        draft.chimeEnabled &&
-        !draft.chimePlayed &&
         draft.targetSeconds > 0
       ) {
         const elapsed = computeDraftElapsedSeconds(draft, t);
-        if (elapsed >= draft.targetSeconds) {
-          playRestCompleteChime();
+        if (elapsed >= draft.targetSeconds && !draft.chimePlayed) {
+          if (draft.chimeEnabled) playRestCompleteChime();
+
+          if (draft.mode === 'pomodoro' && draft.pomo) {
+            const phaseKey = `${draft.firstStartedAtIso}|${draft.pomo.phase}|${draft.pomo.completedRounds}|${draft.pomo.currentRound}`;
+            const shouldAutoAdvance =
+              (draft.pomo.phase === 'focus' && draft.pomo.config.autoStartBreaks) ||
+              (draft.pomo.phase !== 'focus' && draft.pomo.config.autoStartFocus);
+
+            if (shouldAutoAdvance && autoAdvanceLockRef.current !== phaseKey) {
+              autoAdvanceLockRef.current = phaseKey;
+              showToast(
+                'success',
+                draft.pomo.phase === 'focus'
+                  ? `🍅 Focus round complete! Starting your ${
+                      (draft.pomo.completedRounds + 1) % draft.pomo.config.roundsBeforeLongBreak === 0
+                        ? `${draft.pomo.config.longBreakMins}m long`
+                        : `${draft.pomo.config.shortBreakMins}m short`
+                    } break.`
+                  : `☕ Break complete! Starting Focus Round #${
+                      draft.pomo.phase === 'long_break'
+                        ? 1
+                        : (draft.pomo.currentRound % draft.pomo.config.roundsBeforeLongBreak) + 1
+                    }.`
+              );
+              void advancePomodoroPhase(draft, true, t);
+              return;
+            }
+
+            const next: ActiveStudyDraft = { ...draft, chimePlayed: true };
+            setDraft(next);
+            saveActiveStudyDraftLocal(next);
+            showToast(
+              'success',
+              draft.pomo.phase === 'focus'
+                ? `🍅 Focus Round ${draft.pomo.currentRound} complete! Start your break when ready, or keep going in overtime.`
+                : `☕ Break finished! Ready to start your next focus round on ${draft.projectName}.`
+            );
+            return;
+          }
+
           const next: ActiveStudyDraft = { ...draft, chimePlayed: true };
           setDraft(next);
           saveActiveStudyDraftLocal(next);
@@ -274,7 +455,7 @@ export default function StudyTimerTab() {
       }
     }, 250);
     return () => window.clearInterval(id);
-  }, [draft, showToast]);
+  }, [draft, showToast, advancePomodoroPhase]);
 
   const activeProjects = useMemo(
     () => projects.filter((p) => !p.is_archived),
@@ -284,11 +465,6 @@ export default function StudyTimerTab() {
     () => projects.filter((p) => p.is_archived),
     [projects]
   );
-  const projectById = useMemo(() => {
-    const map = new Map<string, StudyProjectWithStats>();
-    for (const p of projects) map.set(p.id, p);
-    return map;
-  }, [projects]);
 
   const currentProject = useMemo(() => {
     const id = draft?.projectId || selectedProjectId;
@@ -297,19 +473,30 @@ export default function StudyTimerTab() {
 
   const isActive = Boolean(draft);
   const isRunning = Boolean(draft?.runningSinceMs);
-  const currentMode: 'stopwatch' | 'timer' = draft?.mode || idleMode;
-  const elapsedSeconds = computeDraftElapsedSeconds(draft, nowMs);
+  const currentMode: 'stopwatch' | 'timer' | 'pomodoro' = draft?.mode || idleMode;
+  const isPomodoro = currentMode === 'pomodoro';
+  const activePomo = draft?.mode === 'pomodoro' ? draft.pomo || null : null;
+  const pomoPhase: PomodoroPhase = activePomo?.phase || 'focus';
+  const isPomoBreak = isPomodoro && isActive && pomoPhase !== 'focus';
+  const isCountdown = currentMode === 'timer' || isPomodoro;
+
+  const phaseElapsedSeconds = computeDraftElapsedSeconds(draft, nowMs);
+  // Active FOCUS seconds only (excludes breaks; includes all completed unlogged Pomodoro rounds!)
+  const elapsedSeconds = computeDraftTotalFocusSeconds(draft, nowMs);
   const pausedSeconds = computeDraftPausedSeconds(draft, nowMs);
-  const targetSeconds = draft ? draft.targetSeconds : Math.max(1, timerPresetMins) * 60;
-  const isTimerOvertime = currentMode === 'timer' && isActive && elapsedSeconds >= targetSeconds;
-  const displayClock =
-    currentMode === 'timer'
-      ? isActive
-        ? isTimerOvertime
-          ? `+${formatTimerClock(elapsedSeconds - targetSeconds)}`
-          : formatTimerClock(Math.max(0, targetSeconds - elapsedSeconds))
-        : formatTimerClock(targetSeconds, targetSeconds >= 3600)
-      : formatTimerClock(elapsedSeconds, elapsedSeconds >= 3600);
+  const targetSeconds = draft
+    ? draft.targetSeconds
+    : isPomodoro
+    ? Math.max(1, pomoConfig.focusMins) * 60
+    : Math.max(1, timerPresetMins) * 60;
+  const isTimerOvertime = isCountdown && isActive && phaseElapsedSeconds >= targetSeconds;
+  const displayClock = isCountdown
+    ? isActive
+      ? isTimerOvertime
+        ? `+${formatTimerClock(phaseElapsedSeconds - targetSeconds)}`
+        : formatTimerClock(Math.max(0, targetSeconds - phaseElapsedSeconds))
+      : formatTimerClock(targetSeconds, targetSeconds >= 3600)
+    : formatTimerClock(phaseElapsedSeconds, phaseElapsedSeconds >= 3600);
 
   // Reflect ticking session in browser tab title
   useEffect(() => {
@@ -319,21 +506,32 @@ export default function StudyTimerTab() {
       return;
     }
     const prefix = isRunning ? displayClock : `⏸ ${displayClock}`;
-    document.title = `${prefix} · ${draft.projectName} — Kevin-OS`;
+    if (isPomoBreak) {
+      const label = pomoPhase === 'long_break' ? 'Long Break' : 'Short Break';
+      document.title = `☕ ${prefix} · ${label} — Kevin-OS`;
+    } else if (draft.mode === 'pomodoro') {
+      document.title = `🍅 ${prefix} · ${draft.projectName} — Kevin-OS`;
+    } else {
+      document.title = `${prefix} · ${draft.projectName} — Kevin-OS`;
+    }
     return () => {
       document.title = 'Kevin-OS';
     };
-  }, [draft, isRunning, displayClock]);
+  }, [draft, isRunning, displayClock, isPomoBreak, pomoPhase]);
 
-  const accentColor = currentProject?.color || '#06b6d4';
+  const accentColor = isPomoBreak
+    ? pomoPhase === 'long_break'
+      ? '#0ea5e9'
+      : '#10b981'
+    : currentProject?.color || '#06b6d4';
 
   // Ring geometry
   const RING_RADIUS = 114;
   const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
   const ringProgress = useMemo(() => {
-    if (currentMode === 'timer') {
+    if (isCountdown) {
       if (!isActive || targetSeconds <= 0) return 0;
-      return Math.min(1, elapsedSeconds / targetSeconds);
+      return Math.min(1, phaseElapsedSeconds / targetSeconds);
     }
     if (!isActive) return 0;
     // Smooth 60-second sweeping lap in stopwatch mode
@@ -341,7 +539,7 @@ export default function StudyTimerTab() {
       (draft?.accumulatedSeconds || 0) +
       (draft?.runningSinceMs ? Math.max(0, (nowMs - draft.runningSinceMs) / 1000) : 0);
     return (raw % 60) / 60;
-  }, [currentMode, isActive, targetSeconds, elapsedSeconds, draft, nowMs]);
+  }, [isCountdown, isActive, targetSeconds, phaseElapsedSeconds, draft, nowMs]);
 
   const ringStrokeOffset = RING_CIRCUMFERENCE * (1 - ringProgress);
 
@@ -375,14 +573,18 @@ export default function StudyTimerTab() {
     }
     unlockWorkoutAudio();
     playSetCompleteTick();
+    autoAdvanceLockRef.current = '';
     const now = Date.now();
+    const isPomoStart = idleMode === 'pomodoro';
     const next: ActiveStudyDraft = {
       projectId: currentProject.id,
       projectName: currentProject.name,
       projectEmoji: currentProject.emoji,
       projectColor: currentProject.color,
       mode: idleMode,
-      targetSeconds: Math.max(1, timerPresetMins) * 60,
+      targetSeconds: isPomoStart
+        ? Math.max(1, pomoConfig.focusMins) * 60
+        : Math.max(1, timerPresetMins) * 60,
       firstStartedAtIso: new Date(now).toISOString(),
       accumulatedSeconds: 0,
       runningSinceMs: now,
@@ -392,11 +594,23 @@ export default function StudyTimerTab() {
       syncToCalendar,
       chimeEnabled,
       chimePlayed: false,
+      ...(isPomoStart
+        ? {
+            pomo: {
+              phase: 'focus' as PomodoroPhase,
+              currentRound: 1,
+              completedRounds: 0,
+              unloggedRounds: 0,
+              bankedFocusSeconds: 0,
+              config: { ...pomoConfig },
+            },
+          }
+        : {}),
     };
     setNowMs(now);
     setDraft(next);
     saveActiveStudyDraftLocal(next);
-  }, [currentProject, idleMode, timerPresetMins, notes, syncToCalendar, chimeEnabled, showToast]);
+  }, [currentProject, idleMode, pomoConfig, timerPresetMins, notes, syncToCalendar, chimeEnabled, showToast]);
 
   const handlePause = useCallback(() => {
     if (!draft || !draft.runningSinceMs) return;
@@ -446,12 +660,22 @@ export default function StudyTimerTab() {
   const handleFinishAndLog = async () => {
     if (!draft || savingSession) return;
     const now = Date.now();
-    const finalElapsed = Math.max(1, computeDraftElapsedSeconds(draft, now));
+    const finalElapsed = computeDraftTotalFocusSeconds(draft, now);
     const finalPaused = computeDraftPausedSeconds(draft, now);
 
-    if (finalElapsed < 15) {
+    // If every Pomodoro focus round was already auto-logged and 0s left unlogged, just close the sitting cleanly
+    if (draft.mode === 'pomodoro' && draft.pomo && finalElapsed < 1) {
+      setDraft(null);
+      saveActiveStudyDraftLocal(null);
+      setNotes('');
+      showToast('success', 'Pomodoro session ended (all completed rounds were already logged).');
+      return;
+    }
+
+    const safeFinalElapsed = Math.max(1, finalElapsed);
+    if (safeFinalElapsed < 15) {
       const ok = window.confirm(
-        `Only ${finalElapsed}s elapsed. Log this short session to ${draft.projectName} anyway?`
+        `Only ${safeFinalElapsed}s of focus elapsed. Log this short session to ${draft.projectName} anyway?`
       );
       if (!ok) return;
     }
@@ -459,9 +683,18 @@ export default function StudyTimerTab() {
     setSavingSession(true);
     try {
       const endIso = new Date(now).toISOString();
-      const startIso = new Date(now - Math.max(60, finalElapsed) * 1000).toISOString();
+      const startIso = new Date(now - Math.max(60, safeFinalElapsed) * 1000).toISOString();
       const targetProj = projectById.get(draft.projectId);
       const targetCal = targetProj?.calendar_name || 'School';
+
+      let finalNotes = notes.trim();
+      if (draft.mode === 'pomodoro' && draft.pomo) {
+        const currentFocusActive =
+          draft.pomo.phase === 'focus' && computeDraftElapsedSeconds(draft, now) >= 30 ? 1 : 0;
+        const roundsLogged = Math.max(1, draft.pomo.unloggedRounds + currentFocusActive);
+        const tag = `Pomodoro · ${roundsLogged} round${roundsLogged === 1 ? '' : 's'} (${draft.pomo.config.focusMins}/${draft.pomo.config.shortBreakMins})`;
+        finalNotes = finalNotes ? `${finalNotes} · ${tag}` : tag;
+      }
 
       const res = await fetch('/api/school/study-timer', {
         method: 'POST',
@@ -470,12 +703,17 @@ export default function StudyTimerTab() {
           action: 'log_session',
           project_id: draft.projectId,
           mode: draft.mode,
-          duration_seconds: finalElapsed,
+          duration_seconds: safeFinalElapsed,
           paused_seconds: finalPaused,
-          target_seconds: draft.mode === 'timer' ? draft.targetSeconds : null,
+          target_seconds:
+            draft.mode === 'timer'
+              ? draft.targetSeconds
+              : draft.mode === 'pomodoro' && draft.pomo
+              ? draft.pomo.config.focusMins * 60
+              : null,
           started_at: startIso,
           ended_at: endIso,
-          notes: notes.trim(),
+          notes: finalNotes,
           sync_to_calendar: syncToCalendar,
           calendar_name: targetCal,
         }),
@@ -491,8 +729,8 @@ export default function StudyTimerTab() {
       saveActiveStudyDraftLocal(null);
       setNotes('');
 
-      const loggedStr = formatTotalDuration(finalElapsed, true);
-      const totalStr = formatTotalDuration(data.runningTotalSeconds || finalElapsed, true);
+      const loggedStr = formatTotalDuration(safeFinalElapsed, true);
+      const totalStr = formatTotalDuration(data.runningTotalSeconds || safeFinalElapsed, true);
       if (syncToCalendar && data.calendarSynced) {
         showToast(
           'success',
@@ -980,6 +1218,19 @@ export default function StudyTimerTab() {
                 <Hourglass className="h-3.5 w-3.5" />
                 <span>Timer</span>
               </button>
+              <button
+                type="button"
+                disabled={isActive}
+                onClick={() => setIdleMode('pomodoro')}
+                className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold transition ${
+                  currentMode === 'pomodoro'
+                    ? 'bg-zinc-800 text-white shadow-sm'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                } ${isActive ? 'cursor-not-allowed opacity-70' : 'cursor-pointer'}`}
+              >
+                <Coffee className="h-3.5 w-3.5 text-rose-400" />
+                <span>Pomodoro</span>
+              </button>
             </div>
 
             <div className="flex items-center gap-2">
@@ -1053,6 +1304,75 @@ export default function StudyTimerTab() {
             )}
           </div>
 
+          {/* Pomodoro Phase Badge & Cycle Progress Dots */}
+          {isPomodoro && (
+            <div className="relative z-10 flex flex-wrap items-center justify-center gap-3 -mt-3">
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
+                  isPomoBreak
+                    ? pomoPhase === 'long_break'
+                      ? 'bg-sky-500/15 border-sky-500/40 text-sky-200'
+                      : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                    : 'bg-rose-500/12 border-rose-500/35 text-rose-200'
+                }`}
+              >
+                {isPomoBreak ? (
+                  pomoPhase === 'long_break' ? (
+                    <>🌿 Long Break</>
+                  ) : (
+                    <>☕ Short Break</>
+                  )
+                ) : (
+                  <>
+                    🍅 Focus · Round {activePomo?.currentRound || 1}/
+                    {(activePomo?.config || pomoConfig).roundsBeforeLongBreak}
+                  </>
+                )}
+              </span>
+
+              <div className="flex items-center gap-1.5" title="Pomodoro cycle progress before long break">
+                {Array.from({
+                  length: (activePomo?.config || pomoConfig).roundsBeforeLongBreak,
+                }).map((_, idx) => {
+                  const totalInCycle = (activePomo?.config || pomoConfig).roundsBeforeLongBreak;
+                  const doneInCycle = activePomo
+                    ? activePomo.phase === 'long_break'
+                      ? totalInCycle
+                      : activePomo.completedRounds % totalInCycle
+                    : 0;
+                  const isFilled = idx < doneInCycle;
+                  const isCurrentDot =
+                    activePomo && activePomo.phase === 'focus' && idx === activePomo.currentRound - 1;
+                  return (
+                    <span
+                      key={idx}
+                      className={`h-2.5 w-2.5 rounded-full border transition-all ${
+                        isCurrentDot && isRunning ? 'scale-125 animate-pulse' : ''
+                      }`}
+                      style={{
+                        backgroundColor: isFilled
+                          ? currentProject?.color || '#f43f5e'
+                          : isCurrentDot
+                          ? `${currentProject?.color || '#f43f5e'}55`
+                          : 'transparent',
+                        borderColor:
+                          isFilled || isCurrentDot
+                            ? currentProject?.color || '#f43f5e'
+                            : 'rgba(113,113,122,0.55)',
+                      }}
+                    />
+                  );
+                })}
+              </div>
+
+              {activePomo && elapsedSeconds > 0 && (
+                <span className="text-[11px] font-mono text-zinc-400">
+                  {formatTotalDuration(elapsedSeconds, true)} focus banked
+                </span>
+              )}
+            </div>
+          )}
+
           {/* Radial SVG Focus Ring + Clock */}
           <div className="relative z-10 flex flex-col items-center">
             <div className="relative h-64 w-64 sm:h-72 sm:w-72 flex items-center justify-center">
@@ -1094,17 +1414,38 @@ export default function StudyTimerTab() {
                 </div>
                 <div className="mt-2.5 text-[11px] font-medium uppercase tracking-widest text-zinc-400">
                   {!isActive ? (
-                    currentMode === 'timer' ? 'Countdown Ready' : 'Stopwatch Ready'
+                    isPomodoro
+                      ? `${pomoConfig.focusMins}m Focus · ${pomoConfig.shortBreakMins}m Break`
+                      : currentMode === 'timer'
+                      ? 'Countdown Ready'
+                      : 'Stopwatch Ready'
                   ) : isTimerOvertime ? (
                     <span className="text-amber-300">
-                      Complete · {formatTotalDuration(elapsedSeconds, true)} total
+                      {isPomoBreak
+                        ? 'Break Complete'
+                        : isPomodoro
+                        ? `Round Done · ${formatTotalDuration(phaseElapsedSeconds, true)}`
+                        : `Complete · ${formatTotalDuration(elapsedSeconds, true)} total`}
                     </span>
                   ) : isRunning ? (
-                    <span style={{ color: accentColor }}>● Focusing</span>
+                    <span style={{ color: accentColor }}>
+                      {isPomoBreak
+                        ? pomoPhase === 'long_break'
+                          ? '● Long Break'
+                          : '● Short Break'
+                        : '● Focusing'}
+                    </span>
                   ) : (
-                    <span className="text-zinc-300">Paused</span>
+                    <span className="text-zinc-300">
+                      {isPomoBreak ? 'Break Ready / Paused' : 'Paused'}
+                    </span>
                   )}
                 </div>
+                {isActive && isPomoBreak && (
+                  <div className="mt-1 text-[10px] text-emerald-300/80">
+                    Break time excluded from study total
+                  </div>
+                )}
                 {isActive && pausedSeconds >= 10 && (
                   <div className="mt-1 text-[10px] text-zinc-500 font-mono">
                     {formatTotalDuration(pausedSeconds, true)} paused (excluded)
@@ -1156,6 +1497,154 @@ export default function StudyTimerTab() {
                 </div>
               </div>
             )}
+
+            {/* Pomodoro Presets & Customizable Cycle Settings (when idle in Pomodoro mode) */}
+            {isPomodoro && !isActive && (
+              <div className="mt-3 w-full max-w-md space-y-2.5">
+                <div className="flex flex-wrap items-center justify-center gap-1.5">
+                  {POMODORO_PRESETS.map((preset) => {
+                    const active =
+                      pomoConfig.focusMins === preset.focusMins &&
+                      pomoConfig.shortBreakMins === preset.shortBreakMins &&
+                      pomoConfig.longBreakMins === preset.longBreakMins &&
+                      pomoConfig.roundsBeforeLongBreak === preset.roundsBeforeLongBreak;
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() =>
+                          updatePomoConfig({
+                            focusMins: preset.focusMins,
+                            shortBreakMins: preset.shortBreakMins,
+                            longBreakMins: preset.longBreakMins,
+                            roundsBeforeLongBreak: preset.roundsBeforeLongBreak,
+                          })
+                        }
+                        className={`px-3 py-1 rounded-full text-xs font-semibold border transition cursor-pointer ${
+                          active
+                            ? 'text-white border-transparent'
+                            : 'bg-zinc-900/90 border-zinc-800 text-zinc-400 hover:text-white hover:border-zinc-700'
+                        }`}
+                        style={
+                          active
+                            ? { backgroundColor: `${accentColor}30`, borderColor: `${accentColor}88` }
+                            : undefined
+                        }
+                      >
+                        <span className="font-mono">{preset.label}</span>{' '}
+                        <span className="text-[10px] opacity-75">{preset.sublabel}</span>
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => setPomoSettingsOpen((v) => !v)}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium border transition cursor-pointer ${
+                      pomoSettingsOpen
+                        ? 'bg-zinc-800 border-cyan-500/45 text-cyan-200'
+                        : 'bg-zinc-900/90 border-zinc-800 text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    <SlidersHorizontal className="h-3 w-3" />
+                    <span>Custom</span>
+                  </button>
+                </div>
+
+                {pomoSettingsOpen && (
+                  <div className="p-3.5 rounded-2xl bg-[#0A0A0F] border border-zinc-800/90 space-y-3 text-left">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      <label className="space-y-1">
+                        <span className="text-[10px] text-zinc-400 block">Focus (m)</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={180}
+                          value={pomoConfig.focusMins}
+                          onChange={(e) => {
+                            const v = parseInt(e.target.value, 10);
+                            if (Number.isFinite(v) && v >= 1 && v <= 180) updatePomoConfig({ focusMins: v });
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-800 text-xs font-mono text-white text-center"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-[10px] text-zinc-400 block">Short Break</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={60}
+                          value={pomoConfig.shortBreakMins}
+                          onChange={(e) => {
+                            const v = parseInt(e.target.value, 10);
+                            if (Number.isFinite(v) && v >= 1 && v <= 60) updatePomoConfig({ shortBreakMins: v });
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-800 text-xs font-mono text-white text-center"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-[10px] text-zinc-400 block">Long Break</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={90}
+                          value={pomoConfig.longBreakMins}
+                          onChange={(e) => {
+                            const v = parseInt(e.target.value, 10);
+                            if (Number.isFinite(v) && v >= 1 && v <= 90) updatePomoConfig({ longBreakMins: v });
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-800 text-xs font-mono text-white text-center"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-[10px] text-zinc-400 block">Rounds</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={8}
+                          value={pomoConfig.roundsBeforeLongBreak}
+                          onChange={(e) => {
+                            const v = parseInt(e.target.value, 10);
+                            if (Number.isFinite(v) && v >= 1 && v <= 8) {
+                              updatePomoConfig({ roundsBeforeLongBreak: v });
+                            }
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-800 text-xs font-mono text-white text-center"
+                        />
+                      </label>
+                    </div>
+                    <div className="flex flex-wrap gap-x-4 gap-y-1.5 text-[11px] text-zinc-300 pt-1 border-t border-zinc-800/70">
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={pomoConfig.autoStartBreaks}
+                          onChange={(e) => updatePomoConfig({ autoStartBreaks: e.target.checked })}
+                          className="accent-cyan-500 h-3 w-3"
+                        />
+                        <span>Auto-start breaks</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={pomoConfig.autoStartFocus}
+                          onChange={(e) => updatePomoConfig({ autoStartFocus: e.target.checked })}
+                          className="accent-cyan-500 h-3 w-3"
+                        />
+                        <span>Auto-start next focus</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={pomoConfig.autoLogEachRound}
+                          onChange={(e) => updatePomoConfig({ autoLogEachRound: e.target.checked })}
+                          className="accent-emerald-500 h-3 w-3"
+                        />
+                        <span>Auto-log each round separately</span>
+                      </label>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Action Buttons */}
@@ -1172,7 +1661,14 @@ export default function StudyTimerTab() {
                 }}
               >
                 <Play className="h-4 w-4 fill-current" />
-                <span>Start {currentMode === 'timer' ? `${timerPresetMins}m Timer` : 'Stopwatch'}</span>
+                <span>
+                  Start{' '}
+                  {isPomodoro
+                    ? `Pomodoro (${pomoConfig.focusMins}/${pomoConfig.shortBreakMins})`
+                    : currentMode === 'timer'
+                    ? `${timerPresetMins}m Timer`
+                    : 'Stopwatch'}
+                </span>
               </button>
             ) : (
               <>
@@ -1180,7 +1676,7 @@ export default function StudyTimerTab() {
                   <button
                     type="button"
                     onClick={handlePause}
-                    className="flex items-center gap-2 px-6 py-3 rounded-2xl text-sm font-semibold bg-zinc-800 hover:bg-zinc-700 text-white border border-zinc-700 transition cursor-pointer"
+                    className="flex items-center gap-2 px-5 py-3 rounded-2xl text-sm font-semibold bg-zinc-800 hover:bg-zinc-700 text-white border border-zinc-700 transition cursor-pointer"
                   >
                     <Pause className="h-4 w-4" />
                     <span>Pause</span>
@@ -1189,11 +1685,45 @@ export default function StudyTimerTab() {
                   <button
                     type="button"
                     onClick={handleResume}
-                    className="flex items-center gap-2 px-6 py-3 rounded-2xl text-sm font-semibold text-white transition hover:brightness-110 cursor-pointer"
+                    className="flex items-center gap-2 px-5 py-3 rounded-2xl text-sm font-semibold text-white transition hover:brightness-110 cursor-pointer"
                     style={{ backgroundColor: accentColor }}
                   >
                     <Play className="h-4 w-4 fill-current" />
-                    <span>Resume</span>
+                    <span>{phaseElapsedSeconds === 0 && isPomodoro ? (isPomoBreak ? 'Start Break' : 'Start Focus') : 'Resume'}</span>
+                  </button>
+                )}
+
+                {isPomodoro && draft && activePomo && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      unlockWorkoutAudio();
+                      playSetCompleteTick();
+                      void advancePomodoroPhase(draft, true, Date.now(), false);
+                    }}
+                    className={`flex items-center gap-1.5 px-4 py-3 rounded-2xl text-xs font-bold border transition cursor-pointer ${
+                      isTimerOvertime
+                        ? 'bg-amber-500/20 hover:bg-amber-500/30 border-amber-400/60 text-amber-200 animate-pulse'
+                        : isPomoBreak
+                        ? 'bg-zinc-900 hover:bg-zinc-800 border-zinc-700 text-cyan-200'
+                        : 'bg-emerald-500/12 hover:bg-emerald-500/22 border-emerald-500/35 text-emerald-200'
+                    }`}
+                  >
+                    {isPomoBreak ? (
+                      <>
+                        <SkipForward className="h-3.5 w-3.5" />
+                        <span>{isTimerOvertime ? 'Start Next Focus' : 'Skip Break'}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Coffee className="h-3.5 w-3.5" />
+                        <span>
+                          {(activePomo.completedRounds + 1) % activePomo.config.roundsBeforeLongBreak === 0
+                            ? `${activePomo.config.longBreakMins}m Long Break`
+                            : `${activePomo.config.shortBreakMins}m Break`}
+                        </span>
+                      </>
+                    )}
                   </button>
                 )}
 
@@ -1201,10 +1731,16 @@ export default function StudyTimerTab() {
                   type="button"
                   onClick={handleFinishAndLog}
                   disabled={savingSession}
-                  className="flex items-center gap-2 px-6 py-3 rounded-2xl text-sm font-bold bg-gradient-to-r from-emerald-500 to-cyan-500 hover:from-emerald-400 hover:to-cyan-400 text-white shadow-lg shadow-emerald-950/50 transition disabled:opacity-50 cursor-pointer"
+                  className="flex items-center gap-2 px-5 py-3 rounded-2xl text-sm font-bold bg-gradient-to-r from-emerald-500 to-cyan-500 hover:from-emerald-400 hover:to-cyan-400 text-white shadow-lg shadow-emerald-950/50 transition disabled:opacity-50 cursor-pointer"
                 >
                   <Square className="h-3.5 w-3.5 fill-current" />
-                  <span>{savingSession ? 'Logging & Syncing...' : 'Finish & Log'}</span>
+                  <span>
+                    {savingSession
+                      ? 'Logging & Syncing...'
+                      : isPomodoro && elapsedSeconds < 1
+                      ? 'End Session'
+                      : 'Finish & Log'}
+                  </span>
                 </button>
 
                 <button
@@ -1691,8 +2227,14 @@ export default function StudyTimerTab() {
                             </option>
                           ))}
                         </select>
-                        <span className="text-[10px] uppercase font-mono px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-400">
-                          {s.mode}
+                        <span
+                          className={`text-[10px] uppercase font-mono px-1.5 py-0.5 rounded border ${
+                            s.mode === 'pomodoro'
+                              ? 'bg-rose-500/12 border-rose-500/30 text-rose-300'
+                              : 'bg-zinc-900 border-zinc-800 text-zinc-400'
+                          }`}
+                        >
+                          {s.mode === 'pomodoro' ? '🍅 pomodoro' : s.mode}
                         </span>
                         <span className="text-[11px] text-zinc-400">
                           {formatShortDateEt(s.ended_at)} · {formatShortTimeEt(s.started_at)} – {formatShortTimeEt(s.ended_at)}

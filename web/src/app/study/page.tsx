@@ -22,7 +22,7 @@ export default function StudyTimerPage() {
                 </span>
               </h1>
               <p className="text-xs text-zinc-400">
-                Stopwatch &amp; countdown sessions · Subject totals · Retroactive School Google Calendar blocks
+                Stopwatch, countdown &amp; Pomodoro cycles · Subject totals · Retroactive School Google Calendar blocks
               </p>
             </div>
           </div>

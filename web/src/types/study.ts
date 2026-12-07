@@ -1,4 +1,48 @@
-export type StudyTimerMode = 'stopwatch' | 'timer' | 'manual';
+export type StudyTimerMode = 'stopwatch' | 'timer' | 'pomodoro' | 'manual';
+
+export type PomodoroPhase = 'focus' | 'short_break' | 'long_break';
+
+export interface PomodoroConfig {
+  focusMins: number;
+  shortBreakMins: number;
+  longBreakMins: number;
+  roundsBeforeLongBreak: number;
+  autoStartBreaks: boolean;
+  autoStartFocus: boolean;
+  autoLogEachRound: boolean;
+}
+
+export interface ActivePomodoroState {
+  phase: PomodoroPhase;
+  currentRound: number; // 1-based focus round index within cycle
+  completedRounds: number; // total completed focus rounds in this sitting (unlogged + logged)
+  unloggedRounds: number; // completed focus rounds not yet sent to API
+  bankedFocusSeconds: number; // active focus seconds from completed unlogged rounds
+  config: PomodoroConfig;
+}
+
+export const DEFAULT_POMODORO_CONFIG: PomodoroConfig = {
+  focusMins: 25,
+  shortBreakMins: 5,
+  longBreakMins: 15,
+  roundsBeforeLongBreak: 4,
+  autoStartBreaks: false,
+  autoStartFocus: false,
+  autoLogEachRound: false,
+};
+
+export const POMODORO_PRESETS: Array<{
+  label: string;
+  sublabel: string;
+  focusMins: number;
+  shortBreakMins: number;
+  longBreakMins: number;
+  roundsBeforeLongBreak: number;
+}> = [
+  { label: '25 / 5', sublabel: 'Classic', focusMins: 25, shortBreakMins: 5, longBreakMins: 15, roundsBeforeLongBreak: 4 },
+  { label: '50 / 10', sublabel: 'Deep Study', focusMins: 50, shortBreakMins: 10, longBreakMins: 20, roundsBeforeLongBreak: 3 },
+  { label: '90 / 20', sublabel: 'Ultradian', focusMins: 90, shortBreakMins: 20, longBreakMins: 30, roundsBeforeLongBreak: 2 },
+];
 
 export type StudyGoalPeriod = 'total' | 'weekly' | 'daily';
 
@@ -52,10 +96,10 @@ export interface ActiveStudyDraft {
   projectName: string;
   projectEmoji: string;
   projectColor: string;
-  mode: 'stopwatch' | 'timer';
-  targetSeconds: number; // used when mode === 'timer' (default 25 * 60)
+  mode: 'stopwatch' | 'timer' | 'pomodoro';
+  targetSeconds: number; // current phase/countdown target in seconds
   firstStartedAtIso: string; // wall-clock ISO when first started
-  accumulatedSeconds: number; // active seconds banked before current running segment
+  accumulatedSeconds: number; // active seconds banked in CURRENT phase before runningSinceMs
   runningSinceMs: number | null; // epoch ms when currently running, null when paused
   pausedAccumulatedSeconds: number;
   pausedSinceMs: number | null;
@@ -63,6 +107,7 @@ export interface ActiveStudyDraft {
   syncToCalendar: boolean;
   chimeEnabled: boolean;
   chimePlayed: boolean;
+  pomo?: ActivePomodoroState;
 }
 
 export const STUDY_COLOR_PALETTE: Array<{ name: string; hex: string }> = [
