@@ -32,4 +32,18 @@ contextBridge.exposeInMainWorld('kevinDesktop', {
   mirrorMarkdownNote: (opts) => ipcRenderer.invoke('notes:mirror-markdown', opts || {}),
   openLocalPath: (targetPath) => ipcRenderer.invoke('desktop:open-path', targetPath),
   triggerAnkiSync: () => ipcRenderer.invoke('anki:trigger-sync'),
+  openFloatingTimer: (initialState) => ipcRenderer.invoke('study:open-floating-timer', initialState || null),
+  closeFloatingTimer: () => ipcRenderer.invoke('study:close-floating-timer'),
+  syncFloatingTimer: (payload) => ipcRenderer.send('study:sync-floating-timer', payload),
+  onFloatingTimerAction: (callback) => {
+    const handler = (_event, action) => {
+      try {
+        callback(action);
+      } catch {
+        // ignore listener errors
+      }
+    };
+    ipcRenderer.on('study:floating-action', handler);
+    return () => ipcRenderer.removeListener('study:floating-action', handler);
+  },
 });

@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { app, BrowserWindow, ipcMain, Menu, nativeImage, shell, Tray } from 'electron';
+import { app, BrowserWindow, ipcMain, Menu, nativeImage, screen, shell, Tray } from 'electron';
 import { fileURLToPath } from 'node:url';
 import {
   BRIDGE_VERSION,
@@ -21,6 +21,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 let mainWindow = null;
+let floatingTimerWindow = null;
+let lastFloatingTimerState = null;
 let tray = null;
 let isQuitting = false;
 
@@ -83,6 +85,12 @@ function refreshTrayMenu() {
       label: 'Open Med School Command Center',
       click: () => {
         showMainWindow('/school');
+      },
+    },
+    {
+      label: 'Float Study Timer on Desktop',
+      click: () => {
+        openFloatingTimerWindow(lastFloatingTimerState);
       },
     },
     {
@@ -186,6 +194,74 @@ function showMainWindow(route = '/school') {
   mainWindow?.focus();
 }
 
+function openFloatingTimerWindow(initialState = null) {
+  if (initialState) lastFloatingTimerState = initialState;
+
+  if (floatingTimerWindow && !floatingTimerWindow.isDestroyed()) {
+    floatingTimerWindow.show();
+    floatingTimerWindow.focus();
+    if (lastFloatingTimerState) {
+      floatingTimerWindow.webContents.send('study:floating-state', lastFloatingTimerState);
+    }
+    return { ok: true };
+  }
+
+  const display = screen.getPrimaryDisplay();
+  const workArea = display?.workArea || { x: 0, y: 0, width: 1280, height: 720 };
+  const width = 338;
+  const height = 132;
+  const x = Math.max(workArea.x + 12, workArea.x + workArea.width - width - 24);
+  const y = Math.max(workArea.y + 12, workArea.y + workArea.height - height - 24);
+
+  floatingTimerWindow = new BrowserWindow({
+    width,
+    height,
+    x,
+    y,
+    frame: false,
+    resizable: false,
+    maximizable: false,
+    minimizable: false,
+    alwaysOnTop: true,
+    skipTaskbar: false,
+    backgroundColor: '#0b0c12',
+    icon: getAppIconPath(),
+    title: 'Study Timer · Kevin-OS',
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'floating-timer-preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  floatingTimerWindow.setAlwaysOnTop(true, 'screen-saver');
+  floatingTimerWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+
+  floatingTimerWindow.once('ready-to-show', () => {
+    floatingTimerWindow?.show();
+    if (lastFloatingTimerState) {
+      floatingTimerWindow?.webContents.send('study:floating-state', lastFloatingTimerState);
+    }
+  });
+
+  floatingTimerWindow.on('closed', () => {
+    floatingTimerWindow = null;
+  });
+
+  void floatingTimerWindow.loadFile(path.join(__dirname, 'floating-timer.html'));
+  return { ok: true };
+}
+
+function closeFloatingTimerWindow() {
+  if (floatingTimerWindow && !floatingTimerWindow.isDestroyed()) {
+    floatingTimerWindow.close();
+  }
+  floatingTimerWindow = null;
+  return { ok: true };
+}
+
 function registerIpcHandlers() {
   ipcMain.handle('desktop:get-status', async () => {
     const sso = await elentraPuller.checkSsoStatus();
@@ -232,6 +308,37 @@ function registerIpcHandlers() {
     await ankiWorker.runSyncCycle(true);
     return { ok: true };
   });
+
+  ipcMain.handle('study:open-floating-timer', async (_e, initialState) => {
+    return openFloatingTimerWindow(initialState || null);
+  });
+
+  ipcMain.handle('study:close-floating-timer', async () => {
+    return closeFloatingTimerWindow();
+  });
+
+  ipcMain.on('study:sync-floating-timer', (_e, payload) => {
+    if (!payload) return;
+    lastFloatingTimerState = payload;
+    if (floatingTimerWindow && !floatingTimerWindow.isDestroyed()) {
+      floatingTimerWindow.webContents.send('study:floating-state', payload);
+    }
+  });
+
+  ipcMain.on('study:floating-action', (_e, action) => {
+    if (!action) return;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('study:floating-action', action);
+    }
+  });
+
+  ipcMain.on('study:floating-close', () => {
+    closeFloatingTimerWindow();
+  });
+
+  ipcMain.on('study:floating-focus-main', () => {
+    showMainWindow('/school?tab=study');
+  });
 }
 
 // Single instance lock so clicking Desktop shortcut restores tray window cleanly
@@ -275,6 +382,7 @@ if (!gotLock) {
 
   app.on('before-quit', () => {
     isQuitting = true;
+    closeFloatingTimerWindow();
     ankiWorker.stop();
     folderWatcher.stop();
     void flushSchulichSessionCookies();

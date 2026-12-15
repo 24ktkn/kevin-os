@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Study Timer · Kevin-OS</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #0b0c12;
+      color: #f4f4f8;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+      user-select: none;
+    }
+    .shell {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      height: 100%;
+      padding: 10px 12px 10px;
+      border: 1px solid rgba(255, 255, 255, 0.13);
+      background: radial-gradient(120% 90% at 50% 0%, var(--accent-glow, rgba(6,182,212,0.2)), #0b0c12 72%);
+      -webkit-app-region: drag;
+    }
+    .no-drag {
+      -webkit-app-region: no-drag;
+    }
+    .prog-track {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 3px;
+      background: rgba(255,255,255,0.08);
+    }
+    .prog-fill {
+      height: 100%;
+      width: var(--prog, 0%);
+      background: var(--accent, #06b6d4);
+      transition: width 0.35s linear;
+    }
+    .top-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .subject {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      font-size: 12px;
+      font-weight: 700;
+      color: #fff;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--accent, #06b6d4);
+      flex-shrink: 0;
+    }
+    .dot.pulse {
+      animation: pulse 1.5s ease-in-out infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.8); }
+    }
+    .subject-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 170px;
+    }
+    .win-btns {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .mini-btn {
+      width: 22px;
+      height: 22px;
+      border-radius: 7px;
+      border: 1px solid rgba(255,255,255,0.1);
+      background: rgba(255,255,255,0.05);
+      color: #a1a1aa;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .mini-btn:hover { background: rgba(255,255,255,0.14); color: #fff; }
+    .mid-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .clock {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 36px;
+      line-height: 1;
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      font-variant-numeric: tabular-nums;
+      color: #fff;
+    }
+    .clock.overtime { color: #fcd34d; }
+    .clock.break { color: #6ee7b7; }
+    .meta {
+      text-align: right;
+      font-size: 10.5px;
+      color: #a1a1aa;
+      line-height: 1.3;
+      max-width: 148px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .meta strong { color: #e4e4e7; font-weight: 600; }
+    .pomo-dots {
+      display: flex;
+      justify-content: flex-end;
+      gap: 4px;
+      margin-top: 3px;
+    }
+    .pomo-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      border: 1px solid rgba(255,255,255,0.25);
+    }
+    .pomo-dot.done { background: #f43f5e; border-color: #fb7185; }
+    .pomo-dot.current { background: rgba(244,63,94,0.4); border-color: #fda4af; }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn {
+      flex: 1;
+      height: 30px;
+      border-radius: 8px;
+      border: 1px solid rgba(255,255,255,0.12);
+      background: rgba(255,255,255,0.06);
+      color: #f4f4f5;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      padding: 0 7px;
+    }
+    .btn:hover { background: rgba(255,255,255,0.14); }
+    .btn-primary {
+      background: var(--accent, #06b6d4);
+      border-color: transparent;
+      color: #05070b;
+    }
+    .btn-primary:hover { filter: brightness(1.1); background: var(--accent, #06b6d4); }
+    .btn-log {
+      background: rgba(16,185,129,0.18);
+      border-color: rgba(16,185,129,0.45);
+      color: #a7f3d0;
+    }
+    .btn-log:hover { background: rgba(16,185,129,0.3); }
+    .toast {
+      font-size: 10px;
+      color: #6ee7b7;
+      background: rgba(16,185,129,0.14);
+      border: 1px solid rgba(16,185,129,0.35);
+      border-radius: 6px;
+      padding: 2px 6px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  </style>
+</head>
+<body>
+  <div id="root" class="shell"></div>
+  <script>
+    const root = document.getElementById('root');
+    const bridge = window.floatingTimerBridge;
+
+    function esc(s) {
+      return String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    let currentState = {
+      active: false,
+      isRunning: false,
+      mode: 'idle',
+      label: 'Study Timer',
+      sublabel: 'Ready · Pomodoro 25/5',
+      emoji: '🍅',
+      accentColor: '#06b6d4',
+      displayClock: '25:00',
+      progress: 0,
+      isPomo: false,
+      isPomoBreak: false,
+      isTimerDone: false,
+    };
+
+    function render(st) {
+      currentState = st || currentState;
+      const accent = currentState.accentColor || '#06b6d4';
+      root.style.setProperty('--accent', accent);
+      root.style.setProperty('--accent-glow', accent + '30');
+      root.style.setProperty('--prog', Math.round((currentState.progress || 0) * 100) + '%');
+
+      const toastHtml = currentState.statusToast
+        ? '<div class="toast">' + esc(currentState.statusToast) + '</div>'
+        : '';
+
+      if (!currentState.active) {
+        root.innerHTML =
+          '<div class="prog-track"><div class="prog-fill"></div></div>' +
+          '<div class="top-row">' +
+            '<div class="subject">' +
+              '<span class="dot"></span>' +
+              '<span>' + esc(currentState.defaultProjectEmoji || currentState.emoji || '🍅') + '</span>' +
+              '<span class="subject-name">' + esc(currentState.defaultProjectName || currentState.label || 'Study Timer') + '</span>' +
+            '</div>' +
+            '<div class="win-btns no-drag">' +
+              '<button class="mini-btn" data-act="focus_main" title="Open Kevin-OS">↗</button>' +
+              '<button class="mini-btn" data-act="close" title="Close floating timer">×</button>' +
+            '</div>' +
+          '</div>' +
+          toastHtml +
+          '<div class="mid-row">' +
+            '<div class="clock">' + esc(currentState.displayClock || '25:00') + '</div>' +
+            '<div class="meta"><strong>Idle</strong><br/>Drag bar anywhere</div>' +
+          '</div>' +
+          '<div class="controls no-drag">' +
+            '<button class="btn btn-primary" data-act="start_25">🍅 25/5</button>' +
+            '<button class="btn" data-act="start_50">🔥 50/10</button>' +
+            '<button class="btn" data-act="start_sw">⏱ Stopwatch</button>' +
+          '</div>';
+        return;
+      }
+
+      let dotsHtml = '';
+      if (currentState.isPomo && currentState.pomoTotalRounds) {
+        const dots = [];
+        for (let i = 0; i < currentState.pomoTotalRounds; i++) {
+          const cls =
+            i < (currentState.pomoCompletedInCycle || 0)
+              ? 'pomo-dot done'
+              : !currentState.isPomoBreak && i === (currentState.pomoRound || 1) - 1
+              ? 'pomo-dot current'
+              : 'pomo-dot';
+          dots.push('<span class="' + cls + '"></span>');
+        }
+        dotsHtml = '<div class="pomo-dots">' + dots.join('') + '</div>';
+      }
+
+      const clockCls = currentState.isTimerDone
+        ? 'clock overtime'
+        : currentState.isPomoBreak
+        ? 'clock break'
+        : 'clock';
+
+      root.innerHTML =
+        '<div class="prog-track"><div class="prog-fill"></div></div>' +
+        '<div class="top-row">' +
+          '<div class="subject">' +
+            '<span class="dot ' + (currentState.isRunning ? 'pulse' : '') + '"></span>' +
+            '<span>' + esc(currentState.emoji || '📚') + '</span>' +
+            '<span class="subject-name">' + esc(currentState.label) + '</span>' +
+          '</div>' +
+          '<div class="win-btns no-drag">' +
+            '<button class="mini-btn" data-act="focus_main" title="Open Kevin-OS">↗</button>' +
+            '<button class="mini-btn" data-act="close" title="Close floating timer">×</button>' +
+          '</div>' +
+        '</div>' +
+        toastHtml +
+        '<div class="mid-row">' +
+          '<div class="' + clockCls + '">' + esc(currentState.displayClock) + '</div>' +
+          '<div class="meta">' +
+            '<strong>' + esc(currentState.sublabel) + '</strong>' +
+            dotsHtml +
+          '</div>' +
+        '</div>' +
+        '<div class="controls no-drag">' +
+          '<button class="btn btn-primary" data-act="toggle_pause">' +
+            (currentState.isRunning ? '⏸ Pause' : '▶ Resume') +
+          '</button>' +
+          (currentState.isPomo
+            ? '<button class="btn" data-act="advance_pomo">' +
+                (currentState.isPomoBreak ? '🍅 Focus' : '☕ Break') +
+              '</button>'
+            : '') +
+          '<button class="btn btn-log" data-act="finish_log" title="Finish & Log to Google Calendar">✓ Log</button>' +
+        '</div>';
+    }
+
+    root.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-act]');
+      if (!btn || !bridge) return;
+      const act = btn.getAttribute('data-act');
+      if (act === 'close') return bridge.close();
+      if (act === 'focus_main') return bridge.focusMain();
+      if (act === 'toggle_pause') return bridge.sendAction({ type: 'toggle_pause' });
+      if (act === 'advance_pomo') return bridge.sendAction({ type: 'advance_pomo' });
+      if (act === 'finish_log') return bridge.sendAction({ type: 'finish_log' });
+      if (act === 'start_25')
+        return bridge.sendAction({ type: 'quick_start', mode: 'pomodoro', focusMins: 25, shortBreakMins: 5 });
+      if (act === 'start_50')
+        return bridge.sendAction({ type: 'quick_start', mode: 'pomodoro', focusMins: 50, shortBreakMins: 10 });
+      if (act === 'start_sw')
+        return bridge.sendAction({ type: 'quick_start', mode: 'stopwatch' });
+    });
+
+    if (bridge && bridge.onState) {
+      bridge.onState((payload) => render(payload));
+    }
+    render(currentState);
+  </script>
+</body>
+</html>

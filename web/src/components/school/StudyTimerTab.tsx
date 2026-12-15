@@ -16,6 +16,7 @@ import {
   Hourglass,
   Pause,
   Pencil,
+  PictureInPicture2,
   Play,
   Plus,
   RotateCcw,
@@ -31,6 +32,7 @@ import {
 } from 'lucide-react';
 import {
   ACTIVE_STUDY_EVENT,
+  STUDY_SESSION_LOGGED_EVENT,
   computeDraftElapsedSeconds,
   computeDraftPausedSeconds,
   computeDraftTotalFocusSeconds,
@@ -42,7 +44,9 @@ import {
   loadPomodoroConfigLocal,
   saveActiveStudyDraftLocal,
   savePomodoroConfigLocal,
+  saveStudyProjectsCacheLocal,
 } from '@/lib/study-timer-client';
+import { openFloatingDesktopTimer, setFloatingPipProjects } from '@/lib/floating-timer-pip';
 import { getTodayDateStr } from '@/lib/date-utils';
 import { playRestCompleteChime, playSetCompleteTick, unlockWorkoutAudio } from '@/lib/workout-audio';
 import {
@@ -202,6 +206,8 @@ export default function StudyTimerTab() {
       }
       if (Array.isArray(data.projects)) {
         setProjects(data.projects);
+        saveStudyProjectsCacheLocal(data.projects);
+        setFloatingPipProjects(data.projects);
         setSelectedProjectId((prev) => {
           if (prev && data.projects!.some((p) => p.id === prev && !p.is_archived)) return prev;
           const firstActive = data.projects!.find((p) => !p.is_archived) || data.projects![0];
@@ -256,13 +262,24 @@ export default function StudyTimerTab() {
     const onExternalSync = () => {
       setDraft(loadActiveStudyDraftLocal());
     };
+    const onExternalSessionLogged = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail && typeof detail === 'object') {
+        applyServerPayload(detail);
+      } else {
+        void loadData();
+      }
+      setDraft(loadActiveStudyDraftLocal());
+    };
     window.addEventListener(ACTIVE_STUDY_EVENT, onExternalSync);
     window.addEventListener('storage', onExternalSync);
+    window.addEventListener(STUDY_SESSION_LOGGED_EVENT, onExternalSessionLogged);
     return () => {
       window.removeEventListener(ACTIVE_STUDY_EVENT, onExternalSync);
       window.removeEventListener('storage', onExternalSync);
+      window.removeEventListener(STUDY_SESSION_LOGGED_EVENT, onExternalSessionLogged);
     };
-  }, [loadData]);
+  }, [loadData, applyServerPayload]);
 
   const updatePomoConfig = useCallback((patch: Partial<PomodoroConfig>) => {
     setPomoConfig((prev) => {
@@ -1234,6 +1251,32 @@ export default function StudyTimerTab() {
             </div>
 
             <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await openFloatingDesktopTimer({
+                    projects: activeProjects,
+                    selectedProjectId: currentProject?.id,
+                  });
+                  if (res.ok) {
+                    showToast(
+                      'success',
+                      res.mode === 'electron'
+                        ? 'Pinned native Always-On-Top timer onto your Windows desktop!'
+                        : res.mode === 'document-pip'
+                        ? 'Popped out Always-On-Top Desktop timer! Drag it anywhere on your screen.'
+                        : 'Popped out Picture-in-Picture timer!'
+                    );
+                  } else if (res.error) {
+                    showToast('warn', res.error);
+                  }
+                }}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/35 text-xs font-semibold text-indigo-200 transition cursor-pointer"
+                title="Pop out a floating Always-On-Top timer outside Kevin-OS onto your desktop"
+              >
+                <PictureInPicture2 className="h-3.5 w-3.5" />
+                <span>Float on Desktop</span>
+              </button>
               <button
                 type="button"
                 onClick={() => {

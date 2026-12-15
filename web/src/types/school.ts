@@ -485,7 +485,44 @@ export interface DesktopBridgeApi {
   mirrorMarkdownNote: (opts: { relativePath: string; content: string }) => Promise<{ ok: boolean; fullPath?: string; error?: string }>;
   openLocalPath: (targetPath: string) => Promise<{ ok: boolean }>;
   triggerAnkiSync: () => Promise<{ ok: boolean }>;
+  openFloatingTimer?: (initialState?: FloatingTimerSyncPayload) => Promise<{ ok: boolean; error?: string }>;
+  closeFloatingTimer?: () => Promise<{ ok: boolean }>;
+  syncFloatingTimer?: (payload: FloatingTimerSyncPayload) => void;
+  onFloatingTimerAction?: (callback: (action: FloatingTimerAction) => void) => () => void;
 }
+
+export interface FloatingTimerSyncPayload {
+  active: boolean;
+  isRunning: boolean;
+  mode: 'stopwatch' | 'timer' | 'pomodoro' | 'idle';
+  label: string;
+  sublabel: string;
+  emoji: string;
+  accentColor: string;
+  displayClock: string;
+  progress: number;
+  isPomo: boolean;
+  isPomoBreak: boolean;
+  isTimerDone: boolean;
+  pomoRound?: number;
+  pomoTotalRounds?: number;
+  pomoCompletedInCycle?: number;
+  defaultProjectName?: string;
+  defaultProjectEmoji?: string;
+  statusToast?: string | null;
+}
+
+export type FloatingTimerAction =
+  | { type: 'toggle_pause' }
+  | { type: 'advance_pomo' }
+  | { type: 'finish_log' }
+  | {
+      type: 'quick_start';
+      mode: 'pomodoro' | 'stopwatch';
+      focusMins?: number;
+      shortBreakMins?: number;
+    }
+  | { type: 'focus_main' };
 
 declare global {
   interface Window {
