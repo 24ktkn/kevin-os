@@ -1024,15 +1024,18 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
         })
         .eq('id', session.id);
 
+      const embeddedImageCount = (markdown.match(/^!\[[^\]]*\]\(https?:\/\/[^\s)]+\)$/gm) || []).length;
+
       return NextResponse.json({
         success: true,
         gdocSynced,
         gdocError: gdocError || undefined,
         tabUrl,
         redHighlightCount: uniqueRed.length,
+        embeddedImageCount,
         redHighlights: uniqueRed,
         message: gdocSynced
-          ? `Saved & synced directly to Master Google Doc (${uniqueRed.length} red highlight${uniqueRed.length === 1 ? '' : 's'})!`
+          ? `Saved & synced directly to Master Google Doc (${uniqueRed.length} red highlight${uniqueRed.length === 1 ? '' : 's'}${embeddedImageCount > 0 ? ` · ${embeddedImageCount} embedded image${embeddedImageCount === 1 ? '' : 's'}` : ''})!`
           : `Saved to Kevin-OS & Clerkship Vault (${uniqueRed.length} red highlights)${gdocError ? ` · Google Doc warning: ${gdocError}` : ''}.`,
       });
     }

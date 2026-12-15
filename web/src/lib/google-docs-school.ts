@@ -678,9 +678,11 @@ function buildFormattedInsertRequests(params: {
     text: string;
     heading?: 'HEADING_1' | 'HEADING_2' | 'HEADING_3' | 'NORMAL_TEXT';
     isBullet?: boolean;
+    isImagePlaceholder?: boolean;
   }
 
   const lineMetas: LineMeta[] = [];
+  const inlineImages: Array<{ index: number; uri: string; alt: string }> = [];
   const styleSpans: Array<{
     start: number;
     end: number;
@@ -694,6 +696,28 @@ function buildFormattedInsertRequests(params: {
     const trimmedRight = rawLine.trimEnd();
     if (!trimmedRight.trim()) {
       fullText += '\n';
+      continue;
+    }
+
+    // Markdown embedded image line: ![Caption](https://...) -> native Google Docs insertInlineImage!
+    const imgMatch = trimmedRight.trim().match(/^!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)$/);
+    if (imgMatch && imgMatch[2].length <= 1900) {
+      const lineStart = offsetDelta + fullText.length;
+      fullText += '\n';
+      const lineEnd = offsetDelta + fullText.length;
+      lineMetas.push({
+        start: lineStart,
+        end: lineEnd,
+        text: '',
+        heading: 'NORMAL_TEXT',
+        isBullet: false,
+        isImagePlaceholder: true,
+      });
+      inlineImages.push({
+        index: lineStart,
+        uri: imgMatch[2],
+        alt: imgMatch[1].trim() || 'Image',
+      });
       continue;
     }
 
@@ -736,9 +760,9 @@ function buildFormattedInsertRequests(params: {
     }
   }
 
-  if (!fullText.trim()) {
+  if (!fullText.trim() && inlineImages.length === 0) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return { requests: [] as any[], insertedChars: 0 };
+    return { requests: [] as any[], imageRequests: [] as any[], insertedChars: 0 };
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -931,7 +955,99 @@ function buildFormattedInsertRequests(params: {
     }
   }
 
-  return { requests, insertedChars: fullText.length };
+  // Insert inline images in DESCENDING index order so earlier image indices never shift!
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const imageRequests: any[] = [...inlineImages]
+    .sort((a, b) => b.index - a.index)
+    .map((img) => ({
+      insertInlineImage: {
+        location: { index: img.index, tabId },
+        uri: img.uri,
+        objectSize: {
+          width: { magnitude: 440, unit: 'PT' },
+        },
+      },
+    }));
+
+  return { requests, imageRequests, insertedChars: fullText.length + inlineImages.length };
+}
+
+/**
+ * Executes text/formatting requests + inline images in one batchUpdate, falling back gracefully
+ * to saving text + inserting each valid image one-by-one if a single external image URI fails!
+ */
+async function executeBatchWithResilientImages(params: {
+  docs: docs_v1.Docs;
+  documentId: string;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  textRequests: any[];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  imageRequests: any[];
+}) {
+  const { docs, documentId, textRequests, imageRequests } = params;
+  if (imageRequests.length === 0) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await (docs.documents.batchUpdate as any)({
+      documentId,
+      requestBody: { requests: textRequests },
+    });
+    return;
+  }
+
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await (docs.documents.batchUpdate as any)({
+      documentId,
+      requestBody: { requests: [...textRequests, ...imageRequests] },
+    });
+  } catch {
+    // Fallback: guarantee text/notes ALWAYS save, then embed each valid image individually (descending order!)
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await (docs.documents.batchUpdate as any)({
+      documentId,
+      requestBody: { requests: textRequests },
+    });
+    for (const imgReq of imageRequests) {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        await (docs.documents.batchUpdate as any)({
+          documentId,
+          requestBody: { requests: [imgReq] },
+        });
+      } catch {
+        // Skip unreachable external image URL without failing the user's note sync
+      }
+    }
+  }
+}
+
+/**
+ * Mirrors a temporary 30-min Google Docs contentUri (from an image pasted directly in Google Docs UI)
+ * into Kevin's permanent Supabase `school-slides` bucket so it never expires in Kevin-OS or on re-save!
+ */
+async function mirrorTemporaryGdocImageToStorage(contentUri: string): Promise<string> {
+  const sb = supabaseAdmin || supabase;
+  if (!sb || !contentUri) return contentUri;
+  try {
+    const imgRes = await fetch(contentUri);
+    if (!imgRes.ok) return contentUri;
+    const ct = (imgRes.headers.get('content-type') || 'image/png').toLowerCase();
+    const ext = ct.includes('jpeg') || ct.includes('jpg') ? 'jpg' : ct.includes('gif') ? 'gif' : 'png';
+    const mime = ext === 'jpg' ? 'image/jpeg' : ext === 'gif' ? 'image/gif' : 'image/png';
+    const buf = Buffer.from(await imgRes.arrayBuffer());
+    if (buf.length === 0 || buf.length > 12 * 1024 * 1024) return contentUri;
+    const rand = Math.random().toString(36).slice(2, 8);
+    const storagePath = `note-images/gdoc-mirror/${Date.now()}-${rand}.${ext}`;
+    const { error } = await sb.storage.from('school-slides').upload(storagePath, buf, {
+      contentType: mime,
+      upsert: true,
+    });
+    if (error) return contentUri;
+    const { data: pub } = sb.storage.from('school-slides').getPublicUrl(storagePath);
+    return pub?.publicUrl || contentUri;
+  } catch {
+    return contentUri;
+  }
 }
 
 /**
@@ -1229,7 +1345,7 @@ export async function appendFormattedMarkdownToTab(params: {
     refreshJumpIndex = true,
   } = params;
   const baseIndex = await getTabEndIndex(docs, documentId, tabId);
-  const { requests, insertedChars } = buildFormattedInsertRequests({
+  const { requests, imageRequests, insertedChars } = buildFormattedInsertRequests({
     tabId,
     insertIndex: baseIndex,
     markdown,
@@ -1237,14 +1353,15 @@ export async function appendFormattedMarkdownToTab(params: {
     startH1OnNewPage,
   });
 
-  if (requests.length === 0) {
+  if (requests.length === 0 && imageRequests.length === 0) {
     return { tabUrl: buildGoogleDocTabUrl(documentId, tabId), insertedChars: 0 };
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  await (docs.documents.batchUpdate as any)({
+  await executeBatchWithResilientImages({
+    docs,
     documentId,
-    requestBody: { requests },
+    textRequests: requests,
+    imageRequests,
   });
 
   let headingId = '';
@@ -1311,6 +1428,8 @@ export async function readSessionSectionFromTab(params: {
   });
   const tab = findTabRecursive(res?.data?.tabs || [], tabId);
   const content = tab?.documentTab?.body?.content || [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const inlineObjects: Record<string, any> = tab?.documentTab?.inlineObjects || {};
   const targetNorm = normalizeTitleForSectionMatch(sessionTitle);
 
   let secStart = -1;
@@ -1331,8 +1450,29 @@ export async function readSessionSectionFromTab(params: {
     let richLine = '';
     let redBuf = '';
     let hasRed = false;
+    const paraImages: Array<{ alt: string; uri: string; isTemporary: boolean }> = [];
 
     for (const pel of elements) {
+      if (pel?.inlineObjectElement?.inlineObjectId) {
+        const objId = String(pel.inlineObjectElement.inlineObjectId);
+        const emb = inlineObjects[objId]?.inlineObjectProperties?.embeddedObject;
+        const imgProps = emb?.imageProperties;
+        const permUri = String(imgProps?.sourceUri || '').trim();
+        const tempUri = String(imgProps?.contentUri || '').trim();
+        if (permUri || tempUri) {
+          const alt =
+            String(emb?.title || emb?.description || 'Note Image')
+              .replace(/[\[\]()\r\n]+/g, ' ')
+              .trim() || 'Note Image';
+          paraImages.push({
+            alt,
+            uri: permUri || tempUri,
+            isTemporary: !permUri && Boolean(tempUri),
+          });
+        }
+        continue;
+      }
+
       const run = pel?.textRun;
       if (!run?.content) continue;
       const rawChunk = String(run.content).replace(/\n$/, '');
@@ -1379,21 +1519,29 @@ export async function readSessionSectionFromTab(params: {
     }
 
     if (secStart !== -1) {
-      if (!trimmedPlain) {
+      if (!trimmedPlain && paraImages.length === 0) {
         bodyLines.push('');
         continue;
       }
-      const prefix =
-        namedStyle === 'HEADING_2'
-          ? '## '
-          : namedStyle === 'HEADING_3'
-          ? '### '
-          : isBullet
-          ? '- '
-          : '';
-      bodyLines.push(`${prefix}${richLine.trim()}`);
-      if (hasRed && redBuf.trim().length >= 3) {
-        redHighlights.push(redBuf.trim().length >= trimmedPlain.length * 0.65 ? trimmedPlain : redBuf.trim());
+      if (trimmedPlain) {
+        const prefix =
+          namedStyle === 'HEADING_2'
+            ? '## '
+            : namedStyle === 'HEADING_3'
+            ? '### '
+            : isBullet
+            ? '- '
+            : '';
+        bodyLines.push(`${prefix}${richLine.trim()}`);
+        if (hasRed && redBuf.trim().length >= 3) {
+          redHighlights.push(redBuf.trim().length >= trimmedPlain.length * 0.65 ? trimmedPlain : redBuf.trim());
+        }
+      }
+      for (const img of paraImages) {
+        const finalUri = img.isTemporary
+          ? await mirrorTemporaryGdocImageToStorage(img.uri)
+          : img.uri;
+        bodyLines.push(`![${img.alt}](${finalUri})`);
       }
     }
   }
@@ -1437,8 +1585,12 @@ export async function upsertSessionSectionInTab(params: {
   });
 
   if (existing.found && existing.endIndex > existing.startIndex) {
-    // Delete old section range first, then insert updated section at exact same index!
-    const { requests: insertReqs, insertedChars } = buildFormattedInsertRequests({
+    // Delete old section range first, then insert updated section (+ inline images!) at exact same index!
+    const {
+      requests: insertReqs,
+      imageRequests,
+      insertedChars,
+    } = buildFormattedInsertRequests({
       tabId,
       insertIndex: existing.startIndex,
       markdown: fullSectionMarkdown,
@@ -1460,10 +1612,11 @@ export async function upsertSessionSectionInTab(params: {
       ...insertReqs,
     ];
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await (docs.documents.batchUpdate as any)({
+    await executeBatchWithResilientImages({
+      docs,
       documentId,
-      requestBody: { requests: batchRequests },
+      textRequests: batchRequests,
+      imageRequests,
     });
 
     let headingId = existing.headingId || '';

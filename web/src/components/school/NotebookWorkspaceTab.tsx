@@ -16,6 +16,7 @@ import {
   Filter,
   Heading2,
   Highlighter,
+  Image as ImageIcon,
   Italic,
   Laptop,
   List,
@@ -114,11 +115,14 @@ function renderHighlightedSnippet(text: string, query: string): React.ReactNode 
 }
 
 /**
- * Renders Kevin's Google Doc notes with live <red>...</red> red-text styling AND clickable [Slide N] jump chips!
+ * Renders Kevin's Google Doc notes with live <red>...</red> red-text styling,
+ * clickable [Slide N] jump chips, AND inline embedded photos / screenshots / slide pages!
  */
 function renderAnnotatedNotesPreview(
   md: string,
-  onClickSlideRef: (slideNum: number) => void
+  onClickSlideRef: (slideNum: number) => void,
+  onZoomImage?: (img: { url: string; alt: string }) => void,
+  onRemoveImageLine?: (rawLine: string) => void
 ): React.ReactNode {
   const lines = String(md || '').replace(/\r\n/g, '\n').split('\n');
 
@@ -191,6 +195,59 @@ function renderAnnotatedNotesPreview(
       {lines.map((line, i) => {
         const trimmed = line.trim();
         if (!trimmed) return <div key={i} className="h-2" />;
+
+        // Embedded image line: ![Caption](https://...)
+        const imgMatch = trimmed.match(/^!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)$/);
+        if (imgMatch) {
+          const alt = imgMatch[1].trim() || 'Embedded Image';
+          const url = imgMatch[2];
+          return (
+            <div
+              key={i}
+              className="my-2.5 rounded-xl bg-[#13141F] border border-zinc-800/90 overflow-hidden shadow-md group"
+            >
+              <div className="px-3 py-1.5 bg-[#171826] border-b border-zinc-800/80 flex items-center justify-between gap-2 text-[10px]">
+                <span className="text-cyan-300 font-semibold truncate flex items-center gap-1.5">
+                  <ImageIcon className="h-3 w-3 shrink-0" />
+                  <span className="truncate">{alt}</span>
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {onZoomImage && (
+                    <button
+                      type="button"
+                      onClick={() => onZoomImage({ url, alt })}
+                      className="text-zinc-400 hover:text-white cursor-pointer"
+                      title="Expand full-size"
+                    >
+                      Zoom
+                    </button>
+                  )}
+                  {onRemoveImageLine && (
+                    <button
+                      type="button"
+                      onClick={() => onRemoveImageLine(trimmed)}
+                      className="text-rose-400/80 hover:text-rose-200 cursor-pointer"
+                      title="Remove this image from note"
+                    >
+                      × Remove
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="bg-white/95 p-1 flex justify-center">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={url}
+                  alt={alt}
+                  onClick={() => onZoomImage?.({ url, alt })}
+                  className="max-h-[420px] w-auto max-w-full rounded object-contain cursor-zoom-in"
+                  loading="lazy"
+                />
+              </div>
+            </div>
+          );
+        }
+
         if (trimmed.startsWith('### ')) {
           return (
             <h4 key={i} className="text-xs font-bold text-indigo-200 pt-2">
@@ -316,6 +373,12 @@ export default function NotebookWorkspaceTab({
   const [uploadingFile, setUploadingFile] = useState(false);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const slideRefs = useRef<Record<number, HTMLDivElement | null>>({});
+
+  // Embedded Note Image states (Screenshot Paste Ctrl+V, Photo Upload, Drag-Drop & Insert Slide!)
+  const [uploadingNoteImage, setUploadingNoteImage] = useState(false);
+  const [draggingNoteImage, setDraggingNoteImage] = useState(false);
+  const [zoomedNoteImage, setZoomedNoteImage] = useState<{ url: string; alt: string } | null>(null);
+  const noteImageInputRef = useRef<HTMLInputElement | null>(null);
 
   // Restore saved layout preferences
   useEffect(() => {
@@ -731,7 +794,9 @@ export default function NotebookWorkspaceTab({
         setJumpFilter('');
         setTimeout(() => jumpInputRef.current?.focus(), 40);
       } else if (e.key === 'Escape') {
-        if (addModalOpen) {
+        if (zoomedNoteImage) {
+          setZoomedNoteImage(null);
+        } else if (addModalOpen) {
           setAddModalOpen(false);
         } else if (tagPopoverOpen) {
           setTagPopoverOpen(false);
@@ -744,7 +809,7 @@ export default function NotebookWorkspaceTab({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [handleSaveNotes, wrapEditorSelection, fullScreenFocus, jumpModalOpen, addModalOpen, tagPopoverOpen]);
+  }, [handleSaveNotes, wrapEditorSelection, fullScreenFocus, jumpModalOpen, addModalOpen, tagPopoverOpen, zoomedNoteImage]);
 
   // Flat ordered session list for active semester (powers Prev/Next & Ctrl+G Quick Jumper!)
   const flatSemesterSessions = useMemo(
@@ -1066,6 +1131,124 @@ export default function NotebookWorkspaceTab({
     return matches ? matches.length : 0;
   }, [notesMarkdown]);
 
+  const embeddedNoteImages = useMemo(() => {
+    const out: Array<{ alt: string; url: string; rawLine: string }> = [];
+    for (const rawLine of notesMarkdown.replace(/\r\n/g, '\n').split('\n')) {
+      const t = rawLine.trim();
+      const m = t.match(/^!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)$/);
+      if (m) out.push({ alt: m[1].trim() || 'Image', url: m[2], rawLine: t });
+    }
+    return out;
+  }, [notesMarkdown]);
+
+  // Convert WebP/other clipboard formats to PNG so Google Docs insertInlineImage accepts 100% of photos/screenshots!
+  const normalizeImageForGoogleDocs = async (file: File): Promise<File> => {
+    const t = (file.type || '').toLowerCase();
+    if (t === 'image/png' || t === 'image/jpeg' || t === 'image/jpg' || t === 'image/gif') {
+      return file;
+    }
+    try {
+      const bitmap = await createImageBitmap(file);
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return file;
+      ctx.drawImage(bitmap, 0, 0);
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/png')
+      );
+      if (!blob) return file;
+      const base = (file.name || 'screenshot').replace(/\.[a-zA-Z0-9]+$/, '');
+      return new File([blob], `${base}.png`, { type: 'image/png' });
+    } catch {
+      return file;
+    }
+  };
+
+  const handleUploadAndInsertNoteImage = async (file: File, labelOverride?: string) => {
+    if (!selectedSession || uploadingNoteImage) return;
+    setUploadingNoteImage(true);
+    setWorkspaceError(null);
+    try {
+      const normalized = await normalizeImageForGoogleDocs(file);
+      const fd = new FormData();
+      fd.append('file', normalized);
+      fd.append('sessionId', selectedSession.id);
+      fd.append(
+        'label',
+        labelOverride ||
+          (file.name && file.name !== 'image.png'
+            ? file.name.replace(/\.[a-zA-Z0-9]+$/, '')
+            : `Screenshot (${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })})`)
+      );
+      const res = await fetch('/api/school/workspace/upload-image', { method: 'POST', body: fd });
+      const data = await res.json();
+      if (!data.success || !data.imageUrl) {
+        throw new Error(data.error || 'Could not upload image.');
+      }
+      insertAtCursor(`\n![${data.label || 'Screenshot'}](${data.imageUrl})\n`);
+      setWorkspaceStatus(
+        `🖼️ Embedded "${data.label || 'Screenshot'}" into notes — press Save → GDoc (Ctrl+S) to insert it into your Master Google Doc!`
+      );
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : 'Image upload failed.');
+    } finally {
+      setUploadingNoteImage(false);
+      if (noteImageInputRef.current) noteImageInputRef.current.value = '';
+    }
+  };
+
+  const handleInsertSlidePageIntoNotes = (sl: SlideAsset) => {
+    if (!sl.imageUrl) return;
+    const deckLabel = (activeMaterial?.file_name || selectedSession?.title || 'Deck')
+      .replace(/\.[a-zA-Z0-9]+$/, '')
+      .replace(/[\[\]()\r\n]+/g, ' ')
+      .trim()
+      .slice(0, 42);
+    const caption = `Slide ${sl.slideNumber} — ${deckLabel}`;
+    insertAtCursor(`\n![${caption}](${sl.imageUrl})\n`);
+    setWorkspaceStatus(
+      `🖼️ Inserted Slide ${sl.slideNumber} into your notes — press Save → GDoc (Ctrl+S) to embed it directly into your Master Google Doc!`
+    );
+  };
+
+  const handleRemoveImageFromNotes = (rawLineToRemove: string) => {
+    setNotesMarkdown((prev) => {
+      const lines = prev.replace(/\r\n/g, '\n').split('\n');
+      const idx = lines.findIndex((l) => l.trim() === rawLineToRemove.trim());
+      if (idx === -1) return prev;
+      lines.splice(idx, 1);
+      return lines.join('\n').replace(/\n{3,}/g, '\n\n');
+    });
+  };
+
+  const handleNoteTextareaPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (const item of Array.from(items)) {
+      if (item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) {
+          e.preventDefault();
+          void handleUploadAndInsertNoteImage(file);
+          return;
+        }
+      }
+    }
+  };
+
+  const handleNoteDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDraggingNoteImage(false);
+    const files = Array.from(e.dataTransfer?.files || []).filter((f) =>
+      f.type.startsWith('image/')
+    );
+    if (files.length > 0) {
+      void handleUploadAndInsertNoteImage(files[0]);
+    }
+  };
+
   const hasUnsavedChanges = notesMarkdown !== savedMarkdownSnapshot;
 
   const jumpToSlideNumber = (slideNum: number) => {
@@ -1349,6 +1532,30 @@ export default function NotebookWorkspaceTab({
           >
             <List className="h-3.5 w-3.5" />
           </button>
+          <input
+            ref={noteImageInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void handleUploadAndInsertNoteImage(f);
+            }}
+          />
+          <button
+            type="button"
+            disabled={uploadingNoteImage || !selectedSession}
+            onClick={() => noteImageInputRef.current?.click()}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-cyan-500/12 hover:bg-cyan-500/24 border border-cyan-500/35 text-[11px] font-semibold text-cyan-200 disabled:opacity-40 cursor-pointer"
+            title="Insert a photo or screenshot (also supports Ctrl+V paste or drag-and-drop directly into notes!)"
+          >
+            {uploadingNoteImage ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <ImageIcon className="h-3 w-3" />
+            )}
+            <span>{uploadingNoteImage ? 'Uploading...' : 'Image'}</span>
+          </button>
           <div className="h-4 w-px bg-zinc-800 mx-0.5" />
           <button
             type="button"
@@ -1387,8 +1594,29 @@ export default function NotebookWorkspaceTab({
         </div>
       </div>
 
-      {/* Editor / Preview Body */}
-      <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+      {/* Editor / Preview Body (supports Ctrl+V screenshot paste & drag-and-drop photos!) */}
+      <div
+        className={`flex-1 min-h-0 flex flex-col overflow-hidden relative ${
+          draggingNoteImage ? 'ring-2 ring-inset ring-cyan-400 bg-cyan-500/10' : ''
+        }`}
+        onDragOver={(e) => {
+          if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+            e.preventDefault();
+            setDraggingNoteImage(true);
+          }
+        }}
+        onDragLeave={() => setDraggingNoteImage(false)}
+        onDrop={handleNoteDrop}
+      >
+        {draggingNoteImage && (
+          <div className="absolute inset-0 z-20 bg-[#0B0C14]/85 backdrop-blur-xs flex flex-col items-center justify-center gap-2 pointer-events-none">
+            <ImageIcon className="h-8 w-8 text-cyan-400" />
+            <span className="text-sm font-bold text-cyan-200">
+              Drop screenshot or photo to embed in notes &amp; Master Google Doc
+            </span>
+          </div>
+        )}
+
         {loadingNotes ? (
           <div className="flex-1 flex items-center justify-center text-xs text-zinc-500 gap-2">
             <Loader2 className="h-4 w-4 animate-spin text-cyan-400" />
@@ -1397,7 +1625,12 @@ export default function NotebookWorkspaceTab({
         ) : editorView === 'preview' ? (
           <div className="flex-1 overflow-y-auto p-5">
             {notesMarkdown.trim() ? (
-              renderAnnotatedNotesPreview(notesMarkdown, jumpToSlideNumber)
+              renderAnnotatedNotesPreview(
+                notesMarkdown,
+                jumpToSlideNumber,
+                setZoomedNoteImage,
+                handleRemoveImageFromNotes
+              )
             ) : (
               <div className="h-full flex flex-col items-center justify-center text-center text-xs text-zinc-500 space-y-2">
                 <p>No notes for this lecture yet.</p>
@@ -1413,25 +1646,82 @@ export default function NotebookWorkspaceTab({
               ref={textareaRef}
               value={notesMarkdown}
               onChange={(e) => setNotesMarkdown(e.target.value)}
-              placeholder="Annotate your notes here... Tip: select text (or place cursor on a line) and press Ctrl+Shift+R to mark RED (Actually Discussed in Class)!"
+              onPaste={handleNoteTextareaPaste}
+              placeholder="Annotate here... Paste any screenshot (Ctrl+V), drop a photo, click 'Insert Slide' on the right, or press Ctrl+Shift+R to mark RED!"
               className="w-full h-full resize-none bg-[#0B0C12] p-4 text-xs font-mono text-zinc-100 leading-relaxed focus:outline-none"
             />
             <div className="overflow-y-auto p-4 bg-[#0F1017]">
               {notesMarkdown.trim() ? (
-                renderAnnotatedNotesPreview(notesMarkdown, jumpToSlideNumber)
+                renderAnnotatedNotesPreview(
+                  notesMarkdown,
+                  jumpToSlideNumber,
+                  setZoomedNoteImage,
+                  handleRemoveImageFromNotes
+                )
               ) : (
-                <span className="text-xs text-zinc-500">Live preview appears here...</span>
+                <span className="text-xs text-zinc-500">Live preview (with embedded images &amp; red highlights) appears here...</span>
               )}
             </div>
           </div>
         ) : (
-          <textarea
-            ref={textareaRef}
-            value={notesMarkdown}
-            onChange={(e) => setNotesMarkdown(e.target.value)}
-            placeholder="Start typing or click Pre-Write to pull slide-aligned notes from your Master Google Doc...\n\nShortcuts:\n• Ctrl+Shift+R — Mark selected text or current line RED (Discussed in Class)\n• Ctrl+S — Save & sync straight to your Master Google Doc tab\n• Ctrl+G — Jump to any lecture/assignment in this week or semester\n• Click 'Cite Slide N' on any slide beside you to link directly to it!"
-            className="flex-1 w-full resize-none bg-[#0B0C12] p-5 text-sm font-sans text-zinc-100 leading-relaxed focus:outline-none"
-          />
+          <>
+            <textarea
+              ref={textareaRef}
+              value={notesMarkdown}
+              onChange={(e) => setNotesMarkdown(e.target.value)}
+              onPaste={handleNoteTextareaPaste}
+              placeholder="Start typing or click Pre-Write to pull slide-aligned notes from your Master Google Doc...\n\nShortcuts:\n• Ctrl+V — Paste any screenshot directly into your notes & Master Google Doc!\n• Click 'Insert Slide' on any slide page on the right to embed that slide image\n• Ctrl+Shift+R — Mark selected text or current line RED (Discussed in Class)\n• Ctrl+S — Save & sync text, RED highlights & embedded images straight to your Master Google Doc!"
+              className="flex-1 w-full resize-none bg-[#0B0C12] p-5 text-sm font-sans text-zinc-100 leading-relaxed focus:outline-none"
+            />
+
+            {/* Live Visual Thumbnail Strip of Embedded Images in Edit Mode */}
+            {embeddedNoteImages.length > 0 && (
+              <div className="border-t border-zinc-800/80 bg-[#12131E] px-3 py-2 space-y-1.5 shrink-0">
+                <div className="flex items-center justify-between text-[10px]">
+                  <span className="font-semibold text-cyan-300 flex items-center gap-1.5">
+                    <ImageIcon className="h-3 w-3" />
+                    <span>
+                      {embeddedNoteImages.length} Embedded Image{embeddedNoteImages.length === 1 ? '' : 's'} (syncs into Master Google Doc on Save)
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setEditorView('split')}
+                    className="text-zinc-400 hover:text-cyan-200 underline cursor-pointer"
+                  >
+                    View inline (Split)
+                  </button>
+                </div>
+                <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
+                  {embeddedNoteImages.map((img, idx) => (
+                    <div
+                      key={`${img.url}-${idx}`}
+                      className="relative shrink-0 rounded-lg border border-zinc-700/80 bg-[#0A0A0F] overflow-hidden group w-28"
+                    >
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={img.url}
+                        alt={img.alt}
+                        onClick={() => setZoomedNoteImage({ url: img.url, alt: img.alt })}
+                        className="h-16 w-full object-cover bg-white cursor-zoom-in"
+                      />
+                      <div className="px-1.5 py-0.5 text-[9px] text-zinc-300 truncate bg-[#151624]">
+                        {img.alt}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveImageFromNotes(img.rawLine)}
+                        className="absolute top-1 right-1 h-4 w-4 rounded-full bg-black/75 hover:bg-rose-600 text-white text-[10px] flex items-center justify-center opacity-80 group-hover:opacity-100 cursor-pointer"
+                        title="Remove image from note"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>
@@ -1679,15 +1969,28 @@ export default function NotebookWorkspaceTab({
                     <span className="text-[11px] font-mono font-bold text-cyan-300">
                       Slide {sl.slideNumber} / {slides.length}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => insertAtCursor(` [Slide ${sl.slideNumber}] `)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[10px] font-semibold text-cyan-200 cursor-pointer"
-                      title={`Insert [Slide ${sl.slideNumber}] citation into your notes`}
-                    >
-                      <Pin className="h-2.5 w-2.5" />
-                      <span>Cite [Slide {sl.slideNumber}]</span>
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      {sl.imageUrl && (
+                        <button
+                          type="button"
+                          onClick={() => handleInsertSlidePageIntoNotes(sl)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/35 border border-indigo-400/45 text-[10px] font-semibold text-indigo-100 cursor-pointer"
+                          title={`Insert Slide ${sl.slideNumber} image directly into your notes & Master Google Doc`}
+                        >
+                          <ImageIcon className="h-2.5 w-2.5" />
+                          <span>Insert Slide</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => insertAtCursor(` [Slide ${sl.slideNumber}] `)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[10px] font-semibold text-cyan-200 cursor-pointer"
+                        title={`Insert [Slide ${sl.slideNumber}] citation into your notes`}
+                      >
+                        <Pin className="h-2.5 w-2.5" />
+                        <span>Cite [Slide {sl.slideNumber}]</span>
+                      </button>
+                    </div>
                   </div>
 
                   {sl.imageUrl && (
@@ -2865,6 +3168,32 @@ export default function NotebookWorkspaceTab({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Full-Size Embedded Note Image Lightbox */}
+      {zoomedNoteImage && (
+        <div
+          className="fixed inset-0 z-[90] bg-black/85 backdrop-blur-sm flex flex-col items-center justify-center p-4 sm:p-8 gap-3"
+          onClick={() => setZoomedNoteImage(null)}
+        >
+          <div className="flex items-center justify-between w-full max-w-5xl text-xs text-zinc-200">
+            <span className="font-semibold truncate">{zoomedNoteImage.alt}</span>
+            <button
+              type="button"
+              onClick={() => setZoomedNoteImage(null)}
+              className="px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-700 hover:bg-zinc-800 text-white cursor-pointer"
+            >
+              Close (Esc)
+            </button>
+          </div>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={zoomedNoteImage.url}
+            alt={zoomedNoteImage.alt}
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[82vh] max-w-[92vw] rounded-xl bg-white shadow-2xl object-contain"
+          />
         </div>
       )}
     </div>
