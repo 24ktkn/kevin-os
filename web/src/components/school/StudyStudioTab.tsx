@@ -98,6 +98,7 @@ interface GeneratedFlashcard {
 }
 
 interface StudyStudioTabProps {
+  headerCompact?: boolean;
   onOpenInWorkspace?: (sessionId: string) => void;
   onOpenAnkiInbox?: () => void;
   onOpenQbank?: () => void;
@@ -241,6 +242,7 @@ function renderSimpleMarkdown(md: string): React.ReactNode {
 }
 
 export default function StudyStudioTab({
+  headerCompact = false,
   onOpenInWorkspace,
   onOpenAnkiInbox,
   onOpenQbank,
@@ -679,7 +681,11 @@ export default function StudyStudioTab({
         {/* LEFT PANE: Checkbox Source Picker (Unlimited Sources across Blocks/Weeks!) */}
         <div
           className={`xl:col-span-3 rounded-2xl bg-[#101017] border border-zinc-800/90 overflow-hidden flex flex-col ${
-            fullScreenStudio ? 'h-full min-h-0' : 'max-h-[80vh]'
+            fullScreenStudio
+              ? 'h-full min-h-0'
+              : headerCompact
+              ? 'h-[calc(100vh-88px)] min-h-[600px]'
+              : 'h-[calc(100vh-158px)] min-h-[560px]'
           }`}
         >
           <div className="p-3.5 border-b border-zinc-800/80 space-y-2.5">
@@ -946,7 +952,11 @@ export default function StudyStudioTab({
         {/* CENTER PANE: Strict Sources-Only Grounded Chat (NotebookLM Core!) */}
         <div
           className={`xl:col-span-5 rounded-2xl bg-[#101017] border border-zinc-800/90 flex flex-col overflow-hidden ${
-            fullScreenStudio ? 'h-full min-h-0' : 'h-[80vh]'
+            fullScreenStudio
+              ? 'h-full min-h-0'
+              : headerCompact
+              ? 'h-[calc(100vh-88px)] min-h-[600px]'
+              : 'h-[calc(100vh-158px)] min-h-[560px]'
           }`}
         >
           <div className="px-4 py-3 border-b border-zinc-800/80 flex flex-wrap items-center justify-between gap-2 bg-[#13131D]">
@@ -1133,7 +1143,11 @@ export default function StudyStudioTab({
         {/* RIGHT PANE: Studio Generators (Summary Guide, .pptx Slides, Q-Bank Quiz, Anki Cards, NLM Bundle) */}
         <div
           className={`xl:col-span-4 rounded-2xl bg-[#101017] border border-zinc-800/90 flex flex-col overflow-hidden ${
-            fullScreenStudio ? 'h-full min-h-0' : 'h-[80vh]'
+            fullScreenStudio
+              ? 'h-full min-h-0'
+              : headerCompact
+              ? 'h-[calc(100vh-88px)] min-h-[600px]'
+              : 'h-[calc(100vh-158px)] min-h-[560px]'
           }`}
         >
           <div className="p-3.5 border-b border-zinc-800/80 bg-[#13131D] space-y-2.5">

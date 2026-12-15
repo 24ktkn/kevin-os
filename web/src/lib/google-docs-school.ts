@@ -212,48 +212,34 @@ interface HeadingPalette {
 }
 
 /**
- * Category-coded chapter heading banner palette for Kevin's Master Google Doc.
- * All foreground red channels stay strictly < 0.45 so they NEVER trigger isRedRgbColor().
+ * Status-coded chapter heading banner palette for Kevin's Master Google Doc:
+ * - Complete (🟢 / [COMPLETE]) -> Emerald Green banner highlight!
+ * - Incomplete / In Progress (🔴 / [INCOMPLETE]) -> Rose-Red banner highlight!
+ * (Safe because HEADING_1 paragraphs and Page 1 Jump Index are never scanned for body Discussed-in-Class red notes.)
  */
 function getHeadingPaletteForTitle(title: string): HeadingPalette {
-  const t = title.trim();
-  if (t.startsWith('*')) {
-    // Online Module -> Deep Indigo
-    return {
-      text: { red: 0.12, green: 0.23, blue: 0.54 },
-      border: { red: 0.31, green: 0.27, blue: 0.9 },
-      bg: { red: 0.93, green: 0.95, blue: 1.0 },
-    };
-  }
-  if (t.startsWith('+')) {
-    // In-Class Lecture -> Deep Teal / Cyan
-    return {
-      text: { red: 0.08, green: 0.37, blue: 0.46 },
-      border: { red: 0.03, green: 0.57, blue: 0.7 },
-      bg: { red: 0.92, green: 0.99, blue: 1.0 },
-    };
-  }
-  if (t.startsWith('=')) {
-    // DSSG -> Deep Emerald
+  const parsed = parseOneNoteCompletionFromHeading(title);
+  if (parsed.isCompleted === true) {
+    // Complete -> Green highlight
     return {
       text: { red: 0.02, green: 0.37, blue: 0.27 },
       border: { red: 0.06, green: 0.72, blue: 0.51 },
-      bg: { red: 0.92, green: 0.99, blue: 0.96 },
+      bg: { red: 0.86, green: 0.99, blue: 0.91 },
     };
   }
-  if (t.startsWith('^')) {
-    // ISGL -> Deep Violet
+  if (parsed.isCompleted === false) {
+    // Incomplete / In Progress -> Red highlight
     return {
-      text: { red: 0.3, green: 0.11, blue: 0.58 },
-      border: { red: 0.49, green: 0.23, blue: 0.93 },
-      bg: { red: 0.96, green: 0.95, blue: 1.0 },
+      text: { red: 0.6, green: 0.11, blue: 0.11 },
+      border: { red: 0.94, green: 0.27, blue: 0.27 },
+      bg: { red: 1.0, green: 0.89, blue: 0.89 },
     };
   }
-  // Default / Block Overview -> Deep Slate
+  // Default / Block Overview -> Deep Indigo/Slate
   return {
-    text: { red: 0.12, green: 0.16, blue: 0.23 },
-    border: { red: 0.28, green: 0.33, blue: 0.41 },
-    bg: { red: 0.95, green: 0.96, blue: 0.98 },
+    text: { red: 0.12, green: 0.23, blue: 0.54 },
+    border: { red: 0.31, green: 0.27, blue: 0.9 },
+    bg: { red: 0.94, green: 0.96, blue: 1.0 },
   };
 }
 
@@ -545,12 +531,10 @@ export async function initializeSemesterMasterDoc(params: {
     try {
       const legendMd = [
         `# ${docTitle}`,
-        `Managed with Kevin-OS · Copy notes right beside slides in OneNote.`,
-        `- **Online Modules:** \`**Title\` (incomplete) → \`*Title\` (completed) · Black text = all high-yield`,
-        `- **In-Class Lectures:** \`++Title\` (incomplete) → \`+Title\` (completed)`,
-        `- **DSSG / Case of the Week:** \`==Title\` (incomplete) → \`=Title\` (completed)`,
-        `- **ISGL:** \`^^Title\` (incomplete) → \`^Title\` (completed)`,
-        `- **RED TEXT / RED HIGHLIGHT = Actually Discussed in Class / Group (High Importance):** Mark anything explicitly discussed in class/DSSG/ISGL in red. Kevin-OS detects red spans automatically for high-priority Anki cards, Clerkship Vault boosting, and NotebookLM export.`,
+        `Managed directly inside Kevin-OS Split-Screen Workspace & Master Google Doc.`,
+        `- **Status Banners:** 🟢 **[COMPLETE]** (Green header highlight) vs 🔴 **[INCOMPLETE]** (Red header highlight) — synced automatically with Kevin-OS!`,
+        `- **Category Labels:** 💻 Module · 🎓 Lecture · 👥 DSSG · 🔬 ISGL · 🦴 Anatomy · 🩺 Clinical · 📋 Assignment · 📝 Exam / Review · 📖 Reading`,
+        `- **RED TEXT INSIDE NOTES = Actually Discussed in Class / Small Group (Priority #1):** Highlight key takeaways discussed in class in red (or press Ctrl+Shift+R in Kevin-OS). Kevin-OS detects red note spans automatically for high-priority Anki cards, Clerkship Vault boosting, and Study Studio.`,
       ].join('\n');
       const endIdx = await getTabEndIndex(docs, documentId, firstBlock.tabId);
       if (endIdx <= 2) {
@@ -1046,15 +1030,26 @@ export async function refreshWeekJumpIndexInTab(params: {
   const hintLine = `${info.headings.length} lecture${info.headings.length === 1 ? '' : 's'} / assignment${info.headings.length === 1 ? '' : 's'} · Click any title below (or use the left Document Outline) to jump straight to its page:`;
 
   let tocText = `${headerLine}\n${hintLine}\n`;
-  const linkSpans: Array<{ start: number; end: number; headingId: string }> = [];
+  const linkSpans: Array<{
+    start: number;
+    end: number;
+    headingId: string;
+    isCompleted: boolean | null;
+  }> = [];
 
   info.headings.forEach((h, idx) => {
     const prefix = `${idx + 1}. `;
     const linkStart = 1 + tocText.length + prefix.length;
     tocText += `${prefix}${h.title}\n`;
     const linkEnd = linkStart + h.title.length;
+    const parsedH = parseOneNoteCompletionFromHeading(h.title);
     if (h.headingId) {
-      linkSpans.push({ start: linkStart, end: linkEnd, headingId: h.headingId });
+      linkSpans.push({
+        start: linkStart,
+        end: linkEnd,
+        headingId: h.headingId,
+        isCompleted: parsedH.isCompleted,
+      });
     }
   });
   tocText += '\n';
@@ -1161,16 +1156,30 @@ export async function refreshWeekJumpIndexInTab(params: {
     },
   });
 
-  // Attach native Google Docs internal heading jump links to every lecture title!
+  // Attach native Google Docs internal heading jump links + Green (Complete) / Red (Incomplete) highlights!
   for (const sp of linkSpans) {
+    const statusHighlight =
+      sp.isCompleted === true
+        ? {
+            backgroundColor: { color: { rgbColor: { red: 0.86, green: 0.99, blue: 0.91 } } },
+            foregroundColor: { color: { rgbColor: { red: 0.02, green: 0.37, blue: 0.27 } } },
+          }
+        : sp.isCompleted === false
+        ? {
+            backgroundColor: { color: { rgbColor: { red: 1.0, green: 0.89, blue: 0.89 } } },
+            foregroundColor: { color: { rgbColor: { red: 0.6, green: 0.11, blue: 0.11 } } },
+          }
+        : null;
+
     requests.push({
       updateTextStyle: {
         range: { startIndex: sp.start, endIndex: sp.end, tabId },
         textStyle: {
           bold: true,
           link: { heading: { id: sp.headingId, tabId } },
+          ...(statusHighlight || {}),
         },
-        fields: 'bold,link',
+        fields: statusHighlight ? 'bold,link,backgroundColor,foregroundColor' : 'bold,link',
       },
     });
   }
@@ -1491,6 +1500,107 @@ export async function upsertSessionSectionInTab(params: {
   return {
     ...appended,
     updatedInPlace: false,
+  };
+}
+
+/**
+ * Updates ONLY a session's H1 heading title & Green (Complete) / Red (Incomplete) banner styling
+ * in-place inside its Week tab (without touching note body or changing its headingId!),
+ * then refreshes the Page 1 Quick Jump Index so the new label/color appears there immediately too!
+ */
+export async function updateSessionHeadingBannerInTab(params: {
+  docs: docs_v1.Docs;
+  documentId: string;
+  tabId: string;
+  sessionTitle: string;
+  newHeadingTitle: string;
+  weekTitle?: string;
+}): Promise<{ updated: boolean; tabUrl: string; headingId?: string }> {
+  const { docs, documentId, tabId, sessionTitle, newHeadingTitle, weekTitle } = params;
+  const info = await readTabHeadings({ docs, documentId, tabId });
+  const targetNorm = normalizeTitleForSectionMatch(sessionTitle);
+  const match = info.headings.find((h) => {
+    const hNorm = normalizeTitleForSectionMatch(h.title);
+    return hNorm && targetNorm && (hNorm === targetNorm || hNorm.includes(targetNorm) || targetNorm.includes(hNorm));
+  });
+
+  if (!match) {
+    return { updated: false, tabUrl: buildGoogleDocTabUrl(documentId, tabId) };
+  }
+
+  const textEnd = Math.max(match.startIndex, match.endIndex - 1);
+  const palette = getHeadingPaletteForTitle(newHeadingTitle);
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const requests: any[] = [];
+  if (textEnd > match.startIndex) {
+    requests.push({
+      deleteContentRange: {
+        range: { startIndex: match.startIndex, endIndex: textEnd, tabId },
+      },
+    });
+  }
+  requests.push({
+    insertText: {
+      location: { index: match.startIndex, tabId },
+      text: newHeadingTitle,
+    },
+  });
+  const newTextEnd = match.startIndex + newHeadingTitle.length;
+  requests.push({
+    updateParagraphStyle: {
+      range: { startIndex: match.startIndex, endIndex: newTextEnd + 1, tabId },
+      paragraphStyle: {
+        namedStyleType: 'HEADING_1',
+        spaceAbove: { magnitude: 6, unit: 'PT' },
+        spaceBelow: { magnitude: 8, unit: 'PT' },
+        borderLeft: {
+          color: { color: { rgbColor: palette.border } },
+          width: { magnitude: 4.5, unit: 'PT' },
+          padding: { magnitude: 8, unit: 'PT' },
+          dashStyle: 'SOLID',
+        },
+        borderBottom: {
+          color: { color: { rgbColor: palette.border } },
+          width: { magnitude: 1.5, unit: 'PT' },
+          padding: { magnitude: 5, unit: 'PT' },
+          dashStyle: 'SOLID',
+        },
+        shading: {
+          backgroundColor: { color: { rgbColor: palette.bg } },
+        },
+      },
+      fields: 'namedStyleType,spaceAbove,spaceBelow,borderLeft,borderBottom,shading',
+    },
+  });
+  requests.push({
+    updateTextStyle: {
+      range: { startIndex: match.startIndex, endIndex: newTextEnd, tabId },
+      textStyle: {
+        bold: true,
+        fontSize: { magnitude: 17, unit: 'PT' },
+        foregroundColor: { color: { rgbColor: palette.text } },
+      },
+      fields: 'bold,fontSize,foregroundColor',
+    },
+  });
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  await (docs.documents.batchUpdate as any)({
+    documentId,
+    requestBody: { requests },
+  });
+
+  try {
+    await refreshWeekJumpIndexInTab({ docs, documentId, tabId, weekTitle });
+  } catch {
+    // non-fatal TOC refresh
+  }
+
+  return {
+    updated: true,
+    headingId: match.headingId || undefined,
+    tabUrl: buildGoogleDocTabUrl(documentId, tabId, match.headingId || undefined),
   };
 }
 

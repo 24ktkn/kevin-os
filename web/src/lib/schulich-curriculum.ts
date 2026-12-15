@@ -348,62 +348,201 @@ export function extractElentraModuleMinutes(summary: string): number | null {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
+export interface SessionCategoryMeta {
+  value:
+    | 'module'
+    | 'lecture'
+    | 'dssg'
+    | 'isgl'
+    | 'anatomy'
+    | 'clinical_skills'
+    | 'assignment'
+    | 'practice'
+    | 'reading'
+    | 'class';
+  label: string;
+  shortLabel: string;
+  icon: string;
+  badgeClass: string;
+}
+
+export const SESSION_CATEGORY_OPTIONS: SessionCategoryMeta[] = [
+  {
+    value: 'module',
+    label: 'Module',
+    shortLabel: 'MOD',
+    icon: '💻',
+    badgeClass: 'bg-indigo-500/20 text-indigo-200 border-indigo-500/40',
+  },
+  {
+    value: 'lecture',
+    label: 'Lecture',
+    shortLabel: 'LEC',
+    icon: '🎓',
+    badgeClass: 'bg-cyan-500/20 text-cyan-200 border-cyan-500/40',
+  },
+  {
+    value: 'dssg',
+    label: 'DSSG',
+    shortLabel: 'DSSG',
+    icon: '👥',
+    badgeClass: 'bg-teal-500/20 text-teal-200 border-teal-500/40',
+  },
+  {
+    value: 'isgl',
+    label: 'ISGL',
+    shortLabel: 'ISGL',
+    icon: '🔬',
+    badgeClass: 'bg-violet-500/20 text-violet-200 border-violet-500/40',
+  },
+  {
+    value: 'anatomy',
+    label: 'Anatomy',
+    shortLabel: 'ANAT',
+    icon: '🦴',
+    badgeClass: 'bg-amber-500/20 text-amber-200 border-amber-500/40',
+  },
+  {
+    value: 'clinical_skills',
+    label: 'Clinical',
+    shortLabel: 'CLIN',
+    icon: '🩺',
+    badgeClass: 'bg-sky-500/20 text-sky-200 border-sky-500/40',
+  },
+  {
+    value: 'assignment',
+    label: 'Assignment',
+    shortLabel: 'ASGN',
+    icon: '📋',
+    badgeClass: 'bg-fuchsia-500/20 text-fuchsia-200 border-fuchsia-500/40',
+  },
+  {
+    value: 'practice',
+    label: 'Exam / Review',
+    shortLabel: 'EXAM',
+    icon: '📝',
+    badgeClass: 'bg-orange-500/20 text-orange-200 border-orange-500/40',
+  },
+  {
+    value: 'reading',
+    label: 'Reading',
+    shortLabel: 'READ',
+    icon: '📖',
+    badgeClass: 'bg-blue-500/20 text-blue-200 border-blue-500/40',
+  },
+  {
+    value: 'class',
+    label: 'Class',
+    shortLabel: 'CLS',
+    icon: '🏫',
+    badgeClass: 'bg-zinc-700/60 text-zinc-200 border-zinc-600/60',
+  },
+];
+
+export function getSessionCategoryMeta(category?: string | null): SessionCategoryMeta {
+  const norm = String(category || 'lecture').toLowerCase().trim();
+  return (
+    SESSION_CATEGORY_OPTIONS.find((c) => c.value === norm) ||
+    SESSION_CATEGORY_OPTIONS[1] // Lecture default
+  );
+}
+
 /**
- * Kevin's exact OneNote prefix convention:
- * Doubled symbol = Incomplete / needs review; Single symbol = Completed.
- * - Online Module: `**` -> `*`
- * - In-Class Lecture / IC / ILGE / Class: `++` -> `+`
- * - DSSG / Case of the Week: `==` -> `=`
- * - ISGL: `^^` -> `^`
+ * Strips any legacy OneNote symbol prefix (`*`, `**`, `+`, `++`, `=`, `==`, `^`, `^^`)
+ * OR custom Kevin-OS status/category heading prefix (`🟢 [COMPLETE] 💻 Module · `)
+ * to recover the clean base lecture/assignment title.
+ */
+export function stripSessionHeadingPrefix(raw: string): string {
+  let s = String(raw || '').trim();
+  // Strip status emoji + bracketed tag e.g. "🟢 [COMPLETE] " or "🔴 [INCOMPLETE] "
+  s = s.replace(/^(?:🟢|🔴|✅|⭕)\s*/u, '');
+  s = s.replace(/^\[(?:COMPLETE|COMPLETED|DONE|INCOMPLETE|IN PROGRESS|TODO)\]\s*/i, '');
+  // Strip custom category emoji + label + separator e.g. "💻 Module · " or "[MODULE] "
+  s = s.replace(
+    /^(?:💻|🎓|👥|🔬|🦴|🩺|📋|📝|📖|🏫|📌)\s*(?:Module|Lecture|DSSG|ISGL|Anatomy|Clinical(?:\s+Skills)?|Assignment|Exam\s*\/\s*Review|Practice|Reading|Class|Other)\s*[·:\-|]\s*/iu,
+    ''
+  );
+  s = s.replace(
+    /^\[(?:MOD|MODULE|LEC|LECTURE|DSSG|ISGL|ANAT|ANATOMY|CLIN|CLINICAL|ASGN|ASSIGNMENT|EXAM|PRACTICE|READ|READING|CLS|CLASS)\]\s*/i,
+    ''
+  );
+  // Strip legacy OneNote symbols if present
+  s = s.replace(/^(?:\*\*|\*|\+\+|\+|==|=|\^\^|\^)\s*/, '');
+  return s.trim();
+}
+
+/**
+ * Returns the compact custom icon + status symbol prefix (replaces legacy `* / + / = / ^`).
  */
 export function getOneNoteSymbolPrefix(
   category: string,
   isCompleted: boolean
 ): string {
-  switch (category) {
-    case 'module':
-      return isCompleted ? '*' : '**';
-    case 'dssg':
-      return isCompleted ? '=' : '==';
-    case 'isgl':
-      return isCompleted ? '^' : '^^';
-    case 'lecture':
-    case 'class':
-    case 'anatomy':
-    case 'clinical_skills':
-    case 'reading':
-      return isCompleted ? '+' : '++';
-    default:
-      return isCompleted ? '+' : '++';
-  }
+  const meta = getSessionCategoryMeta(category);
+  return `${isCompleted ? '🟢' : '🔴'} ${meta.icon} `;
 }
 
+/**
+ * Formats a clear, color-coded heading title for Kevin's Master Semester Google Doc:
+ * - Complete: `🟢 [COMPLETE] 💻 Module · Title` (rendered with Green banner highlight)
+ * - Incomplete / In Progress: `🔴 [INCOMPLETE] 💻 Module · Title` (rendered with Red banner highlight)
+ */
 export function formatOneNoteHeadingTitle(
   title: string,
   category: string,
   isCompleted: boolean
 ): string {
-  const stripped = String(title || '')
-    .replace(/^(?:\*\*|\*|\+\+|\+|==|=|\^\^|\^)\s*/, '')
-    .trim();
-  const prefix = getOneNoteSymbolPrefix(category, isCompleted);
-  return `${prefix}${stripped}`;
+  const clean = stripSessionHeadingPrefix(title);
+  const meta = getSessionCategoryMeta(category);
+  const statusTag = isCompleted ? '🟢 [COMPLETE]' : '🔴 [INCOMPLETE]';
+  return `${statusTag} ${meta.icon} ${meta.label} · ${clean}`;
 }
 
+export const formatSessionDocHeadingTitle = formatOneNoteHeadingTitle;
+
 /**
- * Detects whether a heading in Google Docs was flipped from doubled (incomplete)
- * to single (completed) by Kevin.
+ * Parses completion status & clean title from EITHER the new custom status/category heading format
+ * (`🟢 [COMPLETE] 💻 Module · Title` / `🔴 [INCOMPLETE] 🎓 Lecture · Title`) OR legacy OneNote symbols.
  */
 export function parseOneNoteCompletionFromHeading(heading: string): {
   cleanTitle: string;
   isCompleted: boolean | null;
   symbol: string;
+  category?: string | null;
 } {
   const trimmed = String(heading || '').trim();
-  const m = trimmed.match(/^(\*\*|\*|\+\+|\+|==|=|\^\^|\^)\s*(.+)$/);
-  if (!m) return { cleanTitle: trimmed, isCompleted: null, symbol: '' };
-  const sym = m[1];
-  const isCompleted = sym.length === 1;
-  return { cleanTitle: m[2].trim(), isCompleted, symbol: sym };
+  const cleanTitle = stripSessionHeadingPrefix(trimmed);
+
+  // Detect new Green/Red status tags
+  let isCompleted: boolean | null = null;
+  let symbol = '';
+  if (/^(?:🟢|✅)|^\[(?:COMPLETE|COMPLETED|DONE)\]/iu.test(trimmed)) {
+    isCompleted = true;
+    symbol = '🟢';
+  } else if (/^(?:🔴|⭕)|^\[(?:INCOMPLETE|IN PROGRESS|TODO)\]/iu.test(trimmed)) {
+    isCompleted = false;
+    symbol = '🔴';
+  } else {
+    // Legacy OneNote symbol fallback
+    const m = trimmed.match(/^(\*\*|\*|\+\+|\+|==|=|\^\^|\^)\s*(.+)$/);
+    if (m) {
+      symbol = m[1];
+      isCompleted = symbol.length === 1;
+    }
+  }
+
+  // Detect optional category label
+  let category: string | null = null;
+  for (const opt of SESSION_CATEGORY_OPTIONS) {
+    if (
+      trimmed.includes(`${opt.icon} ${opt.label}`) ||
+      new RegExp(`\\[${opt.shortLabel}\\]|\\[${opt.label}\\]`, 'i').test(trimmed)
+    ) {
+      category = opt.value;
+      break;
+    }
+  }
+
+  return { cleanTitle, isCompleted, symbol, category };
 }
 

@@ -417,11 +417,13 @@ export async function POST(req: NextRequest) {
       updated_at: new Date().toISOString(),
     };
 
-    const { data, error } = await sb
-      .from('school_sessions')
-      .upsert(payload, s.elentra_uid ? { onConflict: 'elentra_uid' } : { onConflict: 'id' })
-      .select('*')
-      .single();
+    const query = s.elentra_uid
+      ? sb.from('school_sessions').upsert(payload, { onConflict: 'elentra_uid' })
+      : s.id
+      ? sb.from('school_sessions').upsert(payload, { onConflict: 'id' })
+      : sb.from('school_sessions').insert(payload);
+
+    const { data, error } = await query.select('*').single();
 
     if (error) {
       return NextResponse.json({ success: false, error: error.message }, { status: 500 });
@@ -445,8 +447,11 @@ export async function PATCH(req: NextRequest) {
 
     const body = (await req.json().catch(() => ({}))) as {
       id?: string;
+      title?: string;
+      category?: CurriculumSessionCategory;
       block_id?: string | null;
       week_number?: number | null;
+      session_date?: string | null;
       status_flags?: Record<string, boolean>;
       panopto_url?: string;
       panopto_delivery_id?: string;
@@ -475,8 +480,11 @@ export async function PATCH(req: NextRequest) {
         ...body.status_flags,
       };
     }
+    if (body.title !== undefined && body.title.trim()) patch.title = body.title.trim();
+    if (body.category !== undefined) patch.category = body.category;
     if (body.block_id !== undefined) patch.block_id = body.block_id;
     if (body.week_number !== undefined) patch.week_number = body.week_number;
+    if (body.session_date !== undefined) patch.session_date = body.session_date;
     if (body.panopto_url !== undefined) patch.panopto_url = body.panopto_url;
     if (body.panopto_delivery_id !== undefined) patch.panopto_delivery_id = body.panopto_delivery_id;
     if (body.elentra_url !== undefined) patch.elentra_url = body.elentra_url;

@@ -24,6 +24,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Pin,
+  Plus,
   RefreshCw,
   Save,
   Search,
@@ -34,12 +35,23 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { getOneNoteSymbolPrefix } from '@/lib/schulich-curriculum';
-import type { SchoolMaterial, SchoolSession, SlideAsset, TranscriptSegment } from '@/types/school';
+import {
+  SESSION_CATEGORY_OPTIONS,
+  getSessionCategoryMeta,
+} from '@/lib/schulich-curriculum';
+import type {
+  CurriculumSessionCategory,
+  SchoolBlock,
+  SchoolMaterial,
+  SchoolSession,
+  SlideAsset,
+  TranscriptSegment,
+} from '@/types/school';
 import type { WorkspaceSearchHit } from '@/app/api/school/workspace/search/route';
 
 interface NotebookWorkspaceTabProps {
   initialSessionId?: string;
+  headerCompact?: boolean;
   onJumpToAnkiInbox?: () => void;
 }
 
@@ -210,6 +222,7 @@ function renderAnnotatedNotesPreview(
 
 export default function NotebookWorkspaceTab({
   initialSessionId,
+  headerCompact = false,
   onJumpToAnkiInbox,
 }: NotebookWorkspaceTabProps) {
   // Layout state (persisted in localStorage!)
@@ -222,10 +235,23 @@ export default function NotebookWorkspaceTab({
   // Navigation tree state
   const [loadingSessions, setLoadingSessions] = useState(true);
   const [sessions, setSessions] = useState<SchoolSession[]>([]);
+  const [blocks, setBlocks] = useState<SchoolBlock[]>([]);
   const [semesterView, setSemesterView] = useState<'winter-2027' | 'fall-2026'>('winter-2027');
   const [collapsedBlocks, setCollapsedBlocks] = useState<Record<string, boolean>>({});
   const [collapsedWeeks, setCollapsedWeeks] = useState<Record<string, boolean>>({});
   const [selectedSession, setSelectedSession] = useState<SchoolSession | null>(null);
+
+  // Add New Lecture / Assignment Modal State
+  const [addModalOpen, setAddModalOpen] = useState(false);
+  const [addTitle, setAddTitle] = useState('');
+  const [addCategory, setAddCategory] = useState<CurriculumSessionCategory>('lecture');
+  const [addBlockCode, setAddBlockCode] = useState('');
+  const [addWeekNumber, setAddWeekNumber] = useState<number>(1);
+  const [addSessionDate, setAddSessionDate] = useState('');
+  const [addCompleted, setAddCompleted] = useState(false);
+  const [addElentraUrl, setAddElentraUrl] = useState('');
+  const [addPanoptoUrl, setAddPanoptoUrl] = useState('');
+  const [creatingSession, setCreatingSession] = useState(false);
 
   // OneNote-style Full-Text + Gemini AI Search state
   const [searchQuery, setSearchQuery] = useState('');
@@ -300,6 +326,7 @@ export default function NotebookWorkspaceTab({
       if (data.success && Array.isArray(data.sessions)) {
         const list = data.sessions as SchoolSession[];
         setSessions(list);
+        if (Array.isArray(data.blocks)) setBlocks(data.blocks as SchoolBlock[]);
       }
     } finally {
       setLoadingSessions(false);
@@ -619,7 +646,9 @@ export default function NotebookWorkspaceTab({
         setJumpFilter('');
         setTimeout(() => jumpInputRef.current?.focus(), 40);
       } else if (e.key === 'Escape') {
-        if (jumpModalOpen) {
+        if (addModalOpen) {
+          setAddModalOpen(false);
+        } else if (jumpModalOpen) {
           setJumpModalOpen(false);
         } else if (fullScreenFocus) {
           setFullScreenFocus(false);
@@ -628,7 +657,7 @@ export default function NotebookWorkspaceTab({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [handleSaveNotes, wrapEditorSelection, fullScreenFocus, jumpModalOpen]);
+  }, [handleSaveNotes, wrapEditorSelection, fullScreenFocus, jumpModalOpen, addModalOpen]);
 
   // Flat ordered session list for active semester (powers Prev/Next & Ctrl+G Quick Jumper!)
   const flatSemesterSessions = useMemo(
@@ -721,6 +750,22 @@ export default function NotebookWorkspaceTab({
     }
   };
 
+  const syncHeadingToGoogleDocQuietly = async (sessionId: string) => {
+    try {
+      const res = await fetch('/api/school/gdoc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'sync_session_heading', sessionId }),
+      });
+      const data = await res.json();
+      if (data?.success && data.updated && data.tabUrl && selectedSession?.id === sessionId) {
+        setTabUrl(data.tabUrl);
+      }
+    } catch {
+      // non-fatal background heading sync
+    }
+  };
+
   const handleToggleCompleted = async (sess: SchoolSession) => {
     const nextVal = !Boolean(sess.status_flags?.completed);
     const res = await fetch('/api/school/sessions', {
@@ -733,6 +778,107 @@ export default function NotebookWorkspaceTab({
       const updated = { ...sess, status_flags: { ...sess.status_flags, completed: nextVal } };
       setSessions((prev) => prev.map((s) => (s.id === sess.id ? updated : s)));
       if (selectedSession?.id === sess.id) setSelectedSession(updated);
+      setWorkspaceStatus(
+        nextVal
+          ? `🟢 Marked Complete (syncing Green heading banner to Master Google Doc)`
+          : `🔴 Marked Incomplete / In Progress (syncing Red heading banner to Master Google Doc)`
+      );
+      void syncHeadingToGoogleDocQuietly(sess.id);
+    }
+  };
+
+  const handleChangeCategory = async (sess: SchoolSession, nextCat: CurriculumSessionCategory) => {
+    const res = await fetch('/api/school/sessions', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: sess.id, category: nextCat }),
+    });
+    const data = await res.json();
+    if (data.success) {
+      const updated = { ...sess, category: nextCat };
+      setSessions((prev) => prev.map((s) => (s.id === sess.id ? updated : s)));
+      if (selectedSession?.id === sess.id) setSelectedSession(updated);
+      const meta = getSessionCategoryMeta(nextCat);
+      setWorkspaceStatus(`Updated category to ${meta.icon} ${meta.label} (syncing Master Google Doc heading)`);
+      void syncHeadingToGoogleDocQuietly(sess.id);
+    }
+  };
+
+  const openAddItemModal = (opts?: {
+    blockCode?: string;
+    weekNumber?: number;
+    weekMonday?: string;
+  }) => {
+    const fallbackSess = selectedSession || flatSemesterSessions[0];
+    setAddTitle('');
+    setAddCategory('lecture');
+    setAddBlockCode(opts?.blockCode || fallbackSess?.block_short_code || oneNoteTree[0]?.code || 'Cardio');
+    setAddWeekNumber(opts?.weekNumber || fallbackSess?.week_number || 1);
+    setAddSessionDate(opts?.weekMonday || fallbackSess?.week_monday || (semesterView === 'fall-2026' ? '2026-08-31' : '2027-01-04'));
+    setAddCompleted(false);
+    setAddElentraUrl('');
+    setAddPanoptoUrl('');
+    setAddModalOpen(true);
+  };
+
+  const handleCreateCustomSession = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!addTitle.trim() || creatingSession) return;
+    setCreatingSession(true);
+    setWorkspaceError(null);
+    try {
+      const matchedBlock = blocks.find(
+        (b) => (b.short_code || '').toLowerCase() === addBlockCode.toLowerCase()
+      );
+      // Infer clean Monday date matching chosen week if user left date matching another week
+      const weekSample = sessions.find(
+        (s) =>
+          s.semester_key === semesterView &&
+          s.week_number === addWeekNumber &&
+          (!addBlockCode || (s.block_short_code || '').toLowerCase() === addBlockCode.toLowerCase())
+      );
+      const effectiveDate = weekSample?.week_monday || matchedBlock?.start_date || addSessionDate.trim() || '2027-01-04';
+
+      const res = await fetch('/api/school/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'upsert',
+          session: {
+            title: addTitle.trim(),
+            category: addCategory,
+            block_id: matchedBlock?.id || null,
+            week_number: addWeekNumber,
+            session_date: effectiveDate,
+            elentra_url: addElentraUrl.trim(),
+            panopto_url: addPanoptoUrl.trim(),
+            status_flags: { completed: addCompleted },
+          },
+        }),
+      });
+      const data = await res.json();
+      if (!data.success || !data.session) {
+        throw new Error(data.error || 'Could not add lecture/assignment.');
+      }
+      setAddModalOpen(false);
+      setCollapsedBlocks((prev) => ({ ...prev, [addBlockCode]: false }));
+      setCollapsedWeeks((prev) => ({ ...prev, [`${addBlockCode}|W${addWeekNumber}`]: false }));
+      const listRes = await fetch('/api/school/sessions?semester=all', { cache: 'no-store' });
+      const listJson = await listRes.json();
+      if (listJson.success && Array.isArray(listJson.sessions)) {
+        const refreshed = listJson.sessions as SchoolSession[];
+        setSessions(refreshed);
+        const created = refreshed.find((s) => s.id === data.session.id);
+        if (created) {
+          void selectSession(created);
+        }
+      }
+      const meta = getSessionCategoryMeta(addCategory);
+      setWorkspaceStatus(`Added ${meta.icon} ${meta.label} "${addTitle.trim()}" to Week ${addWeekNumber}!`);
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : 'Failed to create item.');
+    } finally {
+      setCreatingSession(false);
     }
   };
 
@@ -788,13 +934,11 @@ export default function NotebookWorkspaceTab({
     <div className="h-full flex flex-col bg-[#0F1017] rounded-2xl border border-zinc-800/90 overflow-hidden">
       {/* Header */}
       <div className="px-3.5 py-2.5 border-b border-zinc-800/80 bg-[#13141E] flex flex-wrap items-center justify-between gap-2">
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex items-center gap-2 flex-wrap">
             <BookOpen className="h-3.5 w-3.5 text-cyan-400 shrink-0" />
-            <span className="text-xs font-bold text-white truncate">
-              {selectedSession
-                ? `${getOneNoteSymbolPrefix(selectedSession.category, Boolean(selectedSession.status_flags?.completed))}${selectedSession.title}`
-                : 'Master Google Doc Notes'}
+            <span className="text-xs sm:text-sm font-bold text-white truncate">
+              {selectedSession ? selectedSession.title : 'Master Google Doc Notes'}
             </span>
             {hasUnsavedChanges && (
               <span className="text-[9px] px-1.5 py-0.2 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/35 font-semibold shrink-0">
@@ -802,11 +946,50 @@ export default function NotebookWorkspaceTab({
               </span>
             )}
           </div>
-          <div className="text-[10px] text-zinc-400 flex items-center gap-2 mt-0.5">
-            <span className="truncate">{tabTitle || 'Master Semester Google Doc'}</span>
+          <div className="text-[10px] text-zinc-400 flex items-center gap-1.5 flex-wrap">
+            {selectedSession && (
+              <>
+                {/* 1-Click Green (Complete) / Red (Incomplete) Status Toggle */}
+                <button
+                  type="button"
+                  onClick={() => void handleToggleCompleted(selectedSession)}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border transition cursor-pointer ${
+                    selectedSession.status_flags?.completed
+                      ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/30'
+                      : 'bg-rose-500/20 border-rose-400/50 text-rose-200 hover:bg-rose-500/30'
+                  }`}
+                  title="Toggle Complete (Green) vs Incomplete / In Progress (Red) — syncs directly to Master Google Doc heading!"
+                >
+                  <span>{selectedSession.status_flags?.completed ? '🟢 Complete' : '🔴 Incomplete'}</span>
+                </button>
+
+                {/* Editable Category Dropdown (Fix Miscategorizations Instantly!) */}
+                <select
+                  value={selectedSession.category || 'lecture'}
+                  onChange={(e) =>
+                    void handleChangeCategory(
+                      selectedSession,
+                      e.target.value as CurriculumSessionCategory
+                    )
+                  }
+                  aria-label="Edit session category"
+                  title="Change category label (syncs directly to Master Google Doc heading!)"
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border bg-[#0E1019] focus:outline-none cursor-pointer ${
+                    getSessionCategoryMeta(selectedSession.category).badgeClass
+                  }`}
+                >
+                  {SESSION_CATEGORY_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value} className="bg-[#12131C] text-zinc-100">
+                      {opt.icon} {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </>
+            )}
+            <span className="truncate text-zinc-400">{tabTitle || 'Master Semester Google Doc'}</span>
             {redHighlightCount > 0 && (
               <span className="text-rose-300 font-semibold shrink-0">
-                🔴 {redHighlightCount} discussed-in-class
+                · 🖍️ {redHighlightCount} discussed-in-class
               </span>
             )}
           </div>
@@ -987,8 +1170,8 @@ export default function NotebookWorkspaceTab({
             ref={textareaRef}
             value={notesMarkdown}
             onChange={(e) => setNotesMarkdown(e.target.value)}
-            placeholder="Start typing or click Pre-Write to pull slide-aligned notes from your Master Google Doc...\n\nShortcuts:\n• Ctrl+Shift+R — Mark selected text or current line RED (Discussed in Class)\n• Ctrl+S — Save & sync straight to your Master Google Doc tab\n• Click 'Cite Slide N' on any slide beside you to link directly to it!"
-            className="flex-1 w-full resize-none bg-[#0B0C12] p-4 text-[13px] font-sans text-zinc-100 leading-relaxed focus:outline-none"
+            placeholder="Start typing or click Pre-Write to pull slide-aligned notes from your Master Google Doc...\n\nShortcuts:\n• Ctrl+Shift+R — Mark selected text or current line RED (Discussed in Class)\n• Ctrl+S — Save & sync straight to your Master Google Doc tab\n• Ctrl+G — Jump to any lecture/assignment in this week or semester\n• Click 'Cite Slide N' on any slide beside you to link directly to it!"
+            className="flex-1 w-full resize-none bg-[#0B0C12] p-5 text-sm font-sans text-zinc-100 leading-relaxed focus:outline-none"
           />
         )}
       </div>
@@ -1200,7 +1383,7 @@ export default function NotebookWorkspaceTab({
         </div>
 
         {/* Resource Body */}
-        <div className="flex-1 min-h-0 overflow-y-auto bg-[#0A0B10]">
+        <div className="flex-1 min-h-0 overflow-auto bg-[#0A0B10]">
           {!activeMaterial ? (
             <div className="h-full flex flex-col items-center justify-center text-center p-6 space-y-3 text-xs text-zinc-500">
               <FileText className="h-8 w-8 text-zinc-700" />
@@ -1219,8 +1402,8 @@ export default function NotebookWorkspaceTab({
               className="w-full h-full border-0 bg-white"
             />
           ) : slides.length > 0 ? (
-            /* OneNote-Style Continuous Vertical Slide Printout! */
-            <div className="p-4 space-y-4">
+            /* Full-Width Continuous Vertical Slide Printout (scales edge-to-edge on ultrawide monitors!) */
+            <div className="p-2 sm:p-3 space-y-4">
               {visibleSlides.map((sl) => (
                 <div
                   key={sl.slideNumber}
@@ -1228,7 +1411,10 @@ export default function NotebookWorkspaceTab({
                     slideRefs.current[sl.slideNumber] = el;
                   }}
                   className="mx-auto rounded-2xl bg-[#12131C] border border-zinc-800/90 overflow-hidden shadow-lg"
-                  style={{ maxWidth: `${Math.round(7.4 * slideZoom)}px` }}
+                  style={{
+                    width: `${slideZoom}%`,
+                    minWidth: slideZoom > 100 ? `${slideZoom}%` : undefined,
+                  }}
                 >
                   <div className="px-3.5 py-2 bg-[#171825] border-b border-zinc-800/80 flex items-center justify-between gap-2">
                     <span className="text-[11px] font-mono font-bold text-cyan-300">
@@ -1379,10 +1565,9 @@ export default function NotebookWorkspaceTab({
             >
               <span className="truncate">
                 {selectedSession
-                  ? `Wk ${selectedSession.week_number || 1} · ${getOneNoteSymbolPrefix(
-                      selectedSession.category,
-                      Boolean(selectedSession.status_flags?.completed)
-                    )}${selectedSession.title}`
+                  ? `Wk ${selectedSession.week_number || 1} · ${
+                      selectedSession.status_flags?.completed ? '🟢' : '🔴'
+                    } ${getSessionCategoryMeta(selectedSession.category).icon} ${selectedSession.title}`
                   : 'Jump to Lecture'}
               </span>
               <kbd className="hidden lg:inline text-[9px] font-mono px-1 py-0.2 rounded bg-zinc-950 border border-zinc-700 text-zinc-400 shrink-0">
@@ -1655,13 +1840,17 @@ export default function NotebookWorkspaceTab({
         </div>
       )}
 
-      {/* Main OneNote-Style 3-Column Layout: [Collapsible Nav Rail] + [Swappable Split Panes] */}
+      {/* Main Split-Screen Layout: [Collapsible Nav Rail] + [Edge-to-Edge Swappable Split Panes] */}
       <div
-        className={`flex flex-col lg:flex-row gap-3 ${
-          fullScreenFocus ? 'flex-1 min-h-0' : 'h-[78vh] min-h-[620px]'
+        className={`flex flex-col lg:flex-row gap-2.5 ${
+          fullScreenFocus
+            ? 'flex-1 min-h-0'
+            : headerCompact
+            ? 'h-[calc(100vh-106px)] min-h-[600px]'
+            : 'h-[calc(100vh-178px)] min-h-[560px]'
         }`}
       >
-        {/* OneNote Hierarchical Navigation Sidebar (Semester -> Block -> Week -> Page) */}
+        {/* Hierarchical Navigation Sidebar (Semester -> Block -> Week -> Items) */}
         {sidebarOpen && (
           <aside className="w-full lg:w-72 shrink-0 rounded-2xl bg-[#101017] border border-zinc-800/90 flex flex-col overflow-hidden max-h-[38vh] lg:max-h-full">
             <div className="p-2.5 border-b border-zinc-800/80 bg-[#13141E] space-y-2">
@@ -1685,22 +1874,33 @@ export default function NotebookWorkspaceTab({
                   Fall 2026
                 </button>
               </div>
-              <div className="text-[10px] text-zinc-500 px-1 flex items-center justify-between">
-                <span>** Mod · ++ Lec · == DSSG · ^^ ISGL</span>
-                <button
-                  type="button"
-                  onClick={() => void loadSessions()}
-                  className="hover:text-white cursor-pointer"
-                  title="Refresh notebooks"
-                >
-                  <RefreshCw className={`h-3 w-3 ${loadingSessions ? 'animate-spin' : ''}`} />
-                </button>
+              <div className="text-[10px] text-zinc-400 px-1 flex items-center justify-between gap-1.5">
+                <span className="truncate">🟢 Complete · 🔴 Incomplete</span>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => openAddItemModal()}
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[10px] font-semibold text-cyan-200 cursor-pointer"
+                    title="Add a new lecture or assignment to a week"
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>Add</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void loadSessions()}
+                    className="p-0.5 hover:text-white cursor-pointer"
+                    title="Refresh notebooks"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${loadingSessions ? 'animate-spin' : ''}`} />
+                  </button>
+                </div>
               </div>
             </div>
 
             <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
               {loadingSessions ? (
-                <div className="py-10 text-center text-xs text-zinc-500">Loading OneNote hierarchy...</div>
+                <div className="py-10 text-center text-xs text-zinc-500">Loading curriculum...</div>
               ) : (
                 oneNoteTree.map((blk) => {
                   const isBlkCollapsed = Boolean(collapsedBlocks[blk.code]);
@@ -1733,39 +1933,60 @@ export default function NotebookWorkspaceTab({
                             const isWkCollapsed = Boolean(collapsedWeeks[wkKey]);
                             return (
                               <div key={wkKey}>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setCollapsedWeeks((prev) => ({ ...prev, [wkKey]: !prev[wkKey] }))
-                                  }
-                                  className="w-full px-2 py-1 rounded-lg hover:bg-zinc-900 flex items-center justify-between text-[11px] font-semibold text-zinc-300 cursor-pointer"
-                                >
-                                  <span className="flex items-center gap-1.5">
+                                <div className="w-full px-2 py-1 rounded-lg hover:bg-zinc-900 flex items-center justify-between gap-1 text-[11px] font-semibold text-zinc-300">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setCollapsedWeeks((prev) => ({ ...prev, [wkKey]: !prev[wkKey] }))
+                                    }
+                                    className="flex items-center gap-1.5 flex-1 text-left cursor-pointer"
+                                  >
                                     {isWkCollapsed ? (
                                       <ChevronRight className="h-3 w-3 text-zinc-500" />
                                     ) : (
                                       <ChevronDown className="h-3 w-3 text-cyan-400" />
                                     )}
                                     <span>Week {wk.weekNumber}</span>
-                                  </span>
-                                  <span className="text-[10px] text-zinc-500 font-mono">
-                                    {wk.items.length}
-                                  </span>
-                                </button>
+                                  </button>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <span className="text-[10px] text-zinc-500 font-mono">
+                                      {wk.items.length}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        openAddItemModal({
+                                          blockCode: blk.code,
+                                          weekNumber: wk.weekNumber,
+                                          weekMonday: wk.items[0]?.week_monday,
+                                        });
+                                      }}
+                                      className="p-0.5 rounded bg-zinc-800/80 hover:bg-cyan-500/25 text-zinc-400 hover:text-cyan-200 transition cursor-pointer"
+                                      title={`Add a new lecture or assignment to ${blk.name} Week ${wk.weekNumber}`}
+                                    >
+                                      <Plus className="h-3 w-3" />
+                                    </button>
+                                  </div>
+                                </div>
 
                                 {!isWkCollapsed && (
-                                  <div className="pl-3 pr-0.5 py-0.5 space-y-0.5">
+                                  <div className="pl-2 pr-0.5 py-0.5 space-y-1">
                                     {wk.items.map((sess) => {
                                       const isSelected = selectedSession?.id === sess.id;
                                       const isDone = Boolean(sess.status_flags?.completed);
-                                      const prefix = getOneNoteSymbolPrefix(sess.category, isDone);
+                                      const catMeta = getSessionCategoryMeta(sess.category);
                                       return (
                                         <div
                                           key={sess.id}
-                                          className={`group flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[11px] transition cursor-pointer ${
+                                          className={`group flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[11px] transition cursor-pointer border ${
                                             isSelected
-                                              ? 'bg-gradient-to-r from-cyan-500/20 to-indigo-500/20 border border-cyan-500/40 text-white font-semibold'
-                                              : 'text-zinc-300 hover:bg-zinc-900/90 hover:text-white border border-transparent'
+                                              ? isDone
+                                                ? 'bg-emerald-500/22 border-emerald-400/70 text-white font-semibold shadow-sm'
+                                                : 'bg-rose-500/20 border-rose-400/70 text-white font-semibold shadow-sm'
+                                              : isDone
+                                              ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-100/95 hover:bg-emerald-500/18'
+                                              : 'bg-rose-500/8 border-rose-500/25 text-rose-100/90 hover:bg-rose-500/16'
                                           }`}
                                           onClick={() => void selectSession(sess)}
                                         >
@@ -1775,15 +1996,25 @@ export default function NotebookWorkspaceTab({
                                               e.stopPropagation();
                                               void handleToggleCompleted(sess);
                                             }}
-                                            className={`font-mono text-[10px] font-bold px-1 rounded shrink-0 cursor-pointer ${
+                                            className={`h-4 w-4 rounded-full flex items-center justify-center text-[9px] shrink-0 border transition cursor-pointer ${
                                               isDone
-                                                ? 'text-emerald-400 bg-emerald-500/12'
-                                                : 'text-amber-300 bg-amber-500/10 hover:bg-emerald-500/20'
+                                                ? 'bg-emerald-500/30 border-emerald-400 text-emerald-200 hover:bg-emerald-500/50'
+                                                : 'bg-rose-500/25 border-rose-400 text-rose-200 hover:bg-emerald-500/35'
                                             }`}
-                                            title={isDone ? 'Completed (click to mark incomplete)' : 'Incomplete (click to mark complete)'}
+                                            title={
+                                              isDone
+                                                ? 'Complete (Green) — click to mark Incomplete'
+                                                : 'Incomplete / In Progress (Red) — click to mark Complete'
+                                            }
                                           >
-                                            {prefix}
+                                            {isDone ? '✓' : '•'}
                                           </button>
+                                          <span
+                                            className={`text-[9px] font-bold px-1 py-0.2 rounded border shrink-0 leading-tight ${catMeta.badgeClass}`}
+                                            title={catMeta.label}
+                                          >
+                                            {catMeta.icon} {catMeta.shortLabel}
+                                          </span>
                                           <span className="truncate flex-1" title={sess.title}>
                                             {sess.title}
                                           </span>
@@ -1872,10 +2103,11 @@ export default function NotebookWorkspaceTab({
                       ? `Matching Lectures & Assignments (${quickJumpList.currentWeekItems.length})`
                       : `Current Week (Week ${selectedSession?.week_number || 1}) · ${quickJumpList.currentWeekItems.length} items`}
                   </div>
-                  <div className="space-y-0.5">
+                  <div className="space-y-1">
                     {quickJumpList.currentWeekItems.map((s) => {
                       const isActive = selectedSession?.id === s.id;
-                      const sym = getOneNoteSymbolPrefix(s.category, Boolean(s.status_flags?.completed));
+                      const isDone = Boolean(s.status_flags?.completed);
+                      const catMeta = getSessionCategoryMeta(s.category);
                       return (
                         <button
                           key={s.id}
@@ -1884,27 +2116,35 @@ export default function NotebookWorkspaceTab({
                             setJumpModalOpen(false);
                             void selectSession(s);
                           }}
-                          className={`w-full text-left px-3 py-2 rounded-xl text-xs flex items-center justify-between gap-2 transition cursor-pointer ${
+                          className={`w-full text-left px-3 py-2 rounded-xl text-xs flex items-center justify-between gap-2 transition cursor-pointer border ${
                             isActive
-                              ? 'bg-cyan-500/20 border border-cyan-500/40 text-white'
-                              : 'hover:bg-zinc-800/80 text-zinc-200 border border-transparent'
+                              ? isDone
+                                ? 'bg-emerald-500/22 border-emerald-400/60 text-white'
+                                : 'bg-rose-500/22 border-rose-400/60 text-white'
+                              : isDone
+                              ? 'bg-emerald-500/10 hover:bg-emerald-500/18 border-emerald-500/25 text-emerald-100'
+                              : 'bg-rose-500/8 hover:bg-rose-500/16 border-rose-500/25 text-rose-100'
                           }`}
                         >
                           <div className="min-w-0 flex-1">
-                            <div className="font-semibold truncate">
-                              <span className="font-mono text-cyan-300 mr-1">{sym}</span>
-                              {s.title}
+                            <div className="font-semibold truncate flex items-center gap-1.5">
+                              <span>{isDone ? '🟢' : '🔴'}</span>
+                              <span
+                                className={`text-[9px] font-bold px-1.5 py-0.2 rounded border shrink-0 ${catMeta.badgeClass}`}
+                              >
+                                {catMeta.icon} {catMeta.label}
+                              </span>
+                              <span className="truncate">{s.title}</span>
                             </div>
                             <div className="text-[10px] text-zinc-400 flex items-center gap-2 mt-0.5">
                               <span>{s.block_short_code || s.block_name || 'Block'}</span>
                               <span>·</span>
                               <span>Week {s.week_number || 1}</span>
-                              <span className="capitalize">· {s.category}</span>
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
                             {s.status_flags?.notes_ready && (
-                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-200 border border-cyan-500/30 font-semibold">
                                 Notes
                               </span>
                             )}
@@ -1928,7 +2168,8 @@ export default function NotebookWorkspaceTab({
                   </div>
                   <div className="space-y-0.5">
                     {quickJumpList.otherItems.map((s) => {
-                      const sym = getOneNoteSymbolPrefix(s.category, Boolean(s.status_flags?.completed));
+                      const isDone = Boolean(s.status_flags?.completed);
+                      const catMeta = getSessionCategoryMeta(s.category);
                       return (
                         <button
                           key={s.id}
@@ -1937,13 +2178,20 @@ export default function NotebookWorkspaceTab({
                             setJumpModalOpen(false);
                             void selectSession(s);
                           }}
-                          className="w-full text-left px-3 py-1.5 rounded-xl text-xs hover:bg-zinc-800/70 text-zinc-300 flex items-center justify-between gap-2 cursor-pointer"
+                          className={`w-full text-left px-3 py-1.5 rounded-xl text-xs flex items-center justify-between gap-2 cursor-pointer border ${
+                            isDone
+                              ? 'bg-emerald-500/8 hover:bg-emerald-500/15 border-emerald-500/20 text-emerald-100'
+                              : 'bg-rose-500/6 hover:bg-rose-500/14 border-rose-500/20 text-rose-100'
+                          }`}
                         >
-                          <span className="truncate">
-                            <span className="font-mono text-zinc-400 mr-1">{sym}</span>
-                            {s.title}
+                          <span className="truncate flex items-center gap-1.5">
+                            <span>{isDone ? '🟢' : '🔴'}</span>
+                            <span className={`text-[9px] px-1 py-0.2 rounded border ${catMeta.badgeClass}`}>
+                              {catMeta.icon} {catMeta.shortLabel}
+                            </span>
+                            <span className="truncate">{s.title}</span>
                           </span>
-                          <span className="text-[10px] text-zinc-500 shrink-0">
+                          <span className="text-[10px] text-zinc-400 shrink-0">
                             {s.block_short_code || ''} · Wk {s.week_number || 1}
                           </span>
                         </button>
@@ -1960,6 +2208,170 @@ export default function NotebookWorkspaceTab({
               )}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Add Lecture / Assignment to Week Modal */}
+      {addModalOpen && (
+        <div
+          className="fixed inset-0 z-[85] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setAddModalOpen(false)}
+        >
+          <form
+            onSubmit={(e) => void handleCreateCustomSession(e)}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl bg-[#101018] border border-cyan-500/40 shadow-2xl overflow-hidden"
+          >
+            <div className="px-4 py-3 border-b border-zinc-800 bg-[#141522] flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Plus className="h-4 w-4 text-cyan-400" />
+                <h3 className="text-sm font-bold text-white">Add Lecture / Assignment to Week</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAddModalOpen(false)}
+                className="text-zinc-400 hover:text-white cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-3 text-xs">
+              <div>
+                <label className="block text-[11px] font-semibold text-zinc-300 mb-1">
+                  Title <span className="text-rose-400">*</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  autoFocus
+                  value={addTitle}
+                  onChange={(e) => setAddTitle(e.target.value)}
+                  placeholder="e.g. Guest Lecture: Pediatric Arrhythmias or DSSG #2"
+                  className="w-full px-3 py-2 rounded-xl bg-[#0A0A0F] border border-zinc-800 focus:border-cyan-500/50 text-xs text-white focus:outline-none"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-semibold text-zinc-300 mb-1">Category Label</label>
+                  <select
+                    value={addCategory}
+                    onChange={(e) => setAddCategory(e.target.value as CurriculumSessionCategory)}
+                    className="w-full px-2.5 py-2 rounded-xl bg-[#0A0A0F] border border-zinc-800 focus:border-cyan-500/50 text-xs text-white focus:outline-none cursor-pointer"
+                  >
+                    {SESSION_CATEGORY_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value} className="bg-[#12131C]">
+                        {opt.icon} {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-zinc-300 mb-1">Status</label>
+                  <div className="grid grid-cols-2 gap-1 p-0.5 rounded-xl bg-[#0A0A0F] border border-zinc-800">
+                    <button
+                      type="button"
+                      onClick={() => setAddCompleted(false)}
+                      className={`py-1.5 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                        !addCompleted
+                          ? 'bg-rose-500/25 text-rose-200 border border-rose-500/50'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      🔴 Incomp
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAddCompleted(true)}
+                      className={`py-1.5 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                        addCompleted
+                          ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-500/50'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      🟢 Done
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-semibold text-zinc-300 mb-1">Block</label>
+                  <select
+                    value={addBlockCode}
+                    onChange={(e) => setAddBlockCode(e.target.value)}
+                    className="w-full px-2.5 py-2 rounded-xl bg-[#0A0A0F] border border-zinc-800 focus:border-cyan-500/50 text-xs text-white focus:outline-none cursor-pointer"
+                  >
+                    {oneNoteTree.map((b) => (
+                      <option key={b.code} value={b.code} className="bg-[#12131C]">
+                        {b.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-zinc-300 mb-1">Week #</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={25}
+                    value={addWeekNumber}
+                    onChange={(e) => setAddWeekNumber(Math.max(1, parseInt(e.target.value || '1', 10)))}
+                    className="w-full px-3 py-2 rounded-xl bg-[#0A0A0F] border border-zinc-800 focus:border-cyan-500/50 text-xs text-white focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-semibold text-zinc-300 mb-1">
+                    Elentra Link <span className="text-zinc-500">(optional)</span>
+                  </label>
+                  <input
+                    type="url"
+                    value={addElentraUrl}
+                    onChange={(e) => setAddElentraUrl(e.target.value)}
+                    placeholder="https://elentra.schulich.uwo.ca/..."
+                    className="w-full px-2.5 py-1.5 rounded-xl bg-[#0A0A0F] border border-zinc-800 focus:border-cyan-500/50 text-[11px] text-white focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-zinc-300 mb-1">
+                    Panopto Link <span className="text-zinc-500">(optional)</span>
+                  </label>
+                  <input
+                    type="url"
+                    value={addPanoptoUrl}
+                    onChange={(e) => setAddPanoptoUrl(e.target.value)}
+                    placeholder="https://westernuniversity.ca.panopto.com/..."
+                    className="w-full px-2.5 py-1.5 rounded-xl bg-[#0A0A0F] border border-zinc-800 focus:border-cyan-500/50 text-[11px] text-white focus:outline-none"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="px-4 py-3 border-t border-zinc-800 bg-[#141522] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setAddModalOpen(false)}
+                className="px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-zinc-300 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={creatingSession || !addTitle.trim()}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-gradient-to-r from-cyan-500 to-indigo-500 hover:brightness-110 text-xs font-bold text-white disabled:opacity-40 cursor-pointer"
+              >
+                {creatingSession ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+                <span>Add to Week {addWeekNumber}</span>
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

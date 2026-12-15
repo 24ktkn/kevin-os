@@ -35,7 +35,11 @@ import {
   SchoolNotebook,
   SchoolSession,
 } from '@/types/school';
-import { getOneNoteSymbolPrefix } from '@/lib/schulich-curriculum';
+import {
+  SESSION_CATEGORY_OPTIONS,
+  formatSessionDocHeadingTitle,
+  getSessionCategoryMeta,
+} from '@/lib/schulich-curriculum';
 import type { SemesterMasterDocConfig } from '@/lib/google-docs-school';
 
 interface NotebooksTabProps {
@@ -501,6 +505,41 @@ export default function NotebooksTab({
       };
       setSelectedSession(updated);
       setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+      setStatusMsg(
+        nextVal
+          ? '🟢 Marked Complete (syncing Green heading banner to Master Google Doc)'
+          : '🔴 Marked Incomplete / In Progress (syncing Red heading banner to Master Google Doc)'
+      );
+      void fetch('/api/school/gdoc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'sync_session_heading', sessionId: updated.id }),
+      }).catch(() => {});
+    }
+  };
+
+  const handleChangeCategory = async (nextCat: CurriculumSessionCategory) => {
+    if (!selectedSession) return;
+    const res = await fetch('/api/school/sessions', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: selectedSession.id,
+        category: nextCat,
+      }),
+    });
+    const data = await res.json();
+    if (data.success) {
+      const updated = { ...selectedSession, category: nextCat };
+      setSelectedSession(updated);
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+      const meta = getSessionCategoryMeta(nextCat);
+      setStatusMsg(`Updated category to ${meta.icon} ${meta.label} (syncing Master Google Doc heading)`);
+      void fetch('/api/school/gdoc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'sync_session_heading', sessionId: updated.id }),
+      }).catch(() => {});
     }
   };
 
@@ -1239,7 +1278,7 @@ export default function NotebooksTab({
                   )}
               </div>
               <p className="text-[11px] text-zinc-400 truncate">
-                Block Tabs → Week Subtabs · OneNote prefixes (** / ++ / == / ^^) · Red text = Discussed in Class (Priority #1 for Anki & NotebookLM)
+                Block Tabs → Week Subtabs · Custom Labels · 🟢 Complete / 🔴 Incomplete Banners · Red Note Text = Discussed in Class (Priority #1 for Anki & Studio)
               </p>
             </div>
           </div>
@@ -1410,6 +1449,19 @@ export default function NotebooksTab({
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
+                            const wkDate = grp.items[0]?.week_monday || grp.items[0]?.session_date || newDate;
+                            if (wkDate) setNewDate(wkDate.slice(0, 10));
+                            setAddModalOpen(true);
+                          }}
+                          className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-200 border border-cyan-500/35 hover:bg-cyan-500/25 font-semibold cursor-pointer"
+                          title={`Add a new lecture or assignment to Week ${grp.weekNumber}`}
+                        >
+                          <Plus className="h-2.5 w-2.5" />
+                          <span>Add</span>
+                        </button>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
                             openCompileWeekModal(grp.key);
                           }}
                           className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 hover:bg-emerald-500/25 font-semibold cursor-pointer"
@@ -1438,28 +1490,30 @@ export default function NotebooksTab({
                       <div className="divide-y divide-zinc-800/40">
                         {grp.items.map((sess) => {
                           const isSelected = selectedSession?.id === sess.id;
-                          const cat = CATEGORY_BADGES[sess.category] || CATEGORY_BADGES.lecture;
+                          const catMeta = getSessionCategoryMeta(sess.category);
                           const matCount = sess.material_count || 0;
                           const isDone = Boolean(sess.status_flags?.completed);
                           return (
                             <button
                               key={sess.id}
                               onClick={() => void loadSessionDetail(sess)}
-                              className={`w-full text-left px-3.5 py-2.5 transition cursor-pointer ${
+                              className={`w-full text-left px-3.5 py-2.5 transition cursor-pointer border-l-3 ${
                                 isSelected
-                                  ? 'bg-cyan-500/12 border-l-2 border-l-cyan-400'
-                                  : 'hover:bg-zinc-900/60 border-l-2 border-l-transparent'
+                                  ? isDone
+                                    ? 'bg-emerald-500/20 border-l-emerald-400'
+                                    : 'bg-rose-500/18 border-l-rose-400'
+                                  : isDone
+                                  ? 'bg-emerald-500/8 hover:bg-emerald-500/14 border-l-emerald-500/60'
+                                  : 'bg-rose-500/6 hover:bg-rose-500/12 border-l-rose-500/50'
                               }`}
                             >
                               <div className="flex items-start justify-between gap-2">
                                 <span
                                   className={`text-xs font-medium leading-snug ${
-                                    isDone ? 'text-zinc-400 line-through' : 'text-zinc-100'
+                                    isDone ? 'text-emerald-100' : 'text-rose-50'
                                   }`}
                                 >
-                                  <span className="font-mono font-bold text-cyan-400 mr-1">
-                                    {getOneNoteSymbolPrefix(sess.category, isDone)}
-                                  </span>
+                                  <span className="mr-1.5">{isDone ? '🟢' : '🔴'}</span>
                                   {sess.title}
                                 </span>
                                 {isDone && (
@@ -1468,8 +1522,8 @@ export default function NotebooksTab({
                               </div>
 
                               <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
-                                <span className={`text-[10px] px-1.5 py-0.5 rounded border ${cat.cls}`}>
-                                  {cat.label}
+                                <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${catMeta.badgeClass}`}>
+                                  {catMeta.icon} {catMeta.label}
                                   {sess.category === 'module' && sess.duration_mins > 0
                                     ? ` · ${sess.duration_mins}m`
                                     : ''}
@@ -1548,13 +1602,23 @@ export default function NotebooksTab({
                           ? ` (Block Wk ${selectedSession.block_week_number})`
                           : ''}
                       </span>
-                      <span
-                        className={`text-[10px] px-2 py-0.5 rounded-full border ${
-                          (CATEGORY_BADGES[selectedSession.category] || CATEGORY_BADGES.lecture).cls
+                      <select
+                        value={selectedSession.category || 'lecture'}
+                        onChange={(e) =>
+                          void handleChangeCategory(e.target.value as CurriculumSessionCategory)
+                        }
+                        aria-label="Edit session category"
+                        title="Change category label (syncs directly to Master Google Doc heading!)"
+                        className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border bg-[#0E1019] focus:outline-none cursor-pointer ${
+                          getSessionCategoryMeta(selectedSession.category).badgeClass
                         }`}
                       >
-                        {(CATEGORY_BADGES[selectedSession.category] || CATEGORY_BADGES.lecture).label}
-                      </span>
+                        {SESSION_CATEGORY_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value} className="bg-[#12131C] text-zinc-100">
+                            {opt.icon} {opt.label}
+                          </option>
+                        ))}
+                      </select>
                       {selectedSession.session_date && (
                         <span className="text-[11px] text-zinc-400">
                           {formatDateShort(selectedSession.session_date)}
@@ -1574,14 +1638,14 @@ export default function NotebooksTab({
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       onClick={handleToggleCompleted}
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer ${
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer ${
                         selectedSession.status_flags?.completed
-                          ? 'bg-emerald-500/20 text-emerald-200 border-emerald-500/40'
-                          : 'bg-zinc-900 text-zinc-300 border-zinc-700 hover:border-zinc-500'
+                          ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50 hover:bg-emerald-500/30'
+                          : 'bg-rose-500/20 text-rose-200 border-rose-400/50 hover:bg-rose-500/30'
                       }`}
+                      title="Toggle Complete (Green) vs Incomplete / In Progress (Red) — syncs to Master Google Doc!"
                     >
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      <span>{selectedSession.status_flags?.completed ? 'Completed' : 'Mark Done'}</span>
+                      <span>{selectedSession.status_flags?.completed ? '🟢 Complete' : '🔴 Incomplete'}</span>
                     </button>
 
                     {onJumpToSessionAnkiAudit && (
@@ -2045,11 +2109,11 @@ export default function NotebooksTab({
                 <p className="text-xs text-zinc-300 leading-relaxed">
                   Writes slide-aligned notes (or DSSG/ISGL answers) under{' '}
                   <code className="text-cyan-300 bg-zinc-900 px-1.5 py-0.5 rounded">
-                    {getOneNoteSymbolPrefix(
+                    {formatSessionDocHeadingTitle(
+                      selectedSession.title.slice(0, 48),
                       selectedSession.category,
                       Boolean(selectedSession.status_flags?.completed)
                     )}
-                    {selectedSession.title.slice(0, 48)}
                   </code>{' '}
                   inside your cumulative Semester Google Doc (black text — highlight actually-discussed content in{' '}
                   <span className="text-rose-400 font-semibold">RED</span> during class so Kevin-OS prioritizes it for Anki & NotebookLM).
@@ -2240,13 +2304,11 @@ export default function NotebooksTab({
                     onChange={(e) => setNewCategory(e.target.value as CurriculumSessionCategory)}
                     className="w-full bg-[#0A0A0D] border border-zinc-800 rounded-xl px-3 py-2 text-xs text-white"
                   >
-                    <option value="module">Online Module</option>
-                    <option value="lecture">Lecture</option>
-                    <option value="dssg">DSSG / CoW</option>
-                    <option value="isgl">ISGL</option>
-                    <option value="anatomy">Anatomy</option>
-                    <option value="clinical_skills">Clinical Skills</option>
-                    <option value="assignment">Assignment</option>
+                    {SESSION_CATEGORY_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.icon} {opt.label}
+                      </option>
+                    ))}
                   </select>
                 </div>
                 <div>
@@ -2535,15 +2597,13 @@ export default function NotebooksTab({
                               className="accent-emerald-400"
                             />
                             <div className="min-w-0">
-                              <div className="text-zinc-100 font-medium truncate">
-                                <span className="font-mono text-cyan-400 mr-1">
-                                  {getOneNoteSymbolPrefix(sess.category, Boolean(sess.status_flags?.completed))}
-                                </span>
-                                {sess.title}
+                              <div className="text-zinc-100 font-medium truncate flex items-center gap-1.5">
+                                <span>{sess.status_flags?.completed ? '🟢' : '🔴'}</span>
+                                <span className="truncate">{sess.title}</span>
                               </div>
                               <div className="flex items-center gap-1.5 mt-0.5">
-                                <span className={`text-[10px] px-1.5 py-0.2 rounded border ${cat.cls}`}>
-                                  {cat.label}
+                                <span className={`text-[10px] px-1.5 py-0.2 rounded border ${getSessionCategoryMeta(sess.category).badgeClass}`}>
+                                  {getSessionCategoryMeta(sess.category).icon} {getSessionCategoryMeta(sess.category).label}
                                 </span>
                                 <span className="text-[10px] text-zinc-500">
                                   {formatDateShort(sess.session_date)}

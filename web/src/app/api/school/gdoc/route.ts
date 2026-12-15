@@ -15,6 +15,7 @@ import {
   readSessionSectionFromTab,
   refreshWeekJumpIndexInTab,
   saveSemesterGdocStore,
+  updateSessionHeadingBannerInTab,
   upsertSessionSectionInTab,
 } from '@/lib/google-docs-school';
 import {
@@ -117,7 +118,8 @@ export async function POST(req: NextRequest) {
         | 'export_notebooklm'
         | 'audit_anki_from_red'
         | 'pull_session_section'
-        | 'save_workspace_notes';
+        | 'save_workspace_notes'
+        | 'sync_session_heading';
       semesterKey?: 'winter-2027' | 'fall-2026';
       existingDocumentId?: string;
       sessionId?: string;
@@ -1032,6 +1034,68 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
         message: gdocSynced
           ? `Saved & synced directly to Master Google Doc (${uniqueRed.length} red highlight${uniqueRed.length === 1 ? '' : 's'})!`
           : `Saved to Kevin-OS & Clerkship Vault (${uniqueRed.length} red highlights)${gdocError ? ` · Google Doc warning: ${gdocError}` : ''}.`,
+      });
+    }
+
+    // 8. Sync ONLY a Session's Heading Label & Green (Complete) / Red (Incomplete) Banner in Master Google Doc!
+    if (body.action === 'sync_session_heading') {
+      if (!body.sessionId) {
+        return NextResponse.json({ success: false, error: 'sessionId is required.' }, { status: 400 });
+      }
+      const [sessRes, store, clients] = await Promise.all([
+        sb.from('school_sessions').select('*').eq('id', body.sessionId).maybeSingle(),
+        loadSemesterGdocStore(),
+        getGoogleDocsAndDriveClients(),
+      ]);
+      const session = sessRes.data;
+      if (!session) {
+        return NextResponse.json({ success: false, error: 'Session not found.' }, { status: 404 });
+      }
+      if (!clients.connected || !clients.docs) {
+        return NextResponse.json({ success: true, updated: false });
+      }
+      const placement = classifySchulichSession(session.session_date, session.title);
+      const targetSem: 'winter-2027' | 'fall-2026' =
+        placement.semesterKey === 'fall-2026' ? 'fall-2026' : 'winter-2027';
+      const docCfg = store.bySemester[targetSem];
+      const targetTab = docCfg
+        ? resolveTabForSession(
+            docCfg,
+            placement.blockShortCode,
+            session.week_number || placement.semesterWeekNumber
+          )
+        : null;
+      if (!docCfg || !targetTab) {
+        return NextResponse.json({ success: true, updated: false });
+      }
+
+      const isCompleted = Boolean(session.status_flags?.completed);
+      const newHeadingTitle = formatOneNoteHeadingTitle(session.title, session.category, isCompleted);
+      const upd = await updateSessionHeadingBannerInTab({
+        docs: clients.docs,
+        documentId: docCfg.documentId,
+        tabId: targetTab.tabId,
+        sessionTitle: session.title,
+        newHeadingTitle,
+        weekTitle: targetTab.tabTitle,
+      });
+
+      if (upd.updated) {
+        await sb
+          .from('school_notebooks')
+          .update({
+            md_mirror_path: upd.tabUrl,
+            is_completed: isCompleted,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('session_id', session.id);
+      }
+
+      return NextResponse.json({
+        success: true,
+        updated: upd.updated,
+        tabUrl: upd.tabUrl,
+        headingTitle: newHeadingTitle,
       });
     }
 

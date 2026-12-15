@@ -224,7 +224,7 @@ function MedSchoolCommandCenterInner() {
                   </span>
                 </h1>
                 <p className="text-xs text-zinc-400">
-                  Elentra · OneNote Workspace · Study Studio · Timer · DSSG/ISGL · Q-Bank · Anki Studio · Clerkship Vault
+                  Elentra · Split-Screen Workspace · Study Studio · Timer · DSSG/ISGL · Q-Bank · Anki Studio · Clerkship Vault
                 </p>
               </div>
             </div>
@@ -307,13 +307,15 @@ function MedSchoolCommandCenterInner() {
         </div>
       </header>
 
-      {/* Main Container (expands cleanly to widescreen for OneNote Split-Screen & NotebookLM 3-Pane Studio!) */}
+      {/* Main Container (expands 100% edge-to-edge on ultrawide monitors for Split-Screen Workspace, Studio & Lectures!) */}
       <main
-        className={`${
+        className={
           activeTab === 'workspace' || activeTab === 'studio'
-            ? 'max-w-[1720px] px-3 sm:px-5 py-4'
-            : 'max-w-7xl px-4 sm:px-8 py-6'
-        } mx-auto space-y-6`}
+            ? 'w-full max-w-none px-2 sm:px-3 py-2 space-y-2'
+            : activeTab === 'notebooks'
+            ? 'w-full max-w-none px-3 sm:px-5 py-4 space-y-5'
+            : 'max-w-7xl mx-auto px-4 sm:px-8 py-6 space-y-6'
+        }
       >
         {needsMigration && (
           <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/35 text-xs space-y-1.5">
@@ -353,6 +355,7 @@ function MedSchoolCommandCenterInner() {
         {activeTab === 'workspace' && (
           <NotebookWorkspaceTab
             initialSessionId={focusedNotebookSessionId}
+            headerCompact={headerCompact}
             onJumpToAnkiInbox={() => {
               setAnkiInitialSubTab('ai');
               setTab('anki');
@@ -362,6 +365,7 @@ function MedSchoolCommandCenterInner() {
 
         {activeTab === 'studio' && (
           <StudyStudioTab
+            headerCompact={headerCompact}
             onOpenInWorkspace={(sessionId) => {
               setFocusedNotebookSessionId(sessionId);
               setTab('workspace');
