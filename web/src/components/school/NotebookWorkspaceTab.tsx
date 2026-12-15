@@ -39,7 +39,9 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  DEDICATED_WORKSPACE_TABS,
   SESSION_CATEGORY_OPTIONS,
+  getBlockReviewTabTitle,
   getSessionCategoryMeta,
 } from '@/lib/schulich-curriculum';
 import type {
@@ -311,6 +313,12 @@ export default function NotebookWorkspaceTab({
   const [semesterView, setSemesterView] = useState<'winter-2027' | 'fall-2026'>('winter-2027');
   const [collapsedBlocks, setCollapsedBlocks] = useState<Record<string, boolean>>({});
   const [collapsedWeeks, setCollapsedWeeks] = useState<Record<string, boolean>>({});
+  const [collapsedDedicated, setCollapsedDedicated] = useState<Record<string, boolean>>({
+    clinical_skills: true,
+    anatomy: true,
+    isgl: true,
+  });
+  const [syncingDocTabs, setSyncingDocTabs] = useState(false);
   const [selectedSession, setSelectedSession] = useState<SchoolSession | null>(null);
 
   // Add New Lecture / Assignment Modal State
@@ -590,9 +598,34 @@ export default function NotebookWorkspaceTab({
     return Array.from(map.values());
   }, [semesterSessions]);
 
-  // Organize 3-level hierarchy: Block -> Week -> Sessions (respects active Category, Status & Tag filters!)
+  // Dedicated Reference & Longitudinal Hub Sections (Nicole's Notes, Clinical Skills, Anatomy, ISGL — matches OneNote top tabs!)
+  const dedicatedSections = useMemo(() => {
+    return DEDICATED_WORKSPACE_TABS.map((def) => {
+      const items = filteredSemesterSessions.filter((s) => {
+        const uid = String(s.elentra_uid || '').toLowerCase();
+        if (def.key === 'nicoles_notes') {
+          return uid.includes('dedicated:') && uid.includes('nicoles_notes') || /nicole'?s\s*notes/i.test(s.title);
+        }
+        if (def.key === 'clinical_skills') {
+          return (uid.includes('dedicated:') && uid.includes('clinical_skills')) || s.category === 'clinical_skills';
+        }
+        if (def.key === 'anatomy') {
+          return (uid.includes('dedicated:') && uid.includes('anatomy')) || s.category === 'anatomy';
+        }
+        return (uid.includes('dedicated:') && uid.includes('isgl')) || s.category === 'isgl';
+      });
+      return { ...def, items };
+    });
+  }, [filteredSemesterSessions]);
+
+  // Organize 3-level hierarchy: Block -> [PT/Exam Review + Week 1..N] -> Sessions
   const oneNoteTree = useMemo(() => {
-    const inSem = filteredSemesterSessions;
+    const inSem = filteredSemesterSessions.filter((s) => {
+      const uid = String(s.elentra_uid || '').toLowerCase();
+      // Keep dedicated top-level hubs cleanly in the top Dedicated section (not duplicated under Block Week 1!)
+      if (uid.startsWith('dedicated:')) return false;
+      return true;
+    });
     const blockOrder: Record<string, number> = {
       Cardio: 1,
       Resp: 2,
@@ -611,6 +644,8 @@ export default function NotebookWorkspaceTab({
         name: string;
         color: string;
         order: number;
+        reviewTitle: string;
+        reviewItems: SchoolSession[];
         weeks: Map<number, { weekNumber: number; weekRange: string; items: SchoolSession[] }>;
       }
     >();
@@ -625,10 +660,19 @@ export default function NotebookWorkspaceTab({
           name,
           color: BLOCK_COLORS[code] || '#06b6d4',
           order: blockOrder[code] ?? 99,
+          reviewTitle: getBlockReviewTabTitle(code),
+          reviewItems: [],
           weeks: new Map(),
         };
         blkMap.set(code, blk);
       }
+
+      const uid = String(s.elentra_uid || '').toLowerCase();
+      if (uid.startsWith('ptreview:') || s.week_number === 0) {
+        blk.reviewItems.push(s);
+        continue;
+      }
+
       const wkNum = s.week_number || 1;
       let wk = blk.weeks.get(wkNum);
       if (!wk) {
@@ -642,6 +686,11 @@ export default function NotebookWorkspaceTab({
       .sort((a, b) => a.order - b.order)
       .map((b) => ({
         ...b,
+        reviewItems: b.reviewItems.sort((a, b2) => {
+          const rank = (u?: string | null) =>
+            String(u || '').includes('pt_review') ? 0 : String(u || '').includes('weekly_quizzes') ? 1 : 2;
+          return rank(a.elentra_uid) - rank(b2.elentra_uid);
+        }),
         weeksList: Array.from(b.weeks.values()).sort((a, b2) => a.weekNumber - b2.weekNumber),
       }));
   }, [filteredSemesterSessions]);
@@ -1091,6 +1140,66 @@ export default function NotebookWorkspaceTab({
     } finally {
       setCreatingSession(false);
     }
+  };
+
+  const handleSyncMasterDocTabs = async () => {
+    if (syncingDocTabs) return;
+    setSyncingDocTabs(true);
+    setWorkspaceError(null);
+    try {
+      const res = await fetch('/api/school/gdoc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'init_semester_doc',
+          semesterKey: semesterView,
+        }),
+      });
+      const data = await res.json();
+      if (!data.success) throw new Error(data.error || 'Could not sync Master Google Doc tabs.');
+      setWorkspaceStatus(data.message || 'Synced Dedicated & PT Review tabs to Master Google Doc!');
+      await loadSessions();
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : 'Tab sync failed.');
+    } finally {
+      setSyncingDocTabs(false);
+    }
+  };
+
+  const handleLinkFileIntoNotes = (mat: SchoolMaterial) => {
+    const href = mat.gdrive_file_id
+      ? /^https?:\/\//i.test(mat.gdrive_file_id)
+        ? mat.gdrive_file_id
+        : `https://drive.google.com/file/d/${mat.gdrive_file_id}/view`
+      : mat.local_path && /^https?:\/\//i.test(mat.local_path)
+      ? mat.local_path
+      : '';
+    if (!href) {
+      setWorkspaceError('This file does not have a Drive or web link yet — upload it via the Upload button to generate one.');
+      return;
+    }
+    insertAtCursor(`\n- 📄 [${mat.file_name} — Open Full PDF/Doc](${href})\n`);
+    setWorkspaceStatus(`Linked "${mat.file_name}" in your notes — press Save → GDoc (Ctrl+S) to add the clickable link to your Master Google Doc!`);
+  };
+
+  const handleImportDocTextIntoNotes = (mat: SchoolMaterial) => {
+    const slides = (Array.isArray(mat.slides_json) ? mat.slides_json : []) as SlideAsset[];
+    let raw = String(mat.extracted_text || '').trim();
+    if (!raw && slides.length > 0) {
+      raw = slides
+        .map((sl) => `## Page ${sl.slideNumber}\n${String(sl.text || '').trim()}`)
+        .filter((s) => s.length > 12)
+        .join('\n\n');
+    }
+    if (!raw) {
+      setWorkspaceError('No selectable text was found in this file (it may be a scanned image PDF — use "Insert Slide" on individual pages instead!).');
+      return;
+    }
+    const cleanChunk = raw.slice(0, 16000);
+    insertAtCursor(`\n## 📄 Imported from ${mat.file_name}\n\n${cleanChunk}\n`);
+    setWorkspaceStatus(
+      `Imported text from "${mat.file_name}" into your notes — edit/highlight in RED and press Save → GDoc (Ctrl+S) to sync into your Master Google Doc!`
+    );
   };
 
   const handleQuickUpload = async (files: FileList | null) => {
@@ -1900,6 +2009,29 @@ export default function NotebookWorkspaceTab({
                   </div>
                 )}
 
+                {activeMaterial && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => handleLinkFileIntoNotes(activeMaterial)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-cyan-500/12 hover:bg-cyan-500/24 border border-cyan-500/35 text-[10px] font-semibold text-cyan-200 cursor-pointer"
+                      title="Insert a clickable Google Drive link to this full PDF/Word doc inside your Google Doc notes"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      <span>Link in GDoc</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleImportDocTextIntoNotes(activeMaterial)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/28 border border-indigo-400/40 text-[10px] font-semibold text-indigo-100 cursor-pointer"
+                      title="Import extracted text from this Word doc or PDF into your editable left Notes pane & Master Google Doc"
+                    >
+                      <FileText className="h-3 w-3" />
+                      <span>Import Text</span>
+                    </button>
+                  </>
+                )}
+
                 {selectedSession?.panopto_url && (
                   <a
                     href={selectedSession.panopto_url}
@@ -2441,6 +2573,16 @@ export default function NotebookWorkspaceTab({
                 <div className="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
+                    disabled={syncingDocTabs}
+                    onClick={() => void handleSyncMasterDocTabs()}
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/35 text-[10px] font-semibold text-indigo-200 disabled:opacity-50 cursor-pointer"
+                    title="Ensure Nicole's Notes, Clinical Skills, Anatomy, ISGL & all PT/Exam Review tabs exist in your Master Google Doc"
+                  >
+                    <Sparkles className={`h-2.5 w-2.5 ${syncingDocTabs ? 'animate-spin' : ''}`} />
+                    <span>{syncingDocTabs ? 'Syncing...' : 'Doc Tabs'}</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => openAddItemModal()}
                     className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[10px] font-semibold text-cyan-200 cursor-pointer"
                     title="Add a new lecture or assignment to a week"
@@ -2665,33 +2807,208 @@ export default function NotebookWorkspaceTab({
                   })}
                 </div>
               ) : (
-                oneNoteTree.map((blk) => {
-                  const isBlkCollapsed = !hasActiveFilters && Boolean(collapsedBlocks[blk.code]);
-                  return (
-                    <div key={blk.code} className="rounded-xl bg-[#0B0C12] border border-zinc-800/70 overflow-hidden">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setCollapsedBlocks((prev) => ({ ...prev, [blk.code]: !prev[blk.code] }))
-                        }
-                        className="w-full px-2.5 py-2 bg-[#141520] hover:bg-[#191B29] flex items-center gap-2 text-left cursor-pointer relative"
-                      >
-                        <span
-                          className="absolute left-0 top-1.5 bottom-1.5 w-1 rounded-r-full"
-                          style={{ backgroundColor: blk.color }}
-                        />
-                        {isBlkCollapsed ? (
-                          <ChevronRight className="h-3.5 w-3.5 text-zinc-500 shrink-0 ml-1" />
-                        ) : (
-                          <ChevronDown className="h-3.5 w-3.5 text-zinc-300 shrink-0 ml-1" />
-                        )}
-                        <span className="text-xs font-bold text-white truncate flex-1">{blk.name}</span>
-                        <span className="text-[10px] text-zinc-500 font-mono">{blk.weeksList.length}w</span>
-                      </button>
+                <>
+                  {/* Top Dedicated Separate Tabs: Nicole's Notes, Clinical Skills, Anatomy, ISGL! */}
+                  <div className="space-y-1 pb-1.5 mb-1.5 border-b border-zinc-800/80">
+                    {dedicatedSections.map((sec) => {
+                      const isOpen = hasActiveFilters || !collapsedDedicated[sec.key];
+                      const primaryHub = sec.items[0] || null;
+                      return (
+                        <div
+                          key={sec.key}
+                          className="rounded-xl bg-[#0B0C12] border border-zinc-800/80 overflow-hidden"
+                        >
+                          <div className="w-full px-2.5 py-1.5 bg-[#141522] hover:bg-[#191B2C] flex items-center gap-2 relative">
+                            <span
+                              className="absolute left-0 top-1.5 bottom-1.5 w-1 rounded-r-full"
+                              style={{ backgroundColor: sec.color }}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (sec.items.length === 1 && primaryHub) {
+                                  void selectSession(primaryHub);
+                                } else {
+                                  setCollapsedDedicated((prev) => ({
+                                    ...prev,
+                                    [sec.key]: !prev[sec.key],
+                                  }));
+                                }
+                              }}
+                              className="flex items-center gap-1.5 flex-1 min-w-0 text-left ml-1 cursor-pointer"
+                            >
+                              {sec.items.length > 1 &&
+                                (isOpen ? (
+                                  <ChevronDown className="h-3 w-3 text-zinc-400 shrink-0" />
+                                ) : (
+                                  <ChevronRight className="h-3 w-3 text-zinc-500 shrink-0" />
+                                ))}
+                              <span className="text-xs shrink-0">{sec.icon}</span>
+                              <span
+                                className={`text-xs font-bold truncate ${
+                                  primaryHub && selectedSession?.id === primaryHub.id
+                                    ? 'text-cyan-300'
+                                    : 'text-white'
+                                }`}
+                              >
+                                {sec.title}
+                              </span>
+                            </button>
+                            <span className="text-[10px] text-zinc-500 font-mono shrink-0">
+                              {sec.items.length}
+                            </span>
+                          </div>
 
-                      {!isBlkCollapsed && (
-                        <div className="p-1.5 space-y-1">
-                          {blk.weeksList.map((wk) => {
+                          {isOpen && sec.items.length > 1 && (
+                            <div className="p-1.5 space-y-1">
+                              {sec.items.map((sess) => {
+                                const isSelected = selectedSession?.id === sess.id;
+                                const isDone = Boolean(sess.status_flags?.completed);
+                                return (
+                                  <div
+                                    key={sess.id}
+                                    onClick={() => void selectSession(sess)}
+                                    className={`flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] transition cursor-pointer border ${
+                                      isSelected
+                                        ? isDone
+                                          ? 'bg-emerald-500/22 border-emerald-400/70 text-white font-semibold'
+                                          : 'bg-rose-500/20 border-rose-400/70 text-white font-semibold'
+                                        : isDone
+                                        ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-100 hover:bg-emerald-500/18'
+                                        : 'bg-rose-500/8 border-rose-500/25 text-rose-100 hover:bg-rose-500/16'
+                                    }`}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void handleToggleCompleted(sess);
+                                      }}
+                                      className={`h-3.5 w-3.5 rounded-full flex items-center justify-center text-[8px] shrink-0 border cursor-pointer ${
+                                        isDone
+                                          ? 'bg-emerald-500/30 border-emerald-400 text-emerald-200'
+                                          : 'bg-rose-500/25 border-rose-400 text-rose-200'
+                                      }`}
+                                    >
+                                      {isDone ? '✓' : '•'}
+                                    </button>
+                                    <span className="truncate flex-1" title={sess.title}>
+                                      {sess.title}
+                                    </span>
+                                    {(sess.material_count || 0) > 0 && (
+                                      <span className="text-[9px] font-mono text-cyan-300 shrink-0">
+                                        📎{sess.material_count}
+                                      </span>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Block -> [PT / Exam Review + Weeks] Hierarchy */}
+                  {oneNoteTree.map((blk) => {
+                    const isBlkCollapsed = !hasActiveFilters && Boolean(collapsedBlocks[blk.code]);
+                    const revKey = `${blk.code}|PT_REVIEW`;
+                    const isRevCollapsed = !hasActiveFilters && Boolean(collapsedWeeks[revKey]);
+                    return (
+                      <div key={blk.code} className="rounded-xl bg-[#0B0C12] border border-zinc-800/70 overflow-hidden">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCollapsedBlocks((prev) => ({ ...prev, [blk.code]: !prev[blk.code] }))
+                          }
+                          className="w-full px-2.5 py-2 bg-[#141520] hover:bg-[#191B29] flex items-center gap-2 text-left cursor-pointer relative"
+                        >
+                          <span
+                            className="absolute left-0 top-1.5 bottom-1.5 w-1 rounded-r-full"
+                            style={{ backgroundColor: blk.color }}
+                          />
+                          {isBlkCollapsed ? (
+                            <ChevronRight className="h-3.5 w-3.5 text-zinc-500 shrink-0 ml-1" />
+                          ) : (
+                            <ChevronDown className="h-3.5 w-3.5 text-zinc-300 shrink-0 ml-1" />
+                          )}
+                          <span className="text-xs font-bold text-white truncate flex-1">{blk.name}</span>
+                          <span className="text-[10px] text-zinc-500 font-mono">{blk.weeksList.length}w</span>
+                        </button>
+
+                        {!isBlkCollapsed && (
+                          <div className="p-1.5 space-y-1">
+                            {/* Dedicated Per-Block PT / Exam Review Section (PT Review, Weekly Quizzes, Practice Questions) */}
+                            {blk.reviewItems.length > 0 && (
+                              <div className="rounded-lg bg-amber-500/6 border border-amber-500/20 p-1">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCollapsedWeeks((prev) => ({ ...prev, [revKey]: !prev[revKey] }))
+                                  }
+                                  className="w-full px-1.5 py-1 rounded hover:bg-amber-500/10 flex items-center justify-between text-[11px] font-bold text-amber-200 cursor-pointer"
+                                >
+                                  <span className="flex items-center gap-1.5">
+                                    {isRevCollapsed ? (
+                                      <ChevronRight className="h-3 w-3 text-amber-400/70" />
+                                    ) : (
+                                      <ChevronDown className="h-3 w-3 text-amber-400" />
+                                    )}
+                                    <span>🎯 {blk.reviewTitle}</span>
+                                  </span>
+                                  <span className="text-[10px] text-amber-300/70 font-mono">
+                                    {blk.reviewItems.length}
+                                  </span>
+                                </button>
+                                {!isRevCollapsed && (
+                                  <div className="pl-2 pr-0.5 py-0.5 space-y-1">
+                                    {blk.reviewItems.map((sess) => {
+                                      const isSelected = selectedSession?.id === sess.id;
+                                      const isDone = Boolean(sess.status_flags?.completed);
+                                      return (
+                                        <div
+                                          key={sess.id}
+                                          onClick={() => void selectSession(sess)}
+                                          className={`flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] transition cursor-pointer border ${
+                                            isSelected
+                                              ? isDone
+                                                ? 'bg-emerald-500/22 border-emerald-400/70 text-white font-semibold'
+                                                : 'bg-amber-500/22 border-amber-400/70 text-white font-semibold'
+                                              : isDone
+                                              ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-100 hover:bg-emerald-500/18'
+                                              : 'bg-zinc-900/70 border-zinc-800 text-amber-100/90 hover:bg-amber-500/12'
+                                          }`}
+                                        >
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              void handleToggleCompleted(sess);
+                                            }}
+                                            className={`h-3.5 w-3.5 rounded-full flex items-center justify-center text-[8px] shrink-0 border cursor-pointer ${
+                                              isDone
+                                                ? 'bg-emerald-500/30 border-emerald-400 text-emerald-200'
+                                                : 'bg-rose-500/25 border-rose-400 text-rose-200'
+                                            }`}
+                                          >
+                                            {isDone ? '✓' : '•'}
+                                          </button>
+                                          <span className="truncate flex-1">{sess.title}</span>
+                                          {(sess.material_count || 0) > 0 && (
+                                            <span className="text-[9px] font-mono text-cyan-300 shrink-0">
+                                              📎{sess.material_count}
+                                            </span>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            {blk.weeksList.map((wk) => {
                             const wkKey = `${blk.code}|W${wk.weekNumber}`;
                             const isWkCollapsed = !hasActiveFilters && Boolean(collapsedWeeks[wkKey]);
                             return (
@@ -2818,7 +3135,8 @@ export default function NotebookWorkspaceTab({
                       )}
                     </div>
                   );
-                })
+                })}
+                </>
               )}
             </div>
           </aside>

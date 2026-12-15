@@ -123,9 +123,7 @@ export class InteractiveModuleCaptureManager {
   getDestDir(ctx) {
     const termDir =
       ctx?.semesterKey === 'fall-2026' ? 'Foundations of Medicine' : 'Principles of Medicine';
-    const blkDir = sanitizeFileName(ctx?.blockName || 'Active Block', 'Active Block');
-    const wkDir = ctx?.weekNumber ? `Week ${ctx.weekNumber}` : 'General';
-    return path.join(ONEDRIVE_SCHULICH_ROOT, 'First Year', termDir, blkDir, wkDir);
+    return path.join(ONEDRIVE_SCHULICH_ROOT, 'First Year', termDir);
   }
 
   sendToolbarStatus(message, tone = 'info') {
@@ -161,14 +159,14 @@ export class InteractiveModuleCaptureManager {
     ses.on('will-download', (_event, item) => {
       if (!this.activeContext || !this.activeWindow || this.activeWindow.isDestroyed()) return;
       const ctx = { ...this.activeContext };
-      const destDir = path.join(this.getDestDir(ctx), 'Downloads');
-      fs.mkdirSync(destDir, { recursive: true });
-
       const rawName = item.getFilename() || `${ctx.sessionTitle}.pdf`;
       const safeName = sanitizeFileName(
         /^file-event\.php/i.test(rawName) ? `${ctx.sessionTitle}.pdf` : rawName,
         'download.pdf'
       );
+      const preCls = classifyModuleAttachment(safeName, '', ctx.category || 'lecture');
+      const destDir = path.join(this.getDestDir(ctx), preCls.subfolder || 'Lecture Slides');
+      fs.mkdirSync(destDir, { recursive: true });
       const savePath = path.join(destDir, safeName);
       markManagedFilePath(savePath);
       item.setSavePath(savePath);

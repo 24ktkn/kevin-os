@@ -544,11 +544,7 @@ export class ElentraPanoptoPuller {
         t.semester_key === 'fall-2026'
           ? 'Foundations of Medicine'
           : 'Principles of Medicine';
-      const blkDir = (t.block_name || 'Active Block').replace(/[<>:"/\\|?*]+/g, '').trim();
-      const wkDir = t.week_number ? `Week ${t.week_number}` : '';
-      const eventRoot = t.week_number
-        ? path.join(ONEDRIVE_SCHULICH_ROOT, 'First Year', termDir, blkDir, wkDir)
-        : path.join(ONEDRIVE_SCHULICH_ROOT, blockSubpath);
+      const eventRoot = path.join(ONEDRIVE_SCHULICH_ROOT, 'First Year', termDir);
 
       const eventUrl = t.elentraUrl || '';
       const directPanopto = (t.description || '').match(/https?:\/\/[^\s<>"']*panopto\.com[^\s<>"')]+/i)?.[0] || '';

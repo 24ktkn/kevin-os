@@ -348,6 +348,130 @@ export function extractElentraModuleMinutes(summary: string): number | null {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
+/**
+ * Kevin's exact 7 flat course folder headings inside OneDrive & Google Drive:
+ * Anatomy | Clinical Skills | DSSG | ISGL | Lecture Slides | Practice | Readings
+ */
+export const KEVIN_COURSE_FOLDERS = [
+  'Anatomy',
+  'Clinical Skills',
+  'DSSG',
+  'ISGL',
+  'Lecture Slides',
+  'Practice',
+  'Readings',
+] as const;
+
+export type KevinCourseFolder = (typeof KEVIN_COURSE_FOLDERS)[number];
+
+export function resolveCourseFolderName(
+  category?: string | null,
+  fileType?: string | null,
+  fileName = ''
+): KevinCourseFolder {
+  const cat = String(category || '').toLowerCase();
+  const ft = String(fileType || '').toLowerCase();
+  const fn = String(fileName || '').toLowerCase();
+
+  if (cat === 'anatomy' || ft === 'anatomy_lab' || /\banatomy\b|cadaver|dissection|bell\s*ringer/.test(fn)) {
+    return 'Anatomy';
+  }
+  if (cat === 'clinical_skills' || /clinical\s*skills|\bcs1\b|\bcs2\b|\btosce\b|\bosce\b/.test(fn)) {
+    return 'Clinical Skills';
+  }
+  if (cat === 'dssg' || ft === 'dssg_guide' || /\bdssg\b|case\s*of\s*the\s*week|\bcotw\b/.test(fn)) {
+    return 'DSSG';
+  }
+  if (cat === 'isgl' || ft === 'isgl_module' || /\bisgl\b/.test(fn)) {
+    return 'ISGL';
+  }
+  if (
+    cat === 'practice' ||
+    cat === 'assignment' ||
+    ft === 'practice_qs' ||
+    /\bquiz\b|\bpractice\b|\bqbank\b|progress\s*test|\bpt\s*\d\b|nicole/.test(fn)
+  ) {
+    return 'Practice';
+  }
+  if (cat === 'reading' || ft === 'reading' || /\breadings?\b|\bcase\s*reports?\b|\barticles?\b/.test(fn)) {
+    return 'Readings';
+  }
+  return 'Lecture Slides';
+}
+
+export type DedicatedTabKey = 'nicoles_notes' | 'clinical_skills' | 'anatomy' | 'isgl';
+
+export interface DedicatedTabDefinition {
+  key: DedicatedTabKey;
+  title: string;
+  icon: string;
+  color: string;
+  defaultCategory: 'reading' | 'clinical_skills' | 'anatomy' | 'isgl';
+  subtitle: string;
+}
+
+export const DEDICATED_WORKSPACE_TABS: DedicatedTabDefinition[] = [
+  {
+    key: 'nicoles_notes',
+    title: "Nicole's Notes",
+    icon: '📘',
+    color: '#f43f5e',
+    defaultCategory: 'reading',
+    subtitle: 'High-level in-house review PDF & consolidated study aide',
+  },
+  {
+    key: 'clinical_skills',
+    title: 'Clinical Skills',
+    icon: '🩺',
+    color: '#f59e0b',
+    defaultCategory: 'clinical_skills',
+    subtitle: 'CS1 / CS2 / TOSCE / Interviewing & physical exam notes',
+  },
+  {
+    key: 'anatomy',
+    title: 'Anatomy',
+    icon: '🦴',
+    color: '#eab308',
+    defaultCategory: 'anatomy',
+    subtitle: 'Gross anatomy labs, cadaver dissection & bell-ringer prep',
+  },
+  {
+    key: 'isgl',
+    title: 'ISGL',
+    icon: '🔬',
+    color: '#10b981',
+    defaultCategory: 'isgl',
+    subtitle: 'Longitudinal ISGL sessions, prep guides & small-group notes',
+  },
+];
+
+export function getBlockReviewTabTitle(blockShortCode: string): string {
+  switch (String(blockShortCode || '').toLowerCase()) {
+    case 'cardio':
+      return 'PT 1 Review';
+    case 'resp':
+      return 'PT 2 Review';
+    case 'gi':
+      return 'PT 3 Review';
+    case 'gu':
+      return 'PT 4 Review';
+    case 'review':
+      return 'Final Exam Review';
+    case 'fom':
+      return 'PT 1 Review';
+    case 'heme':
+      return 'PT 2 Review';
+    case 'i&i':
+      return 'Final Exam Review';
+    default:
+      return 'PT / Exam Review';
+  }
+}
+
+export function getBlockReviewSectionTitles(blockShortCode: string): string[] {
+  return [getBlockReviewTabTitle(blockShortCode), 'Weekly Quizzes', 'Practice Questions'];
+}
+
 export interface SessionCategoryMeta {
   value:
     | 'module'

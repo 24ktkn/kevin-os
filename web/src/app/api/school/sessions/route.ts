@@ -161,10 +161,13 @@ export async function GET(req: NextRequest) {
       semesterCounts[effectiveSemesterKey] += 1;
       semesterCounts.all += 1;
 
-      const effectiveWeek =
-        typeof s.week_number === 'number' && s.week_number > 0
-          ? s.week_number
-          : placement.semesterWeekNumber;
+      const uidStr = String(s.elentra_uid || '');
+      const isSpecialHub = uidStr.startsWith('dedicated:') || uidStr.startsWith('ptreview:');
+      const effectiveWeek = isSpecialHub
+        ? 0
+        : typeof s.week_number === 'number' && s.week_number > 0
+        ? s.week_number
+        : placement.semesterWeekNumber;
 
       const customTags = sanitizeCustomTags(
         (s.status_flags as { custom_tags?: unknown } | null)?.custom_tags

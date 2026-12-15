@@ -19,8 +19,11 @@ import {
   upsertSessionSectionInTab,
 } from '@/lib/google-docs-school';
 import {
+  DEDICATED_WORKSPACE_TABS,
+  SCHULICH_2026_2027_BLOCKS,
   classifySchulichSession,
   formatOneNoteHeadingTitle,
+  getBlockReviewSectionTitles,
 } from '@/lib/schulich-curriculum';
 import { cleanTaskTitle, titlesMatch } from '@/lib/date-utils';
 import { POST as ankiAuditPost } from '@/app/api/anki/audit/route';
@@ -67,8 +70,41 @@ export async function GET() {
 function resolveTabForSession(
   docCfg: SemesterMasterDocConfig,
   blockShortCode: string,
-  weekNumber: number
+  weekNumber: number,
+  sessionMeta?: { elentra_uid?: string | null; category?: string | null; title?: string | null }
 ): { tabId: string; tabTitle: string; tabUrl: string } | null {
+  const uid = String(sessionMeta?.elentra_uid || '').toLowerCase();
+  const cat = String(sessionMeta?.category || '').toLowerCase();
+  const titleLow = String(sessionMeta?.title || '').toLowerCase();
+
+  // 1. Dedicated top-level tabs: Nicole's Notes, Clinical Skills, Anatomy, ISGL!
+  if (docCfg.dedicatedTabs) {
+    if (uid.includes('dedicated:') && uid.includes('nicoles_notes') || /nicole'?s\s*notes/i.test(titleLow)) {
+      const dt = docCfg.dedicatedTabs.nicoles_notes;
+      if (dt?.tabId) {
+        return { tabId: dt.tabId, tabTitle: dt.title, tabUrl: buildGoogleDocTabUrl(docCfg.documentId, dt.tabId) };
+      }
+    }
+    if ((uid.includes('dedicated:') && uid.includes('clinical_skills')) || cat === 'clinical_skills') {
+      const dt = docCfg.dedicatedTabs.clinical_skills;
+      if (dt?.tabId) {
+        return { tabId: dt.tabId, tabTitle: dt.title, tabUrl: buildGoogleDocTabUrl(docCfg.documentId, dt.tabId) };
+      }
+    }
+    if ((uid.includes('dedicated:') && uid.includes('anatomy')) || cat === 'anatomy') {
+      const dt = docCfg.dedicatedTabs.anatomy;
+      if (dt?.tabId) {
+        return { tabId: dt.tabId, tabTitle: dt.title, tabUrl: buildGoogleDocTabUrl(docCfg.documentId, dt.tabId) };
+      }
+    }
+    if ((uid.includes('dedicated:') && uid.includes('isgl')) || cat === 'isgl') {
+      const dt = docCfg.dedicatedTabs.isgl;
+      if (dt?.tabId) {
+        return { tabId: dt.tabId, tabTitle: dt.title, tabUrl: buildGoogleDocTabUrl(docCfg.documentId, dt.tabId) };
+      }
+    }
+  }
+
   const blk =
     docCfg.blocks[blockShortCode] ||
     Object.values(docCfg.blocks).find(
@@ -76,6 +112,20 @@ function resolveTabForSession(
     );
   if (!blk) return null;
 
+  // 2. Block PT / Exam Review subtab (PT Review, Weekly Quizzes, Practice Questions)!
+  const isPtReviewItem =
+    uid.startsWith('ptreview:') ||
+    (cat === 'practice' &&
+      /^(?:pt\s*\d+\s*review|final\s*exam\s*review|weekly\s*quizzes|practice\s*questions)$/i.test(titleLow.trim()));
+  if (isPtReviewItem && blk.reviewTab?.tabId) {
+    return {
+      tabId: blk.reviewTab.tabId,
+      tabTitle: `${blk.blockName} → ${blk.reviewTab.title}`,
+      tabUrl: buildGoogleDocTabUrl(docCfg.documentId, blk.reviewTab.tabId),
+    };
+  }
+
+  // 3. Regular Block -> Week subtab
   const wk = blk.weeks[String(weekNumber)] || Object.values(blk.weeks)[0];
   if (wk?.tabId) {
     return {
@@ -92,6 +142,82 @@ function resolveTabForSession(
     };
   }
   return null;
+}
+
+/**
+ * Ensures Kevin's 4 dedicated workspace cards (Nicole's Notes, Clinical Skills, Anatomy, ISGL)
+ * AND each Block's 3 PT/Exam Review pages (PT Review, Weekly Quizzes, Practice Questions)
+ * exist cleanly in `school_sessions` so he can upload PDFs/Word docs onto them side-by-side!
+ */
+async function ensureDedicatedAndReviewSessions(
+  sb: NonNullable<typeof supabaseAdmin>,
+  semesterKey: 'winter-2027' | 'fall-2026'
+) {
+  const semBlocks = SCHULICH_2026_2027_BLOCKS.filter((b) => b.semesterKey === semesterKey);
+  const anchorDate = semesterKey === 'fall-2026' ? '2026-08-31' : '2027-01-04';
+  const { data: dbBlocks } = await sb.from('school_blocks').select('id, short_code');
+  const blockIdByCode = new Map<string, string>();
+  for (const b of dbBlocks || []) {
+    if (b.short_code && b.id) blockIdByCode.set(String(b.short_code).toLowerCase(), String(b.id));
+  }
+
+  const rows: Array<Record<string, unknown>> = [];
+
+  // 1. 4 Dedicated Top-Level Tabs
+  for (const def of DEDICATED_WORKSPACE_TABS) {
+    rows.push({
+      elentra_uid: `dedicated:${semesterKey}:${def.key}`,
+      block_id: null,
+      session_code: def.key.toUpperCase(),
+      week_number: 0,
+      title: def.title,
+      category: def.defaultCategory,
+      lecturer: '',
+      session_date: anchorDate,
+      duration_mins: 60,
+      elentra_url: '',
+      panopto_url: '',
+      panopto_delivery_id: '',
+      objectives: [def.subtitle],
+      mcc_presentations: [],
+      anki_deck_name: '',
+      updated_at: new Date().toISOString(),
+    });
+  }
+
+  // 2. Per-Block PT / Exam Review 3 Pages (PT Review, Weekly Quizzes, Practice Questions — NO weekly lecture questions!)
+  for (const blk of semBlocks) {
+    const blkId = blockIdByCode.get(blk.shortCode.toLowerCase()) || null;
+    const secTitles = getBlockReviewSectionTitles(blk.shortCode);
+    const slugKeys = ['pt_review', 'weekly_quizzes', 'practice_questions'];
+    secTitles.forEach((secTitle, idx) => {
+      rows.push({
+        elentra_uid: `ptreview:${semesterKey}:${blk.shortCode.toLowerCase()}:${slugKeys[idx]}`,
+        block_id: blkId,
+        session_code: `${blk.shortCode.toUpperCase()}-PT`,
+        week_number: 0,
+        title: secTitle,
+        category: 'practice',
+        lecturer: '',
+        session_date: blk.startDate,
+        duration_mins: 60,
+        elentra_url: '',
+        panopto_url: '',
+        panopto_delivery_id: '',
+        objectives: [],
+        mcc_presentations: [],
+        anki_deck_name: blk.ankiBaseDeck,
+        updated_at: new Date().toISOString(),
+      });
+    });
+  }
+
+  for (const r of rows) {
+    // Use ignoreDuplicates so we NEVER overwrite Kevin's completion status/tags on existing rows!
+    await sb
+      .from('school_sessions')
+      .upsert(r, { onConflict: 'elentra_uid', ignoreDuplicates: true });
+  }
 }
 
 /**
@@ -134,7 +260,7 @@ export async function POST(req: NextRequest) {
 
     const semesterKey = body.semesterKey || 'winter-2027';
 
-    // 1. Initialize / Link Cumulative Semester Google Doc
+    // 1. Initialize / Upgrade Cumulative Semester Google Doc (idempotent — adds any missing dedicated/PT/Week tabs in-place!)
     if (body.action === 'init_semester_doc') {
       const { docs, drive, connected, error } = await getGoogleDocsAndDriveClients();
       if (!connected || !docs || !drive) {
@@ -144,23 +270,32 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      const existingStore = await loadSemesterGdocStore();
+      const targetDocId =
+        body.existingDocumentId?.trim() || existingStore.bySemester[semesterKey]?.documentId || undefined;
+
       const config = await initializeSemesterMasterDoc({
         docs,
         drive,
         semesterKey,
-        existingDocumentId: body.existingDocumentId,
+        existingDocumentId: targetDocId,
       });
 
-      const totalTabs = Object.values(config.blocks).reduce(
-        (sum, b) => sum + 1 + Object.keys(b.weeks).length,
-        0
-      );
+      await ensureDedicatedAndReviewSessions(sb, semesterKey);
+
+      const dedicatedCount = Object.keys(config.dedicatedTabs || {}).length;
+      const totalTabs =
+        dedicatedCount +
+        Object.values(config.blocks).reduce(
+          (sum, b) => sum + 1 + (b.reviewTab ? 1 : 0) + Object.keys(b.weeks).length,
+          0
+        );
 
       return NextResponse.json({
         success: true,
         doc: config,
         totalTabs,
-        message: `Master Google Doc ready (${totalTabs} Block → Week tabs)!`,
+        message: `Master Google Doc updated (${dedicatedCount} dedicated tabs + PT/Exam Review & Week subtabs = ${totalTabs} tabs total)!`,
       });
     }
 
@@ -211,7 +346,8 @@ export async function POST(req: NextRequest) {
       const targetTab = resolveTabForSession(
         docCfg,
         placement.blockShortCode,
-        session.week_number || placement.semesterWeekNumber
+        session.week_number || placement.semesterWeekNumber,
+        session
       );
       if (!targetTab) {
         return NextResponse.json(
@@ -821,7 +957,8 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
         ? resolveTabForSession(
             docCfg,
             placement.blockShortCode,
-            session.week_number || placement.semesterWeekNumber
+            session.week_number || placement.semesterWeekNumber,
+            session
           )
         : null;
 
@@ -916,7 +1053,8 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
         ? resolveTabForSession(
             docCfg,
             placement.blockShortCode,
-            session.week_number || placement.semesterWeekNumber
+            session.week_number || placement.semesterWeekNumber,
+            session
           )
         : null;
 
@@ -1065,7 +1203,8 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
         ? resolveTabForSession(
             docCfg,
             placement.blockShortCode,
-            session.week_number || placement.semesterWeekNumber
+            session.week_number || placement.semesterWeekNumber,
+            session
           )
         : null;
       if (!docCfg || !targetTab) {

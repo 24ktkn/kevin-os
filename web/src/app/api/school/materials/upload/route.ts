@@ -10,7 +10,10 @@ import {
   getGoogleDocsAndDriveClients,
   uploadBufferToSchulichDrive,
 } from '@/lib/google-docs-school';
-import { classifySchulichSession } from '@/lib/schulich-curriculum';
+import {
+  classifySchulichSession,
+  resolveCourseFolderName,
+} from '@/lib/schulich-curriculum';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -308,30 +311,31 @@ export async function POST(req: NextRequest) {
       extractedText = buffer.toString('utf8');
     }
 
-    // Optionally mirror uploaded file cleanly into Kevin's Google Drive Schulich Medicine/<Block>/Week <N>/ folder!
+    // Mirror uploaded file cleanly into Kevin's exact 7 flat course folders in Google Drive:
+    // First Year / <Term> / (Anatomy | Clinical Skills | DSSG | ISGL | Lecture Slides | Practice | Readings)
     let gdriveLink = '';
     try {
       const { drive, connected } = await getGoogleDocsAndDriveClients();
       if (connected && drive) {
-        let folderSegments = ['First Year', 'Principles of Medicine', 'Uploaded Materials'];
+        let termFolder = 'Principles of Medicine';
+        let effectiveCat = category;
         if (sessionId) {
           const { data: sessRow } = await sb
             .from('school_sessions')
-            .select('session_date, title, week_number')
+            .select('session_date, title, category')
             .eq('id', sessionId)
             .maybeSingle();
           if (sessRow) {
             const p = classifySchulichSession(sessRow.session_date, sessRow.title);
-            const termFolder =
+            termFolder =
               p.semesterKey === 'fall-2026' ? 'Foundations of Medicine' : 'Principles of Medicine';
-            folderSegments = [
-              'First Year',
-              termFolder,
-              p.blockName,
-              `Week ${sessRow.week_number || p.semesterWeekNumber}`,
-            ];
+            if (!effectiveCat || effectiveCat === 'lecture') {
+              effectiveCat = sessRow.category || effectiveCat;
+            }
           }
         }
+        const courseFolder = resolveCourseFolderName(effectiveCat, fileType, fileName);
+        const folderSegments = ['First Year', termFolder, courseFolder];
         const mimeByExt: Record<string, string> = {
           '.pdf': 'application/pdf',
           '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',

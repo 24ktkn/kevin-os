@@ -2,9 +2,14 @@ import { google, docs_v1, drive_v3 } from 'googleapis';
 import { Readable } from 'node:stream';
 import { supabase, supabaseAdmin } from '@/lib/supabase';
 import {
+  DEDICATED_WORKSPACE_TABS,
+  DedicatedTabKey,
   SCHULICH_2026_2027_BLOCKS,
   addDaysIso,
+  formatOneNoteHeadingTitle,
   formatShortDateRange,
+  getBlockReviewSectionTitles,
+  getBlockReviewTabTitle,
   getMondayOfDate,
   parseOneNoteCompletionFromHeading,
 } from '@/lib/schulich-curriculum';
@@ -24,10 +29,22 @@ export interface SemesterWeekTabInfo {
   weekRange: string;
 }
 
+export interface SemesterReviewTabInfo {
+  tabId: string;
+  title: string;
+}
+
+export interface SemesterDedicatedTabInfo {
+  key: DedicatedTabKey;
+  tabId: string;
+  title: string;
+}
+
 export interface SemesterBlockTabInfo {
   blockName: string;
   shortCode: string;
   tabId: string;
+  reviewTab?: SemesterReviewTabInfo;
   weeks: Record<string, SemesterWeekTabInfo>; // keyed by String(weekNumber)
 }
 
@@ -37,6 +54,7 @@ export interface SemesterMasterDocConfig {
   title: string;
   docUrl: string;
   driveFolderId: string;
+  dedicatedTabs?: Partial<Record<DedicatedTabKey, SemesterDedicatedTabInfo>>;
   blocks: Record<string, SemesterBlockTabInfo>; // keyed by block shortCode e.g. 'Cardio'
   lastSyncedAt?: string | null;
   totalRedHighlights?: number;
@@ -414,8 +432,71 @@ export async function initializeSemesterMasterDoc(params: {
 
   const blueprint = getSemesterTabBlueprint(semesterKey);
   const blockMap: Record<string, SemesterBlockTabInfo> = {};
+  const dedicatedTabsMap: Partial<Record<DedicatedTabKey, SemesterDedicatedTabInfo>> = {};
 
-  // Match or create each Block tab, then its Week subtabs
+  // 1. Ensure Kevin's 4 Dedicated Top-Level Tabs exist at the top (Nicole's Notes, Clinical Skills, Anatomy, ISGL)!
+  for (let di = 0; di < DEDICATED_WORKSPACE_TABS.length; di += 1) {
+    const def = DEDICATED_WORKSPACE_TABS[di];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let found = existingTabs.find(
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (t: any) => String(t?.tabProperties?.title || '').trim().toLowerCase() === def.title.toLowerCase()
+    );
+    if (!found) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const createRes = await (docs.documents.batchUpdate as any)({
+        documentId,
+        requestBody: {
+          requests: [
+            {
+              addDocumentTab: {
+                tabProperties: {
+                  title: def.title,
+                  iconEmoji: def.icon,
+                  index: di,
+                },
+              },
+            },
+          ],
+        },
+      });
+      const added = createRes?.data?.replies?.[0]?.addDocumentTab?.tabProperties;
+      found = { tabProperties: added, childTabs: [] };
+    }
+    const tid = String(found?.tabProperties?.tabId || '');
+    if (tid) {
+      dedicatedTabsMap[def.key] = {
+        key: def.key,
+        tabId: tid,
+        title: def.title,
+      };
+      // Seed clean starter heading if the dedicated tab is currently empty
+      try {
+        const endIdx = await getTabEndIndex(docs, documentId, tid);
+        if (endIdx <= 2) {
+          const starterHeading = formatOneNoteHeadingTitle(def.title, def.defaultCategory, false);
+          await appendFormattedMarkdownToTab({
+            docs,
+            documentId,
+            tabId: tid,
+            sessionTitle: def.title,
+            weekTitle: def.title,
+            startH1OnNewPage: false,
+            refreshJumpIndex: true,
+            markdown: [
+              `# ${starterHeading}`,
+              `*${def.subtitle} · Upload PDFs/Word docs in Kevin-OS to view side-by-side, link Drive files, import DOCX/PDF text, or click "Insert Slide" to embed high-yield pages here!*`,
+              '',
+            ].join('\n'),
+          });
+        }
+      } catch {
+        // non-fatal starter seed
+      }
+    }
+  }
+
+  // 2. Match or create each Block tab, its PT / Exam Review subtab (index 0), and its Week subtabs!
   for (let bi = 0; bi < blueprint.length; bi += 1) {
     const bp = blueprint[bi];
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -464,6 +545,84 @@ export async function initializeSemesterMasterDoc(params: {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const existingChildren: any[] = blockTab?.childTabs || [];
     const weeksMap: Record<string, SemesterWeekTabInfo> = {};
+
+    // Ensure Block's dedicated PT / Exam Review subtab sits right at the top (index 0) of the Block!
+    const expectedReviewTitle = getBlockReviewTabTitle(bp.shortCode);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let reviewChild = existingChildren.find((ct: any) => {
+      const low = String(ct?.tabProperties?.title || '').toLowerCase();
+      return (
+        low === expectedReviewTitle.toLowerCase() ||
+        /^pt\s*\d/i.test(low) ||
+        low.includes('exam review') ||
+        low.includes('final exam')
+      );
+    });
+    let reviewTabInfo: SemesterReviewTabInfo | undefined;
+
+    if (!reviewChild && blockTabId) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const revCreate = await (docs.documents.batchUpdate as any)({
+        documentId,
+        requestBody: {
+          requests: [
+            {
+              addDocumentTab: {
+                tabProperties: {
+                  title: expectedReviewTitle,
+                  parentTabId: blockTabId,
+                  iconEmoji: '🎯',
+                  index: 0,
+                },
+              },
+            },
+          ],
+        },
+      });
+      const addedRev = revCreate?.data?.replies?.[0]?.addDocumentTab?.tabProperties;
+      if (addedRev?.tabId) {
+        reviewChild = { tabProperties: addedRev };
+      }
+    }
+
+    if (reviewChild?.tabProperties?.tabId) {
+      const rTid = String(reviewChild.tabProperties.tabId);
+      const rTitle = String(reviewChild.tabProperties.title || expectedReviewTitle);
+      reviewTabInfo = { tabId: rTid, title: rTitle };
+
+      // Pre-populate the exact 3 review sections (PT/Exam Review, Weekly Quizzes, Practice Questions — no weekly lecture questions!)
+      try {
+        const revEnd = await getTabEndIndex(docs, documentId, rTid);
+        if (revEnd <= 2) {
+          const sectionTitles = getBlockReviewSectionTitles(bp.shortCode);
+          const seedMd = sectionTitles
+            .map((secTitle, sIdx) => {
+              const h1 = formatOneNoteHeadingTitle(secTitle, 'practice', false);
+              const desc =
+                sIdx === 0
+                  ? `*High-yield ${bp.blockName} summary, red-highlighted discussed-in-class concepts, and weak-spot review.*`
+                  : sIdx === 1
+                  ? `*${bp.blockName} weekly quiz takeaways, missed questions, and explanations.*`
+                  : `*${bp.blockName} consolidated practice questions, NBME/MCC stems, and error log.*`;
+              return `# ${h1}\n${desc}\n`;
+            })
+            .join('\n');
+
+          await appendFormattedMarkdownToTab({
+            docs,
+            documentId,
+            tabId: rTid,
+            sessionTitle: sectionTitles[0],
+            weekTitle: rTitle,
+            startH1OnNewPage: true,
+            refreshJumpIndex: true,
+            markdown: seedMd,
+          });
+        }
+      } catch {
+        // non-fatal PT review seed
+      }
+    }
 
     // Create any missing Week subtabs under this Block tab in a single batch call!
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -521,6 +680,7 @@ export async function initializeSemesterMasterDoc(params: {
       blockName: bp.blockName,
       shortCode: bp.shortCode,
       tabId: blockTabId,
+      ...(reviewTabInfo ? { reviewTab: reviewTabInfo } : {}),
       weeks: weeksMap,
     };
   }
@@ -558,6 +718,7 @@ export async function initializeSemesterMasterDoc(params: {
     title: docTitle,
     docUrl: buildGoogleDocTabUrl(documentId),
     driveFolderId: folderId,
+    dedicatedTabs: dedicatedTabsMap,
     blocks: blockMap,
     lastSyncedAt: new Date().toISOString(),
   };
