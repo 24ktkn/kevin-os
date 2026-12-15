@@ -684,6 +684,8 @@ export default function SchoolPlannerTab({
           duration: existing.duration,
           calendar: existing.calendar,
           skipCalendar: isTaskOnly,
+          category: effectiveCategory,
+          isOnlineModule: effectiveCategory === 'module',
         }),
       });
 
@@ -805,6 +807,7 @@ export default function SchoolPlannerTab({
   // Commit a single recommendation from the AI batch list to Google Calendar + Google Tasks + Supabase
   const commitRecommendationRow = async (rec: AiModuleRecommendation): Promise<boolean> => {
     mutationSeqRef.current += 1;
+    const recCategory = overrides[rec.uid] || 'module';
     const scheduleRes = await fetch('/api/schedule', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -816,6 +819,8 @@ export default function SchoolPlannerTab({
         duration: rec.durationMins,
         calendar: rec.calendar,
         skipCalendar: false,
+        category: recCategory,
+        isOnlineModule: recCategory === 'module',
       }),
     });
     const schedData = await scheduleRes.json();

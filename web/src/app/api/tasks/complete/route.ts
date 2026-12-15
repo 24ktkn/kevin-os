@@ -11,6 +11,8 @@ import {
   TASKLIST_MAP,
   getGoogleCalendarClient,
   getGoogleTasksClientAsync,
+  getOnlineModuleColorId,
+  isOnlineModuleTimeblock,
 } from '@/lib/google-calendar';
 
 type TasksClient = NonNullable<Awaited<ReturnType<typeof getGoogleTasksClientAsync>>['tasksApi']>;
@@ -83,14 +85,14 @@ export async function POST(req: NextRequest) {
       type: string | null;
       is_completed: boolean;
     }[] = [];
-    let allSchool: { uid: string; title: string }[] = [];
+    let allSchool: { uid: string; title: string; category?: string | null }[] = [];
 
     if (sb) {
       const [tasksRes, schoolRes] = await Promise.all([
         sb
           .from('tasks')
           .select('id, google_task_id, calendar_event_id, calendar_name, title, type, is_completed'),
-        sb.from('school_items').select('uid, title'),
+        sb.from('school_items').select('uid, title, category'),
       ]);
       allTasks = (tasksRes.data || []) as typeof allTasks;
       allSchool = ((schoolRes.data || []) as typeof allSchool).filter(
@@ -222,8 +224,12 @@ export async function POST(req: NextRequest) {
       })(),
 
       // 2b. Prefix/unprefix matching Google Calendar [Task] timeblock summaries with "✅ [Task]"
+      // and flip Online Module calendar block color between Tomato ('11') and Sage ('2')
       (async () => {
         if (!calendarApi) return;
+        const matchedSchoolForTask = cleanedQuery
+          ? allSchool.find((s) => titlesMatch(s.title, taskTitle))
+          : undefined;
         try {
           if (knownCalEventMap.size > 0) {
             await Promise.all(
@@ -234,11 +240,28 @@ export async function POST(req: NextRequest) {
                     const currentSummary = evRes.data.summary;
                     if (currentSummary && isTaskEventTitle(currentSummary)) {
                       const nextSummary = formatCompletedCalendarSummary(currentSummary, isCompleted);
-                      if (currentSummary !== nextSummary) {
+                      const evSchoolMatch =
+                        matchedSchoolForTask ||
+                        allSchool.find((s) => titlesMatch(s.title, currentSummary));
+                      const isModuleBlock = isOnlineModuleTimeblock({
+                        summary: currentSummary,
+                        description: evRes.data.description,
+                        schoolCategory: evSchoolMatch?.category,
+                      });
+                      const desiredColorId = isModuleBlock
+                        ? getOnlineModuleColorId(isCompleted)
+                        : undefined;
+                      const needsColorPatch =
+                        Boolean(desiredColorId) && evRes.data.colorId !== desiredColorId;
+
+                      if (currentSummary !== nextSummary || needsColorPatch) {
+                        const patchBody: Record<string, unknown> = {};
+                        if (currentSummary !== nextSummary) patchBody.summary = nextSummary;
+                        if (needsColorPatch && desiredColorId) patchBody.colorId = desiredColorId;
                         await calendarApi.events.patch({
                           calendarId: calId,
                           eventId: evId,
-                          requestBody: { summary: nextSummary },
+                          requestBody: patchBody,
                         });
                         calendarPatched = true;
                       }
@@ -279,11 +302,28 @@ export async function POST(req: NextRequest) {
                 if (!ev.id || !ev.summary) continue;
                 if (!isTaskEventTitle(ev.summary) || !titlesMatch(ev.summary, taskTitle)) continue;
                 const nextSummary = formatCompletedCalendarSummary(ev.summary, isCompleted);
-                if (ev.summary !== nextSummary) {
+                const evSchoolMatch =
+                  matchedSchoolForTask ||
+                  allSchool.find((s) => titlesMatch(s.title, ev.summary || ''));
+                const isModuleBlock = isOnlineModuleTimeblock({
+                  summary: ev.summary,
+                  description: ev.description,
+                  schoolCategory: evSchoolMatch?.category,
+                });
+                const desiredColorId = isModuleBlock
+                  ? getOnlineModuleColorId(isCompleted)
+                  : undefined;
+                const needsColorPatch =
+                  Boolean(desiredColorId) && ev.colorId !== desiredColorId;
+
+                if (ev.summary !== nextSummary || needsColorPatch) {
+                  const patchBody: Record<string, unknown> = {};
+                  if (ev.summary !== nextSummary) patchBody.summary = nextSummary;
+                  if (needsColorPatch && desiredColorId) patchBody.colorId = desiredColorId;
                   await calendarApi.events.patch({
                     calendarId: calId,
                     eventId: ev.id,
-                    requestBody: { summary: nextSummary },
+                    requestBody: patchBody,
                   });
                   calendarPatched = true;
                 }

@@ -1,7 +1,53 @@
 import { google, calendar_v3, tasks_v1 } from 'googleapis';
 import { supabase, supabaseAdmin } from '@/lib/supabase';
+import { extractModuleBracketMins } from '@/lib/date-utils';
 import fs from 'fs';
 import path from 'path';
+
+/**
+ * Official Google Calendar API v3 event colorId constants.
+ * - SAGE ('2'): Completed Online Module (light green)
+ * - BASIL ('10'): Study Timer logged timeblock (deep green)
+ * - TOMATO ('11'): Uncompleted / newly scheduled Online Module (red)
+ */
+export const GCAL_COLOR_IDS = {
+  SAGE: '2',
+  BASIL: '10',
+  TOMATO: '11',
+} as const;
+
+export function getOnlineModuleColorId(isCompleted: boolean): string {
+  return isCompleted ? GCAL_COLOR_IDS.SAGE : GCAL_COLOR_IDS.TOMATO;
+}
+
+/**
+ * Determines whether a scheduled [Task] calendar timeblock represents an Online Module
+ * so its Google Calendar block is colored Tomato ('11') when incomplete and Sage ('2') when completed.
+ */
+export function isOnlineModuleTimeblock(params: {
+  summary?: string | null;
+  description?: string | null;
+  schoolCategory?: string | null;
+  explicitFlag?: boolean;
+}): boolean {
+  if (params.explicitFlag === true) return true;
+  const cat = (params.schoolCategory || '').trim().toLowerCase();
+  if (cat === 'module') return true;
+  if (cat === 'assignment' || cat === 'class') return false;
+
+  const summary = params.summary || '';
+  if (extractModuleBracketMins(summary) !== null) return true;
+
+  const desc = (params.description || '').toLowerCase();
+  if (
+    desc.includes('module timeblock') ||
+    desc.includes('m module ->') ||
+    desc.includes('online module')
+  ) {
+    return true;
+  }
+  return false;
+}
 
 export const CALENDAR_MAP: Record<string, string> = {
   'School': '0dbc1f40c9dc993c6b893fa0e1646b888eb8ed8599668c9697d72689e041e315@group.calendar.google.com',

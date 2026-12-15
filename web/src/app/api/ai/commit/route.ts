@@ -1,12 +1,20 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabase, supabaseAdmin } from '@/lib/supabase';
 import { ProposedTask, ScheduledCommitItem, AICommitResponse } from '@/types/ai';
-import { computeStartEndIso, format24hTo12h, parseTimeToHoursMinutes, getTodayDateStr } from '@/lib/date-utils';
+import {
+  computeStartEndIso,
+  format24hTo12h,
+  parseTimeToHoursMinutes,
+  getTodayDateStr,
+  titlesMatch,
+} from '@/lib/date-utils';
 import {
   CALENDAR_MAP,
+  GCAL_COLOR_IDS,
   TASKLIST_MAP,
   getGoogleCalendarClient,
   getGoogleTasksClientAsync,
+  isOnlineModuleTimeblock,
 } from '@/lib/google-calendar';
 
 export const dynamic = 'force-dynamic';
@@ -31,6 +39,14 @@ export async function POST(req: NextRequest) {
     const supabaseRowsToInsert: Record<string, unknown>[] = [];
     const nowIso = new Date().toISOString();
 
+    let schoolItems: Array<{ uid: string; title: string; category?: string | null }> = [];
+    if (sb) {
+      const { data: schoolData } = await sb.from('school_items').select('uid, title, category');
+      schoolItems = ((schoolData || []) as typeof schoolItems).filter(
+        (s) => s.uid && !String(s.uid).startsWith('__system_')
+      );
+    }
+
     await Promise.all(
       (tasks as ProposedTask[]).map(async (task) => {
         const calName = task.calendar || 'Kevin Nguyen';
@@ -45,6 +61,14 @@ export async function POST(req: NextRequest) {
         let calEventId = '';
         let googleTaskId = '';
         const eventSummary = `🎓 [Task] ${task.itemName}`;
+        const matchedSchool = schoolItems.find(
+          (s) => s.title && titlesMatch(s.title, task.itemName)
+        );
+        const isModuleBlock = isOnlineModuleTimeblock({
+          summary: task.itemName,
+          description: task.reasoning,
+          schoolCategory: matchedSchool?.category,
+        });
 
         await Promise.all([
           // A. Insert into Google Calendar
@@ -56,6 +80,7 @@ export async function POST(req: NextRequest) {
                 requestBody: {
                   summary: eventSummary,
                   description: `AI Scheduled Timeblock (${dur}m)\nReasoning: ${task.reasoning || 'Autonomous slot optimization'}`,
+                  ...(isModuleBlock ? { colorId: GCAL_COLOR_IDS.TOMATO } : {}),
                   start: { dateTime: startDateTime, timeZone: 'America/New_York' },
                   end: { dateTime: endDateTime, timeZone: 'America/New_York' },
                   reminders: { useDefault: true },

@@ -20,6 +20,8 @@ import {
   getGoogleCalendarClient,
   getGoogleTasksClientAsync,
   buildScheduledNotesTag,
+  getOnlineModuleColorId,
+  isOnlineModuleTimeblock,
 } from '@/lib/google-calendar';
 import {
   BusyInterval,
@@ -36,6 +38,7 @@ interface PreCleanedSchoolRow {
   uid: string;
   title: string;
   clean: string;
+  category?: string | null;
   is_completed: boolean;
   is_scheduled: boolean;
   scheduled_date?: string | null;
@@ -244,6 +247,7 @@ export async function GET() {
   const claimedTaskIdsInCalendarPass = new Set<string>();
   const mutatedDuringSyncRowIds = new Set<string>();
   const mutatedDuringSyncSchoolUids = new Set<string>();
+  const liveCalEventColorById = new Map<string, string | null>();
 
   const calendarApi = getGoogleCalendarClient();
   const { tasksApi, hasCredentials, clientId, clientSecret, refreshToken } = await getGoogleTasksClientAsync();
@@ -289,7 +293,7 @@ export async function GET() {
           sb
             .from('school_items')
             .select(
-              'uid, title, is_completed, is_scheduled, scheduled_date, scheduled_time, duration_mins, target_calendar, updated_at'
+              'uid, title, category, is_completed, is_scheduled, scheduled_date, scheduled_time, duration_mins, target_calendar, updated_at'
             ),
           sb
             .from('tasks')
@@ -314,6 +318,7 @@ export async function GET() {
                 uid: r.uid,
                 title: r.title || '',
                 clean: cleanTaskTitle(r.title),
+                category: r.category || null,
                 is_completed: Boolean(r.is_completed),
                 is_scheduled: Boolean(r.is_scheduled),
                 scheduled_date: r.scheduled_date,
@@ -472,7 +477,10 @@ export async function GET() {
       for (const { calName, events, ok } of calendarResponses) {
         if (ok) fetchedCalendarsOk.add(calName);
         for (const ev of events) {
-          if (ev.id) seenLiveCalendarEventIds.add(ev.id);
+          if (ev.id) {
+            seenLiveCalendarEventIds.add(ev.id);
+            liveCalEventColorById.set(ev.id, ev.colorId || null);
+          }
           if (ev.recurringEventId) seenLiveCalendarEventIds.add(ev.recurringEventId);
         }
       }
@@ -815,14 +823,26 @@ export async function GET() {
               }
             }
 
-            // Sync Google Calendar summary prefix ("✅ [Task]" when done vs "🎓 [Task]" when active) and/or rollover slot
+            // Sync Google Calendar summary prefix ("✅ [Task]" when done vs "🎓 [Task]" when active),
+            // Online Module color (Tomato '11' when active -> Sage '2' when completed), and/or rollover slot
             const expectedSummary = isTaskBlock
               ? formatCompletedCalendarSummary(ev.summary, finalCompleted)
               : ev.summary;
             const summaryChanged = isTaskBlock && expectedSummary !== ev.summary;
+            const isModuleBlock =
+              isTaskBlock &&
+              isOnlineModuleTimeblock({
+                summary: ev.summary,
+                description: ev.description,
+                schoolCategory: primarySchool?.category,
+              });
+            const expectedColorId = isModuleBlock
+              ? getOnlineModuleColorId(finalCompleted)
+              : undefined;
+            const colorChanged = Boolean(expectedColorId) && ev.colorId !== expectedColorId;
             const hasRolloverPatch = Boolean(rolloverStartIso && rolloverEndIso);
 
-            if (hasRolloverPatch || summaryChanged) {
+            if (hasRolloverPatch || summaryChanged || colorChanged) {
               try {
                 const patchBody: Record<string, unknown> = {};
                 if (hasRolloverPatch && rolloverStartIso && rolloverEndIso) {
@@ -832,6 +852,9 @@ export async function GET() {
                 if (summaryChanged) {
                   patchBody.summary = expectedSummary;
                 }
+                if (colorChanged && expectedColorId) {
+                  patchBody.colorId = expectedColorId;
+                }
                 await calendarApi.events.patch({
                   calendarId: calId,
                   eventId: ev.id,
@@ -839,6 +862,10 @@ export async function GET() {
                 });
                 if (summaryChanged) {
                   ev.summary = expectedSummary;
+                }
+                if (colorChanged && expectedColorId) {
+                  ev.colorId = expectedColorId;
+                  liveCalEventColorById.set(ev.id, expectedColorId);
                 }
               } catch (calPatchErr) {
                 console.warn('Failed to patch Google Calendar task block:', calPatchErr);
@@ -1583,12 +1610,20 @@ export async function GET() {
               const evsToComplete = matchedEvents.filter(
                 (ev) => !ev.is_completed && !mutatedDuringSyncRowIds.has(ev.id)
               );
-              const evsNeedingCheckPrefix = matchedEvents.filter(
-                (ev) =>
-                  ev.calendar_event_id &&
-                  isTaskEventTitle(ev.title) &&
-                  !isCompletedCalendarTitle(ev.title)
-              );
+              const evsToCompleteIds = new Set(evsToComplete.map((ev) => ev.id));
+              const evsNeedingCalPatch = matchedEvents.filter((ev) => {
+                if (!ev.calendar_event_id || !isTaskEventTitle(ev.title)) return false;
+                if (!isCompletedCalendarTitle(ev.title)) return true;
+                const isMod = isOnlineModuleTimeblock({
+                  summary: ev.title,
+                  description: ev.notes,
+                  schoolCategory: matchedSchoolRows[0]?.category,
+                });
+                if (!isMod) return false;
+                const liveColor = liveCalEventColorById.get(ev.calendar_event_id);
+                if (liveColor === getOnlineModuleColorId(true)) return false;
+                return liveCalEventColorById.has(ev.calendar_event_id) || evsToCompleteIds.has(ev.id);
+              });
 
               if (evsToComplete.length > 0) {
                 const nowIso = new Date().toISOString();
@@ -1605,24 +1640,38 @@ export async function GET() {
                   );
               }
 
-              if (calendarApi && evsNeedingCheckPrefix.length > 0) {
-                for (const ev of evsNeedingCheckPrefix) {
+              if (calendarApi && evsNeedingCalPatch.length > 0) {
+                for (const ev of evsNeedingCalPatch) {
                   if (!ev.calendar_event_id) continue;
                   const targetCalId =
                     CALENDAR_MAP[ev.calendar_name] || CALENDAR_MAP[calName] || CALENDAR_MAP['School'];
                   const nextSummary = formatCompletedCalendarSummary(ev.title, true);
-                  if (targetCalId && nextSummary !== ev.title) {
+                  const isMod = isOnlineModuleTimeblock({
+                    summary: ev.title,
+                    description: ev.notes,
+                    schoolCategory: matchedSchoolRows[0]?.category,
+                  });
+                  const summaryNeedsPatch = nextSummary !== ev.title;
+                  if (targetCalId && (summaryNeedsPatch || isMod)) {
                     try {
+                      const patchBody: Record<string, unknown> = {};
+                      if (summaryNeedsPatch) patchBody.summary = nextSummary;
+                      if (isMod) patchBody.colorId = getOnlineModuleColorId(true);
                       await calendarApi.events.patch({
                         calendarId: targetCalId,
                         eventId: ev.calendar_event_id,
-                        requestBody: { summary: nextSummary },
+                        requestBody: patchBody,
                       });
-                      ev.title = nextSummary;
-                      await sb
-                        .from('tasks')
-                        .update({ title: nextSummary, updated_at: new Date().toISOString() })
-                        .eq('id', ev.id);
+                      if (isMod) {
+                        liveCalEventColorById.set(ev.calendar_event_id, getOnlineModuleColorId(true));
+                      }
+                      if (summaryNeedsPatch) {
+                        ev.title = nextSummary;
+                        await sb
+                          .from('tasks')
+                          .update({ title: nextSummary, updated_at: new Date().toISOString() })
+                          .eq('id', ev.id);
+                      }
                     } catch {
                       // Event may live in another calendar or have been deleted
                     }
@@ -1649,26 +1698,41 @@ export async function GET() {
               }
               if (calendarApi) {
                 for (const ev of matchedEvents) {
-                  if (
-                    ev.calendar_event_id &&
-                    isTaskEventTitle(ev.title) &&
-                    isCompletedCalendarTitle(ev.title)
-                  ) {
+                  if (ev.calendar_event_id && isTaskEventTitle(ev.title)) {
                     const targetCalId =
                       CALENDAR_MAP[ev.calendar_name] || CALENDAR_MAP[calName] || CALENDAR_MAP['School'];
                     const nextSummary = formatCompletedCalendarSummary(ev.title, false);
-                    if (targetCalId && nextSummary !== ev.title) {
+                    const isMod = isOnlineModuleTimeblock({
+                      summary: ev.title,
+                      description: ev.notes,
+                      schoolCategory: matchedSchoolRows[0]?.category,
+                    });
+                    const summaryNeedsPatch = isCompletedCalendarTitle(ev.title) && nextSummary !== ev.title;
+                    const colorNeedsUndo =
+                      isMod &&
+                      liveCalEventColorById.get(ev.calendar_event_id) !== getOnlineModuleColorId(false) &&
+                      (liveCalEventColorById.has(ev.calendar_event_id) ||
+                        evsToUndo.some((u) => u.id === ev.id));
+                    if (targetCalId && (summaryNeedsPatch || colorNeedsUndo)) {
                       try {
+                        const patchBody: Record<string, unknown> = {};
+                        if (summaryNeedsPatch) patchBody.summary = nextSummary;
+                        if (colorNeedsUndo) patchBody.colorId = getOnlineModuleColorId(false);
                         await calendarApi.events.patch({
                           calendarId: targetCalId,
                           eventId: ev.calendar_event_id,
-                          requestBody: { summary: nextSummary },
+                          requestBody: patchBody,
                         });
-                        ev.title = nextSummary;
-                        await sb
-                          .from('tasks')
-                          .update({ title: nextSummary, updated_at: new Date().toISOString() })
-                          .eq('id', ev.id);
+                        if (colorNeedsUndo) {
+                          liveCalEventColorById.set(ev.calendar_event_id, getOnlineModuleColorId(false));
+                        }
+                        if (summaryNeedsPatch) {
+                          ev.title = nextSummary;
+                          await sb
+                            .from('tasks')
+                            .update({ title: nextSummary, updated_at: new Date().toISOString() })
+                            .eq('id', ev.id);
+                        }
                       } catch {
                         // Ignore
                       }

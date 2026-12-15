@@ -3,9 +3,11 @@ import { supabase, supabaseAdmin } from '@/lib/supabase';
 import { computeStartEndIso, cleanTaskTitle, titlesMatch, getTodayDateStr } from '@/lib/date-utils';
 import {
   CALENDAR_MAP,
+  GCAL_COLOR_IDS,
   TASKLIST_MAP,
   getGoogleCalendarClient,
   getGoogleTasksClientAsync,
+  isOnlineModuleTimeblock,
 } from '@/lib/google-calendar';
 
 const RRULE_MAP: Record<string, string> = {
@@ -31,6 +33,8 @@ export async function POST(req: NextRequest) {
       isStandaloneEvent,
       repeat,
       recurrenceRule,
+      category,
+      isOnlineModule,
     } = body;
 
     if (!title || (!date && !skipCalendar)) {
@@ -63,13 +67,20 @@ export async function POST(req: NextRequest) {
     // Check if an active task/timeblock with the same title already exists in Supabase (prevents duplicate timeblocks)
     let existingEventRow: { id: string; calendar_event_id: string | null; google_task_id: string | null } | null = null;
     let existingTaskRow: { id: string; calendar_event_id: string | null; google_task_id: string | null } | null = null;
+    let matchedSchoolCategory: string | null = typeof category === 'string' ? category : null;
 
     if (sb && !isStandaloneEvent && cleanTaskTitle(title)) {
-      const { data: activeRows } = await sb
-        .from('tasks')
-        .select('id, title, type, calendar_event_id, google_task_id')
-        .eq('is_completed', false);
+      const [activeTasksRes, schoolItemsRes] = await Promise.all([
+        sb
+          .from('tasks')
+          .select('id, title, type, calendar_event_id, google_task_id')
+          .eq('is_completed', false),
+        matchedSchoolCategory
+          ? Promise.resolve({ data: null })
+          : sb.from('school_items').select('uid, title, category'),
+      ]);
 
+      const activeRows = activeTasksRes.data;
       if (activeRows) {
         for (const r of activeRows) {
           if (!r.title || !titlesMatch(r.title, title)) continue;
@@ -84,7 +95,25 @@ export async function POST(req: NextRequest) {
           }
         }
       }
+
+      if (!matchedSchoolCategory && schoolItemsRes.data) {
+        const schoolMatch = (schoolItemsRes.data as Array<{ uid: string; title: string; category?: string | null }>).find(
+          (s) => s.uid && !String(s.uid).startsWith('__system_') && s.title && titlesMatch(s.title, title)
+        );
+        if (schoolMatch?.category) {
+          matchedSchoolCategory = schoolMatch.category;
+        }
+      }
     }
+
+    const isModuleBlock =
+      !isStandaloneEvent &&
+      isOnlineModuleTimeblock({
+        summary: title,
+        description,
+        schoolCategory: matchedSchoolCategory,
+        explicitFlag: isOnlineModule === true || matchedSchoolCategory === 'module',
+      });
 
     // 1 & 2. Run Google Calendar insert/patch and Google Tasks insert/patch in parallel
     await Promise.all([
@@ -98,6 +127,9 @@ export async function POST(req: NextRequest) {
             start: { dateTime: startDateTime, timeZone: 'America/New_York' },
             end: { dateTime: endDateTime, timeZone: 'America/New_York' },
           };
+          if (isModuleBlock) {
+            calReqBody.colorId = GCAL_COLOR_IDS.TOMATO;
+          }
           if (rrule) {
             calReqBody.recurrence = [rrule];
           }

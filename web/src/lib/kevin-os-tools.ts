@@ -909,6 +909,8 @@ export async function scheduleWeekModules(params: {
           skipCalendar: false,
           skipTask: false,
           isStandaloneEvent: false,
+          category: 'module',
+          isOnlineModule: true,
         })
       );
       const schedJson = await schedRes.json();
@@ -1045,6 +1047,8 @@ export async function recommendSingleSchoolModule(params: {
         skipCalendar: false,
         skipTask: false,
         isStandaloneEvent: false,
+        category: 'module',
+        isOnlineModule: true,
       })
     );
     const schedJson = await schedRes.json();

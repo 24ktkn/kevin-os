@@ -16,6 +16,8 @@ import {
   TASKLIST_MAP,
   getGoogleCalendarClient,
   getGoogleTasksClientAsync,
+  getOnlineModuleColorId,
+  isOnlineModuleTimeblock,
 } from '@/lib/google-calendar';
 import {
   BusyInterval,
@@ -64,17 +66,17 @@ export async function POST(req: NextRequest) {
 
     // 1. Fetch all tasks and school_items in a single parallel round-trip
     let allDbTasks: TaskItem[] = [];
-    let allSchoolRows: { uid: string; title: string }[] = [];
+    let allSchoolRows: { uid: string; title: string; category?: string | null }[] = [];
 
     if (sb) {
       const [tasksRes, schoolRes] = await Promise.all([
         sb.from('tasks').select('*'),
-        sb.from('school_items').select('uid, title'),
+        sb.from('school_items').select('uid, title, category'),
       ]);
       allDbTasks = (tasksRes.data || []) as TaskItem[];
-      allSchoolRows = ((schoolRes.data || []) as { uid: string; title: string }[]).filter(
-        (s) => !String(s.uid).startsWith('__system_')
-      );
+      allSchoolRows = (
+        (schoolRes.data || []) as { uid: string; title: string; category?: string | null }[]
+      ).filter((s) => !String(s.uid).startsWith('__system_'));
     }
 
     // Resolve task from in-memory allDbTasks
@@ -365,11 +367,20 @@ export async function POST(req: NextRequest) {
                   ? `🎓 [Task] ${cleanDisplay}`
                   : `🎓 [Task] ${cleanDisplay}`;
 
+              const matchedSchoolRow = allSchoolRows.find((s) => titlesMatch(s.title, cleanDisplay));
+              const isModuleBlock = isOnlineModuleTimeblock({
+                summary: cleanDisplay,
+                description: currentNotes,
+                schoolCategory: matchedSchoolRow?.category,
+              });
               const insertRes = await calendarApi.events.insert({
                 calendarId: activeCalId,
                 requestBody: {
                   summary: calSummary,
                   description: currentNotes || '',
+                  ...(isModuleBlock
+                    ? { colorId: getOnlineModuleColorId(Boolean(resolvedTask?.is_completed)) }
+                    : {}),
                   start: { dateTime: startDateTime, timeZone: 'America/New_York' },
                   end: { dateTime: endDateTime, timeZone: 'America/New_York' },
                 },

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
-import { CALENDAR_MAP, getGoogleCalendarClient } from '@/lib/google-calendar';
+import { CALENDAR_MAP, GCAL_COLOR_IDS, getGoogleCalendarClient } from '@/lib/google-calendar';
 import { DEFAULT_TIMEZONE, getCalendarDateString, getTodayDateStr } from '@/lib/date-utils';
 import {
   createStudyProject,
@@ -134,9 +134,6 @@ function enrichProjectsAndStats(projects: StudyProject[], sessions: StudyTimerSe
   };
 }
 
-// Google Calendar API v3 event colorId '10' = Basil (deep green)
-const GOOGLE_CALENDAR_BASIL_COLOR_ID = '10';
-
 function buildCalendarEventBody(params: {
   project: StudyProject;
   session: StudyTimerSession;
@@ -180,7 +177,7 @@ function buildCalendarEventBody(params: {
   return {
     summary: `📚 Study: ${project.name}`,
     description: descLines.join('\n'),
-    colorId: GOOGLE_CALENDAR_BASIL_COLOR_ID,
+    colorId: GCAL_COLOR_IDS.BASIL,
     start: { dateTime: startDate.toISOString(), timeZone: DEFAULT_TIMEZONE },
     end: { dateTime: validEnd.toISOString(), timeZone: DEFAULT_TIMEZONE },
   };
