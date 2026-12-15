@@ -2124,7 +2124,7 @@ export default function NotebooksTab({
                       className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium bg-emerald-500/15 text-emerald-200 border border-emerald-500/35 hover:bg-emerald-500/25"
                     >
                       <ExternalLink className="h-3.5 w-3.5" />
-                      <span>Open This Week&apos;s Google Doc Tab</span>
+                      <span>Jump to This Lecture in Google Doc</span>
                     </a>
                   )}
 

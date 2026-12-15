@@ -236,6 +236,11 @@ export default function NotebookWorkspaceTab({
   const [expandedConcepts, setExpandedConcepts] = useState<string[]>([]);
   const [aiSearchSummary, setAiSearchSummary] = useState('');
 
+  // Quick Lecture Jump Switcher (Ctrl+G — works even in Full-Screen Focus Mode!)
+  const [jumpModalOpen, setJumpModalOpen] = useState(false);
+  const [jumpFilter, setJumpFilter] = useState('');
+  const jumpInputRef = useRef<HTMLInputElement | null>(null);
+
   // Active Session Notes (Master Google Doc synced!)
   const [notesMarkdown, setNotesMarkdown] = useState('');
   const [savedMarkdownSnapshot, setSavedMarkdownSnapshot] = useState('');
@@ -599,7 +604,7 @@ export default function NotebookWorkspaceTab({
     }
   }, [selectedSession, savingNotes, notesMarkdown]);
 
-  // Keyboard shortcuts: Ctrl+S to Save & Sync, Ctrl+Shift+R to Mark Red, Esc to exit Full Screen!
+  // Keyboard shortcuts: Ctrl+S to Save & Sync, Ctrl+Shift+R to Mark Red, Ctrl+G to Quick Jump, Esc to close!
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
@@ -608,19 +613,49 @@ export default function NotebookWorkspaceTab({
       } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'r') {
         e.preventDefault();
         wrapEditorSelection('<red>', '</red>', 'discussed in class');
-      } else if (e.key === 'Escape' && fullScreenFocus) {
-        setFullScreenFocus(false);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'g') {
+        e.preventDefault();
+        setJumpModalOpen((v) => !v);
+        setJumpFilter('');
+        setTimeout(() => jumpInputRef.current?.focus(), 40);
+      } else if (e.key === 'Escape') {
+        if (jumpModalOpen) {
+          setJumpModalOpen(false);
+        } else if (fullScreenFocus) {
+          setFullScreenFocus(false);
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [handleSaveNotes, wrapEditorSelection, fullScreenFocus]);
+  }, [handleSaveNotes, wrapEditorSelection, fullScreenFocus, jumpModalOpen]);
 
-  // Flat ordered session list for active semester (powers Prev/Next lecture steppers in Full Screen!)
+  // Flat ordered session list for active semester (powers Prev/Next & Ctrl+G Quick Jumper!)
   const flatSemesterSessions = useMemo(
     () => oneNoteTree.flatMap((b) => b.weeksList.flatMap((w) => w.items)),
     [oneNoteTree]
   );
+
+  // Filtered Quick Jump sessions: puts current week first when unfiltered, or searches full semester!
+  const quickJumpList = useMemo(() => {
+    const q = jumpFilter.trim().toLowerCase();
+    if (!q) {
+      const currentWk = selectedSession?.week_number;
+      const currentBlock = selectedSession?.block_short_code || selectedSession?.block_name;
+      const inCurrentWeek = flatSemesterSessions.filter(
+        (s) =>
+          s.week_number === currentWk &&
+          (!currentBlock || (s.block_short_code || s.block_name) === currentBlock)
+      );
+      const others = flatSemesterSessions.filter((s) => !inCurrentWeek.includes(s)).slice(0, 30);
+      return { currentWeekItems: inCurrentWeek, otherItems: others };
+    }
+    const matches = flatSemesterSessions.filter((s) => {
+      const hay = `${s.title} ${s.block_name || ''} ${s.block_short_code || ''} week ${s.week_number || ''} ${s.category}`.toLowerCase();
+      return hay.includes(q);
+    });
+    return { currentWeekItems: matches.slice(0, 40), otherItems: [] as SchoolSession[] };
+  }, [flatSemesterSessions, jumpFilter, selectedSession]);
 
   const stepAdjacentSession = (delta: -1 | 1) => {
     if (!selectedSession || flatSemesterSessions.length === 0) return;
@@ -642,7 +677,7 @@ export default function NotebookWorkspaceTab({
         body: JSON.stringify({
           action: 'write_session_notes',
           sessionId: selectedSession.id,
-          coupleAnkiAudit: selectedSession.category === 'module',
+          runAnkiAudit: selectedSession.category === 'module',
         }),
       });
       const data = await res.json();
@@ -822,10 +857,16 @@ export default function NotebookWorkspaceTab({
               target="_blank"
               rel="noreferrer"
               className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-900 border border-zinc-700 hover:border-cyan-500/40 text-[11px] text-cyan-300"
-              title="Open this Week subtab directly in Google Docs"
+              title={
+                tabUrl.includes('#heading=')
+                  ? "Jump straight to this lecture's exact starting page in your Master Google Doc"
+                  : 'Open this Week subtab directly in Google Docs'
+              }
             >
               <ExternalLink className="h-3 w-3" />
-              <span className="hidden sm:inline">GDoc</span>
+              <span className="hidden sm:inline">
+                {tabUrl.includes('#heading=') ? 'GDoc Page' : 'GDoc'}
+              </span>
             </a>
           )}
         </div>
@@ -1316,7 +1357,7 @@ export default function NotebookWorkspaceTab({
             {sidebarOpen ? <PanelLeftClose className="h-4 w-4" /> : <PanelLeftOpen className="h-4 w-4" />}
           </button>
 
-          {/* Quick Prev / Next Lecture Stepper (great when sidebar is hidden in Full Screen!) */}
+          {/* Quick Prev / Next + Instant Ctrl+G Lecture Jumper (works in Full Screen even with sidebar hidden!) */}
           <div className="inline-flex items-center rounded-xl bg-zinc-900 border border-zinc-800 overflow-hidden shrink-0">
             <button
               type="button"
@@ -1328,8 +1369,30 @@ export default function NotebookWorkspaceTab({
             </button>
             <button
               type="button"
+              onClick={() => {
+                setJumpModalOpen(true);
+                setJumpFilter('');
+                setTimeout(() => jumpInputRef.current?.focus(), 40);
+              }}
+              className="px-2.5 py-1.5 text-[11px] font-semibold text-zinc-200 hover:text-white hover:bg-zinc-800 border-x border-zinc-800 flex items-center gap-1.5 max-w-[180px] sm:max-w-[230px] cursor-pointer"
+              title="Quick-jump to any lecture or assignment in this week or semester (Ctrl+G)"
+            >
+              <span className="truncate">
+                {selectedSession
+                  ? `Wk ${selectedSession.week_number || 1} · ${getOneNoteSymbolPrefix(
+                      selectedSession.category,
+                      Boolean(selectedSession.status_flags?.completed)
+                    )}${selectedSession.title}`
+                  : 'Jump to Lecture'}
+              </span>
+              <kbd className="hidden lg:inline text-[9px] font-mono px-1 py-0.2 rounded bg-zinc-950 border border-zinc-700 text-zinc-400 shrink-0">
+                Ctrl+G
+              </kbd>
+            </button>
+            <button
+              type="button"
               onClick={() => stepAdjacentSession(1)}
-              className="p-2 text-zinc-400 hover:text-white hover:bg-zinc-800 border-l border-zinc-800 cursor-pointer"
+              className="p-2 text-zinc-400 hover:text-white hover:bg-zinc-800 cursor-pointer"
               title="Next lecture/assignment"
             >
               <ChevronRight className="h-3.5 w-3.5" />
@@ -1765,6 +1828,140 @@ export default function NotebookWorkspaceTab({
           </div>
         </div>
       </div>
+
+      {/* Ctrl+G Instant Lecture & Assignment Quick Jumper (works in Full-Screen Focus Mode too!) */}
+      {jumpModalOpen && (
+        <div
+          className="fixed inset-0 z-[80] bg-black/70 backdrop-blur-sm flex items-start justify-center pt-16 sm:pt-24 p-4"
+          onClick={() => setJumpModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-xl rounded-2xl bg-[#101018] border border-cyan-500/40 shadow-2xl overflow-hidden flex flex-col max-h-[70vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-3 border-b border-zinc-800 flex items-center gap-2 bg-[#141520]">
+              <Search className="h-4 w-4 text-cyan-400 shrink-0" />
+              <input
+                ref={jumpInputRef}
+                type="text"
+                value={jumpFilter}
+                onChange={(e) => setJumpFilter(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    const firstHit =
+                      quickJumpList.currentWeekItems[0] || quickJumpList.otherItems[0];
+                    if (firstHit) {
+                      setJumpModalOpen(false);
+                      void selectSession(firstHit);
+                    }
+                  }
+                }}
+                placeholder="Jump to any lecture, module, DSSG, or ISGL (e.g. ECG, Week 2, DSSG)..."
+                className="flex-1 bg-transparent text-xs sm:text-sm text-white placeholder:text-zinc-500 focus:outline-none"
+              />
+              <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-400">
+                ESC
+              </kbd>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-2 space-y-2">
+              {quickJumpList.currentWeekItems.length > 0 && (
+                <div>
+                  <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-cyan-300">
+                    {jumpFilter.trim()
+                      ? `Matching Lectures & Assignments (${quickJumpList.currentWeekItems.length})`
+                      : `Current Week (Week ${selectedSession?.week_number || 1}) · ${quickJumpList.currentWeekItems.length} items`}
+                  </div>
+                  <div className="space-y-0.5">
+                    {quickJumpList.currentWeekItems.map((s) => {
+                      const isActive = selectedSession?.id === s.id;
+                      const sym = getOneNoteSymbolPrefix(s.category, Boolean(s.status_flags?.completed));
+                      return (
+                        <button
+                          key={s.id}
+                          type="button"
+                          onClick={() => {
+                            setJumpModalOpen(false);
+                            void selectSession(s);
+                          }}
+                          className={`w-full text-left px-3 py-2 rounded-xl text-xs flex items-center justify-between gap-2 transition cursor-pointer ${
+                            isActive
+                              ? 'bg-cyan-500/20 border border-cyan-500/40 text-white'
+                              : 'hover:bg-zinc-800/80 text-zinc-200 border border-transparent'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="font-semibold truncate">
+                              <span className="font-mono text-cyan-300 mr-1">{sym}</span>
+                              {s.title}
+                            </div>
+                            <div className="text-[10px] text-zinc-400 flex items-center gap-2 mt-0.5">
+                              <span>{s.block_short_code || s.block_name || 'Block'}</span>
+                              <span>·</span>
+                              <span>Week {s.week_number || 1}</span>
+                              <span className="capitalize">· {s.category}</span>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {s.status_flags?.notes_ready && (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
+                                Notes
+                              </span>
+                            )}
+                            {(s.material_count || 0) > 0 && (
+                              <span className="text-[10px] font-mono text-cyan-300">
+                                📎{s.material_count}
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {!jumpFilter.trim() && quickJumpList.otherItems.length > 0 && (
+                <div>
+                  <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                    Other Weeks in Semester (type to filter all {flatSemesterSessions.length})
+                  </div>
+                  <div className="space-y-0.5">
+                    {quickJumpList.otherItems.map((s) => {
+                      const sym = getOneNoteSymbolPrefix(s.category, Boolean(s.status_flags?.completed));
+                      return (
+                        <button
+                          key={s.id}
+                          type="button"
+                          onClick={() => {
+                            setJumpModalOpen(false);
+                            void selectSession(s);
+                          }}
+                          className="w-full text-left px-3 py-1.5 rounded-xl text-xs hover:bg-zinc-800/70 text-zinc-300 flex items-center justify-between gap-2 cursor-pointer"
+                        >
+                          <span className="truncate">
+                            <span className="font-mono text-zinc-400 mr-1">{sym}</span>
+                            {s.title}
+                          </span>
+                          <span className="text-[10px] text-zinc-500 shrink-0">
+                            {s.block_short_code || ''} · Wk {s.week_number || 1}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {quickJumpList.currentWeekItems.length === 0 && (
+                <div className="py-8 text-center text-xs text-zinc-500">
+                  No lectures or assignments matched &ldquo;{jumpFilter}&rdquo;.
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -192,10 +192,77 @@ export async function saveSemesterGdocStore(store: SemesterGdocStore): Promise<v
   });
 }
 
-export function buildGoogleDocTabUrl(documentId: string, tabId?: string): string {
+export function buildGoogleDocTabUrl(
+  documentId: string,
+  tabId?: string,
+  headingId?: string
+): string {
   const base = `https://docs.google.com/document/d/${documentId}/edit`;
-  return tabId ? `${base}?tab=${encodeURIComponent(tabId)}` : base;
+  const query = tabId ? `?tab=${encodeURIComponent(tabId)}` : '';
+  const hash = headingId ? `#heading=${encodeURIComponent(headingId)}` : '';
+  return `${base}${query}${hash}`;
 }
+
+export const WEEK_JUMP_INDEX_MARKER = '📑 Quick Jump';
+
+interface HeadingPalette {
+  text: { red: number; green: number; blue: number };
+  border: { red: number; green: number; blue: number };
+  bg: { red: number; green: number; blue: number };
+}
+
+/**
+ * Category-coded chapter heading banner palette for Kevin's Master Google Doc.
+ * All foreground red channels stay strictly < 0.45 so they NEVER trigger isRedRgbColor().
+ */
+function getHeadingPaletteForTitle(title: string): HeadingPalette {
+  const t = title.trim();
+  if (t.startsWith('*')) {
+    // Online Module -> Deep Indigo
+    return {
+      text: { red: 0.12, green: 0.23, blue: 0.54 },
+      border: { red: 0.31, green: 0.27, blue: 0.9 },
+      bg: { red: 0.93, green: 0.95, blue: 1.0 },
+    };
+  }
+  if (t.startsWith('+')) {
+    // In-Class Lecture -> Deep Teal / Cyan
+    return {
+      text: { red: 0.08, green: 0.37, blue: 0.46 },
+      border: { red: 0.03, green: 0.57, blue: 0.7 },
+      bg: { red: 0.92, green: 0.99, blue: 1.0 },
+    };
+  }
+  if (t.startsWith('=')) {
+    // DSSG -> Deep Emerald
+    return {
+      text: { red: 0.02, green: 0.37, blue: 0.27 },
+      border: { red: 0.06, green: 0.72, blue: 0.51 },
+      bg: { red: 0.92, green: 0.99, blue: 0.96 },
+    };
+  }
+  if (t.startsWith('^')) {
+    // ISGL -> Deep Violet
+    return {
+      text: { red: 0.3, green: 0.11, blue: 0.58 },
+      border: { red: 0.49, green: 0.23, blue: 0.93 },
+      bg: { red: 0.96, green: 0.95, blue: 1.0 },
+    };
+  }
+  // Default / Block Overview -> Deep Slate
+  return {
+    text: { red: 0.12, green: 0.16, blue: 0.23 },
+    border: { red: 0.28, green: 0.33, blue: 0.41 },
+    bg: { red: 0.95, green: 0.96, blue: 0.98 },
+  };
+}
+
+const ZERO_BORDER = {
+  color: {},
+  width: { magnitude: 0, unit: 'PT' },
+  padding: { magnitude: 0, unit: 'PT' },
+  dashStyle: 'SOLID',
+};
 
 /**
  * Computes the expected Block -> Week subtab blueprint for a given semester.
@@ -492,6 +559,8 @@ export async function initializeSemesterMasterDoc(params: {
           documentId,
           tabId: firstBlock.tabId,
           markdown: legendMd,
+          startH1OnNewPage: false,
+          refreshJumpIndex: false,
         });
       }
     } catch {
@@ -612,8 +681,9 @@ function buildFormattedInsertRequests(params: {
   insertIndex: number;
   markdown: string;
   leadingNewline?: boolean;
+  startH1OnNewPage?: boolean;
 }) {
-  const { tabId, insertIndex, markdown, leadingNewline } = params;
+  const { tabId, insertIndex, markdown, leadingNewline, startH1OnNewPage = true } = params;
   const rawLines = markdown.replace(/\r\n/g, '\n').split('\n');
   let fullText = leadingNewline ? '\n' : '';
   const offsetDelta = insertIndex;
@@ -621,6 +691,7 @@ function buildFormattedInsertRequests(params: {
   interface LineMeta {
     start: number;
     end: number;
+    text: string;
     heading?: 'HEADING_1' | 'HEADING_2' | 'HEADING_3' | 'NORMAL_TEXT';
     isBullet?: boolean;
   }
@@ -668,7 +739,7 @@ function buildFormattedInsertRequests(params: {
     fullText += `${text}\n`;
     const lineEnd = offsetDelta + fullText.length;
 
-    lineMetas.push({ start: lineStart, end: lineEnd, heading, isBullet });
+    lineMetas.push({ start: lineStart, end: lineEnd, text, heading, isBullet });
     for (const sp of spans) {
       styleSpans.push({
         start: lineStart + sp.startOffset,
@@ -696,15 +767,124 @@ function buildFormattedInsertRequests(params: {
     },
   ];
 
-  // Reset paragraph style cleanly first on inserted range, then apply headings
-  for (const lm of lineMetas) {
-    requests.push({
-      updateParagraphStyle: {
-        range: { startIndex: lm.start, endIndex: lm.end, tabId },
-        paragraphStyle: { namedStyleType: lm.heading || 'NORMAL_TEXT' },
-        fields: 'namedStyleType',
+  // Reset baseline text formatting cleanly so body text never inherits an adjacent banner heading
+  requests.push({
+    updateTextStyle: {
+      range: { startIndex: insertIndex, endIndex: insertIndex + fullText.length, tabId },
+      textStyle: {
+        bold: false,
+        italic: false,
+        fontSize: { magnitude: 10.5, unit: 'PT' },
+        foregroundColor: { color: { rgbColor: { red: 0.1, green: 0.1, blue: 0.12 } } },
       },
-    });
+      fields: 'bold,italic,fontSize,foregroundColor',
+    },
+  });
+
+  // Apply paragraph styles: chapter-style banner headers + page breaks on H1, clean subheadings on H2/H3
+  for (const lm of lineMetas) {
+    if (lm.heading === 'HEADING_1') {
+      const palette = getHeadingPaletteForTitle(lm.text);
+      const shouldPageBreak = Boolean(startH1OnNewPage && lm.start > 1);
+      requests.push({
+        updateParagraphStyle: {
+          range: { startIndex: lm.start, endIndex: lm.end, tabId },
+          paragraphStyle: {
+            namedStyleType: 'HEADING_1',
+            pageBreakBefore: shouldPageBreak,
+            spaceAbove: { magnitude: 6, unit: 'PT' },
+            spaceBelow: { magnitude: 8, unit: 'PT' },
+            borderLeft: {
+              color: { color: { rgbColor: palette.border } },
+              width: { magnitude: 4.5, unit: 'PT' },
+              padding: { magnitude: 8, unit: 'PT' },
+              dashStyle: 'SOLID',
+            },
+            borderBottom: {
+              color: { color: { rgbColor: palette.border } },
+              width: { magnitude: 1.5, unit: 'PT' },
+              padding: { magnitude: 5, unit: 'PT' },
+              dashStyle: 'SOLID',
+            },
+            shading: {
+              backgroundColor: { color: { rgbColor: palette.bg } },
+            },
+          },
+          fields:
+            'namedStyleType,pageBreakBefore,spaceAbove,spaceBelow,borderLeft,borderBottom,shading',
+        },
+      });
+      if (lm.end - 1 > lm.start) {
+        requests.push({
+          updateTextStyle: {
+            range: { startIndex: lm.start, endIndex: lm.end - 1, tabId },
+            textStyle: {
+              bold: true,
+              fontSize: { magnitude: 17, unit: 'PT' },
+              foregroundColor: { color: { rgbColor: palette.text } },
+            },
+            fields: 'bold,fontSize,foregroundColor',
+          },
+        });
+      }
+    } else if (lm.heading === 'HEADING_2') {
+      requests.push({
+        updateParagraphStyle: {
+          range: { startIndex: lm.start, endIndex: lm.end, tabId },
+          paragraphStyle: {
+            namedStyleType: 'HEADING_2',
+            pageBreakBefore: false,
+            spaceAbove: { magnitude: 10, unit: 'PT' },
+            spaceBelow: { magnitude: 4, unit: 'PT' },
+            borderLeft: ZERO_BORDER,
+            borderBottom: ZERO_BORDER,
+            shading: {},
+          },
+          fields:
+            'namedStyleType,pageBreakBefore,spaceAbove,spaceBelow,borderLeft,borderBottom,shading',
+        },
+      });
+      if (lm.end - 1 > lm.start) {
+        requests.push({
+          updateTextStyle: {
+            range: { startIndex: lm.start, endIndex: lm.end - 1, tabId },
+            textStyle: {
+              bold: true,
+              fontSize: { magnitude: 13, unit: 'PT' },
+              foregroundColor: { color: { rgbColor: { red: 0.12, green: 0.16, blue: 0.25 } } },
+            },
+            fields: 'bold,fontSize,foregroundColor',
+          },
+        });
+      }
+    } else {
+      requests.push({
+        updateParagraphStyle: {
+          range: { startIndex: lm.start, endIndex: lm.end, tabId },
+          paragraphStyle: {
+            namedStyleType: lm.heading || 'NORMAL_TEXT',
+            pageBreakBefore: false,
+            borderLeft: ZERO_BORDER,
+            borderBottom: ZERO_BORDER,
+            shading: {},
+          },
+          fields: 'namedStyleType,pageBreakBefore,borderLeft,borderBottom,shading',
+        },
+      });
+      if (lm.heading === 'HEADING_3' && lm.end - 1 > lm.start) {
+        requests.push({
+          updateTextStyle: {
+            range: { startIndex: lm.start, endIndex: lm.end - 1, tabId },
+            textStyle: {
+              bold: true,
+              fontSize: { magnitude: 11.5, unit: 'PT' },
+              foregroundColor: { color: { rgbColor: { red: 0.2, green: 0.24, blue: 0.34 } } },
+            },
+            fields: 'bold,fontSize,foregroundColor',
+          },
+        });
+      }
+    }
   }
 
   // Group contiguous bullet lines into bullet lists
@@ -771,22 +951,281 @@ function buildFormattedInsertRequests(params: {
 }
 
 /**
- * Appends cleanly formatted Markdown (H1/H2/H3, bullets with nesting, **bold**, *italic*,
- * <red>discussed-in-class</red>, [links](url)) into a specific Google Doc tab.
+ * Extracts all H1 lecture headings (with their official Google Docs headingId!) from a single tab.
+ */
+async function readTabHeadings(params: {
+  docs: docs_v1.Docs;
+  documentId: string;
+  tabId: string;
+}): Promise<{
+  tabTitle: string;
+  hasJumpIndex: boolean;
+  hasCustomPreamble: boolean;
+  headings: Array<{
+    headingId: string;
+    title: string;
+    startIndex: number;
+    endIndex: number;
+  }>;
+}> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const res = await (params.docs.documents.get as any)({
+    documentId: params.documentId,
+    includeTabsContent: true,
+  });
+  const tab = findTabRecursive(res?.data?.tabs || [], params.tabId);
+  const tabTitle = String(tab?.tabProperties?.title || '');
+  const content = tab?.documentTab?.body?.content || [];
+
+  const headings: Array<{
+    headingId: string;
+    title: string;
+    startIndex: number;
+    endIndex: number;
+  }> = [];
+  let hasJumpIndex = false;
+  let hasCustomPreamble = false;
+
+  for (const el of content) {
+    const para = el?.paragraph;
+    if (!para) continue;
+    const namedStyle = String(para?.paragraphStyle?.namedStyleType || 'NORMAL_TEXT');
+    const headingId = String(para?.paragraphStyle?.headingId || '');
+    const text = (para?.elements || [])
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      .map((pel: any) => String(pel?.textRun?.content || ''))
+      .join('')
+      .replace(/\n$/, '')
+      .trim();
+
+    if (namedStyle === 'HEADING_1' && text) {
+      headings.push({
+        headingId,
+        title: text,
+        startIndex: Number(el.startIndex || 1),
+        endIndex: Number(el.endIndex || 2),
+      });
+    } else if (headings.length === 0 && text) {
+      if (text.startsWith(WEEK_JUMP_INDEX_MARKER)) {
+        hasJumpIndex = true;
+      } else if (!hasJumpIndex) {
+        hasCustomPreamble = true;
+      }
+    }
+  }
+
+  return { tabTitle, hasJumpIndex, hasCustomPreamble, headings };
+}
+
+/**
+ * Automatically builds/refreshes a clickable "📑 Quick Jump" Table of Contents on Page 1 of a Week
+ * subtab using native Google Docs internal heading links (`link: { heading: { id, tabId } }`),
+ * and ensures Lecture #1 starts cleanly at the top of Page 2!
+ */
+export async function refreshWeekJumpIndexInTab(params: {
+  docs: docs_v1.Docs;
+  documentId: string;
+  tabId: string;
+  weekTitle?: string;
+}): Promise<{ headingCount: number; headingIdsByTitle: Record<string, string> }> {
+  const { docs, documentId, tabId } = params;
+  const info = await readTabHeadings({ docs, documentId, tabId });
+  const headingIdsByTitle: Record<string, string> = {};
+  for (const h of info.headings) {
+    if (h.headingId) {
+      headingIdsByTitle[normalizeTitleForSectionMatch(h.title)] = h.headingId;
+    }
+  }
+
+  if (info.headings.length === 0) {
+    return { headingCount: 0, headingIdsByTitle };
+  }
+
+  const label = (params.weekTitle || info.tabTitle || 'This Week').trim();
+  const headerLine = `${WEEK_JUMP_INDEX_MARKER} — ${label}`;
+  const hintLine = `${info.headings.length} lecture${info.headings.length === 1 ? '' : 's'} / assignment${info.headings.length === 1 ? '' : 's'} · Click any title below (or use the left Document Outline) to jump straight to its page:`;
+
+  let tocText = `${headerLine}\n${hintLine}\n`;
+  const linkSpans: Array<{ start: number; end: number; headingId: string }> = [];
+
+  info.headings.forEach((h, idx) => {
+    const prefix = `${idx + 1}. `;
+    const linkStart = 1 + tocText.length + prefix.length;
+    tocText += `${prefix}${h.title}\n`;
+    const linkEnd = linkStart + h.title.length;
+    if (h.headingId) {
+      linkSpans.push({ start: linkStart, end: linkEnd, headingId: h.headingId });
+    }
+  });
+  tocText += '\n';
+
+  const firstH1 = info.headings[0];
+  const canDeletePreamble =
+    (info.hasJumpIndex || !info.hasCustomPreamble) && firstH1.startIndex > 1;
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const requests: any[] = [];
+  if (canDeletePreamble) {
+    requests.push({
+      deleteContentRange: {
+        range: { startIndex: 1, endIndex: firstH1.startIndex, tabId },
+      },
+    });
+  }
+
+  requests.push({
+    insertText: {
+      location: { index: 1, tabId },
+      text: tocText,
+    },
+  });
+
+  const tocEnd = 1 + tocText.length;
+  // Reset paragraph & baseline text styles on TOC so it NEVER inherits Heading 1 banner/outline!
+  requests.push({
+    updateParagraphStyle: {
+      range: { startIndex: 1, endIndex: tocEnd, tabId },
+      paragraphStyle: {
+        namedStyleType: 'NORMAL_TEXT',
+        pageBreakBefore: false,
+        spaceAbove: { magnitude: 2, unit: 'PT' },
+        spaceBelow: { magnitude: 2, unit: 'PT' },
+        borderLeft: ZERO_BORDER,
+        borderBottom: ZERO_BORDER,
+        shading: {},
+      },
+      fields:
+        'namedStyleType,pageBreakBefore,spaceAbove,spaceBelow,borderLeft,borderBottom,shading',
+    },
+  });
+
+  requests.push({
+    updateTextStyle: {
+      range: { startIndex: 1, endIndex: tocEnd, tabId },
+      textStyle: {
+        bold: false,
+        italic: false,
+        fontSize: { magnitude: 10.5, unit: 'PT' },
+        foregroundColor: { color: { rgbColor: { red: 0.22, green: 0.26, blue: 0.34 } } },
+      },
+      fields: 'bold,italic,fontSize,foregroundColor',
+    },
+  });
+
+  // Style Line 1 (TOC header banner)
+  const headerStart = 1;
+  const headerEnd = 1 + headerLine.length + 1;
+  requests.push({
+    updateParagraphStyle: {
+      range: { startIndex: headerStart, endIndex: headerEnd, tabId },
+      paragraphStyle: {
+        spaceAbove: { magnitude: 4, unit: 'PT' },
+        spaceBelow: { magnitude: 4, unit: 'PT' },
+        borderBottom: {
+          color: { color: { rgbColor: { red: 0.31, green: 0.27, blue: 0.9 } } },
+          width: { magnitude: 1.5, unit: 'PT' },
+          padding: { magnitude: 4, unit: 'PT' },
+          dashStyle: 'SOLID',
+        },
+        shading: {
+          backgroundColor: { color: { rgbColor: { red: 0.95, green: 0.96, blue: 0.99 } } },
+        },
+      },
+      fields: 'spaceAbove,spaceBelow,borderBottom,shading',
+    },
+  });
+  requests.push({
+    updateTextStyle: {
+      range: { startIndex: headerStart, endIndex: headerEnd - 1, tabId },
+      textStyle: {
+        bold: true,
+        fontSize: { magnitude: 13, unit: 'PT' },
+        foregroundColor: { color: { rgbColor: { red: 0.12, green: 0.23, blue: 0.54 } } },
+      },
+      fields: 'bold,fontSize,foregroundColor',
+    },
+  });
+
+  // Style Line 2 (helper hint)
+  const hintStart = headerEnd;
+  const hintEnd = hintStart + hintLine.length;
+  requests.push({
+    updateTextStyle: {
+      range: { startIndex: hintStart, endIndex: hintEnd, tabId },
+      textStyle: {
+        italic: true,
+        fontSize: { magnitude: 9.5, unit: 'PT' },
+        foregroundColor: { color: { rgbColor: { red: 0.4, green: 0.45, blue: 0.53 } } },
+      },
+      fields: 'italic,fontSize,foregroundColor',
+    },
+  });
+
+  // Attach native Google Docs internal heading jump links to every lecture title!
+  for (const sp of linkSpans) {
+    requests.push({
+      updateTextStyle: {
+        range: { startIndex: sp.start, endIndex: sp.end, tabId },
+        textStyle: {
+          bold: true,
+          link: { heading: { id: sp.headingId, tabId } },
+        },
+        fields: 'bold,link',
+      },
+    });
+  }
+
+  // Ensure Lecture #1 begins cleanly at the top of Page 2 (right after the Quick Jump Index)!
+  const shiftedFirstH1Start = canDeletePreamble ? tocEnd : firstH1.startIndex + tocText.length;
+  requests.push({
+    updateParagraphStyle: {
+      range: { startIndex: shiftedFirstH1Start, endIndex: shiftedFirstH1Start + 1, tabId },
+      paragraphStyle: { pageBreakBefore: true },
+      fields: 'pageBreakBefore',
+    },
+  });
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  await (docs.documents.batchUpdate as any)({
+    documentId,
+    requestBody: { requests },
+  });
+
+  return { headingCount: info.headings.length, headingIdsByTitle };
+}
+
+/**
+ * Appends cleanly formatted Markdown (styled H1 chapter banners with page breaks, H2/H3, bullets
+ * with nesting, **bold**, *italic*, <red>discussed-in-class</red>, [links](url)) into a Google Doc tab,
+ * updates the Page 1 Quick Jump Index, and returns an exact `#heading=` deep-link URL!
  */
 export async function appendFormattedMarkdownToTab(params: {
   docs: docs_v1.Docs;
   documentId: string;
   tabId: string;
   markdown: string;
-}): Promise<{ tabUrl: string; insertedChars: number }> {
-  const { docs, documentId, tabId, markdown } = params;
+  sessionTitle?: string;
+  weekTitle?: string;
+  startH1OnNewPage?: boolean;
+  refreshJumpIndex?: boolean;
+}): Promise<{ tabUrl: string; headingId?: string; insertedChars: number }> {
+  const {
+    docs,
+    documentId,
+    tabId,
+    markdown,
+    sessionTitle,
+    weekTitle,
+    startH1OnNewPage = true,
+    refreshJumpIndex = true,
+  } = params;
   const baseIndex = await getTabEndIndex(docs, documentId, tabId);
   const { requests, insertedChars } = buildFormattedInsertRequests({
     tabId,
     insertIndex: baseIndex,
     markdown,
     leadingNewline: baseIndex > 1,
+    startH1OnNewPage,
   });
 
   if (requests.length === 0) {
@@ -799,8 +1238,31 @@ export async function appendFormattedMarkdownToTab(params: {
     requestBody: { requests },
   });
 
+  let headingId = '';
+  if (refreshJumpIndex) {
+    try {
+      const idxRes = await refreshWeekJumpIndexInTab({ docs, documentId, tabId, weekTitle });
+      if (sessionTitle) {
+        headingId = idxRes.headingIdsByTitle[normalizeTitleForSectionMatch(sessionTitle)] || '';
+      }
+    } catch {
+      // Non-fatal: still try to look up headingId for deep link
+      try {
+        const info = await readTabHeadings({ docs, documentId, tabId });
+        const targetNorm = sessionTitle ? normalizeTitleForSectionMatch(sessionTitle) : '';
+        const match = targetNorm
+          ? info.headings.find((h) => normalizeTitleForSectionMatch(h.title) === targetNorm)
+          : info.headings[info.headings.length - 1];
+        headingId = match?.headingId || '';
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   return {
-    tabUrl: buildGoogleDocTabUrl(documentId, tabId),
+    tabUrl: buildGoogleDocTabUrl(documentId, tabId, headingId || undefined),
+    headingId: headingId || undefined,
     insertedChars,
   };
 }
@@ -825,6 +1287,7 @@ export async function readSessionSectionFromTab(params: {
 }): Promise<{
   found: boolean;
   tabUrl: string;
+  headingId: string;
   rawHeading: string;
   markdown: string;
   redHighlights: string[];
@@ -844,6 +1307,7 @@ export async function readSessionSectionFromTab(params: {
   let secStart = -1;
   let secEnd = -1;
   let rawHeading = '';
+  let headingId = '';
   const bodyLines: string[] = [];
   const redHighlights: string[] = [];
 
@@ -900,6 +1364,7 @@ export async function readSessionSectionFromTab(params: {
       ) {
         secStart = Number(el.startIndex || 1);
         rawHeading = trimmedPlain;
+        headingId = String(para?.paragraphStyle?.headingId || '');
       }
       continue;
     }
@@ -931,7 +1396,8 @@ export async function readSessionSectionFromTab(params: {
 
   return {
     found: secStart !== -1,
-    tabUrl: buildGoogleDocTabUrl(documentId, tabId),
+    tabUrl: buildGoogleDocTabUrl(documentId, tabId, headingId || undefined),
+    headingId,
     rawHeading,
     markdown: bodyLines.join('\n').replace(/\n{3,}/g, '\n\n').trim(),
     redHighlights: Array.from(new Set(redHighlights)),
@@ -941,8 +1407,9 @@ export async function readSessionSectionFromTab(params: {
 }
 
 /**
- * Replaces an existing H1 session section IN-PLACE inside a Week tab (or appends it if new!),
- * writing clean headings, bullets, bold, links, AND real Red RGB text (`<red>...</red>`).
+ * Replaces an existing H1 session section IN-PLACE inside a Week tab (or appends it on a fresh page
+ * if new!), writing chapter-styled headings, bullets, bold, links, real Red RGB text (`<red>...</red>`),
+ * refreshing the Page 1 Quick Jump Index, and returning the exact `#heading=` deep-link URL!
  */
 export async function upsertSessionSectionInTab(params: {
   docs: docs_v1.Docs;
@@ -950,8 +1417,9 @@ export async function upsertSessionSectionInTab(params: {
   tabId: string;
   sessionTitle: string;
   fullSectionMarkdown: string;
-}): Promise<{ tabUrl: string; updatedInPlace: boolean; insertedChars: number }> {
-  const { docs, documentId, tabId, sessionTitle, fullSectionMarkdown } = params;
+  weekTitle?: string;
+}): Promise<{ tabUrl: string; headingId?: string; updatedInPlace: boolean; insertedChars: number }> {
+  const { docs, documentId, tabId, sessionTitle, fullSectionMarkdown, weekTitle } = params;
   const existing = await readSessionSectionFromTab({
     docs,
     documentId,
@@ -966,6 +1434,7 @@ export async function upsertSessionSectionInTab(params: {
       insertIndex: existing.startIndex,
       markdown: fullSectionMarkdown,
       leadingNewline: false,
+      startH1OnNewPage: true,
     });
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -988,8 +1457,22 @@ export async function upsertSessionSectionInTab(params: {
       requestBody: { requests: batchRequests },
     });
 
+    let headingId = existing.headingId || '';
+    try {
+      const idxRes = await refreshWeekJumpIndexInTab({ docs, documentId, tabId, weekTitle });
+      headingId = idxRes.headingIdsByTitle[normalizeTitleForSectionMatch(sessionTitle)] || headingId;
+    } catch {
+      try {
+        const refreshed = await readSessionSectionFromTab({ docs, documentId, tabId, sessionTitle });
+        if (refreshed.headingId) headingId = refreshed.headingId;
+      } catch {
+        // ignore
+      }
+    }
+
     return {
-      tabUrl: buildGoogleDocTabUrl(documentId, tabId),
+      tabUrl: buildGoogleDocTabUrl(documentId, tabId, headingId || undefined),
+      headingId: headingId || undefined,
       updatedInPlace: true,
       insertedChars,
     };
@@ -1000,6 +1483,10 @@ export async function upsertSessionSectionInTab(params: {
     documentId,
     tabId,
     markdown: fullSectionMarkdown,
+    sessionTitle,
+    weekTitle,
+    startH1OnNewPage: true,
+    refreshJumpIndex: true,
   });
   return {
     ...appended,
@@ -1075,7 +1562,9 @@ export async function readSemesterDocWithRedHighlights(params: {
     const weekNumber = wkMatch ? parseInt(wkMatch[1], 10) : null;
     const content = tab?.documentTab?.body?.content || [];
 
+    let inJumpIndex = false;
     let current: {
+      headingId: string;
       rawHeading: string;
       cleanTitle: string;
       isCompletedFromPrefix: boolean | null;
@@ -1110,7 +1599,7 @@ export async function readSemesterDocWithRedHighlights(params: {
         weekTitle: tabTitle,
         weekNumber,
         tabId,
-        tabUrl: buildGoogleDocTabUrl(params.documentId, tabId),
+        tabUrl: buildGoogleDocTabUrl(params.documentId, tabId, current.headingId || undefined),
         rawHeading: current.rawHeading,
         cleanTitle: current.cleanTitle,
         isCompletedFromPrefix: current.isCompletedFromPrefix,
@@ -1126,6 +1615,7 @@ export async function readSemesterDocWithRedHighlights(params: {
       const para = el?.paragraph;
       if (!para) continue;
       const namedStyle = String(para?.paragraphStyle?.namedStyleType || 'NORMAL_TEXT');
+      const headingId = String(para?.paragraphStyle?.headingId || '');
       const isBullet = Boolean(para?.bullet);
       const elements = para?.elements || [];
 
@@ -1150,9 +1640,11 @@ export async function readSemesterDocWithRedHighlights(params: {
       if (!trimmed) continue;
 
       if (namedStyle === 'HEADING_1') {
+        inJumpIndex = false;
         flush();
         const parsedH = parseOneNoteCompletionFromHeading(trimmed);
         current = {
+          headingId,
           rawHeading: trimmed,
           cleanTitle: parsedH.cleanTitle,
           isCompletedFromPrefix: parsedH.isCompleted,
@@ -1164,8 +1656,16 @@ export async function readSemesterDocWithRedHighlights(params: {
         continue;
       }
 
+      // Skip auto-generated Page 1 Quick Jump Index before the first H1 lecture!
       if (!current) {
+        if (trimmed.startsWith(WEEK_JUMP_INDEX_MARKER)) {
+          inJumpIndex = true;
+          continue;
+        }
+        if (inJumpIndex) continue;
+
         current = {
+          headingId: '',
           rawHeading: tabTitle,
           cleanTitle: tabTitle,
           isCompletedFromPrefix: null,

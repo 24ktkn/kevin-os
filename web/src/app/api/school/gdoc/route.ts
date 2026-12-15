@@ -7,13 +7,13 @@ import {
 import {
   GDOCS_OAUTH_SCOPES,
   SemesterMasterDocConfig,
-  appendFormattedMarkdownToTab,
   buildGoogleDocTabUrl,
   getGoogleDocsAndDriveClients,
   initializeSemesterMasterDoc,
   loadSemesterGdocStore,
   readSemesterDocWithRedHighlights,
   readSessionSectionFromTab,
+  refreshWeekJumpIndexInTab,
   saveSemesterGdocStore,
   upsertSessionSectionInTab,
 } from '@/lib/google-docs-school';
@@ -348,12 +348,14 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
         '',
       ].join('\n');
 
-      // Write cleanly into the exact Block -> Week subtab!
-      const writeRes = await appendFormattedMarkdownToTab({
+      // Write (or update in-place) cleanly on its own page with styled chapter banner + Week Quick Jump Index!
+      const writeRes = await upsertSessionSectionInTab({
         docs,
         documentId: docCfg.documentId,
         tabId: targetTab.tabId,
-        markdown: fullSectionMarkdown,
+        sessionTitle: session.title,
+        weekTitle: targetTab.tabTitle,
+        fullSectionMarkdown,
       });
 
       // Record Google Doc link + notes copy in school_notebooks + index into Clerkship Knowledge Vault
@@ -600,6 +602,26 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
             ...(redEmb ? { embedding: redEmb } : {}),
           });
           if (!rErr) redHighlightChunks += 1;
+        }
+      }
+
+      // Keep each active Week subtab's Page 1 Quick Jump Index up to date (even for manually added H1s!)
+      const activeTabs = new Map<string, string>();
+      for (const sec of parsed.sections) {
+        if (sec.tabId && /week\s*\d+/i.test(sec.weekTitle)) {
+          activeTabs.set(sec.tabId, sec.weekTitle);
+        }
+      }
+      for (const [tid, wTitle] of activeTabs.entries()) {
+        try {
+          await refreshWeekJumpIndexInTab({
+            docs,
+            documentId: docCfg.documentId,
+            tabId: tid,
+            weekTitle: wTitle,
+          });
+        } catch {
+          // non-fatal TOC refresh
         }
       }
 
@@ -917,6 +939,7 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
             documentId: docCfg.documentId,
             tabId: targetTab.tabId,
             sessionTitle: session.title,
+            weekTitle: targetTab.tabTitle,
             fullSectionMarkdown,
           });
           gdocSynced = true;
