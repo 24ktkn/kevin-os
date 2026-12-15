@@ -6,21 +6,21 @@ import {
   Bold,
   BookOpen,
   Brain,
-  CheckCircle2,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Download,
   ExternalLink,
-  Eye,
   FileSpreadsheet,
   FileText,
-  Flame,
   Heading2,
   Highlighter,
   Italic,
   Laptop,
   List,
   Loader2,
+  Maximize2,
+  Minimize2,
   PanelLeftClose,
   PanelLeftOpen,
   Pin,
@@ -214,6 +214,7 @@ export default function NotebookWorkspaceTab({
 }: NotebookWorkspaceTabProps) {
   // Layout state (persisted in localStorage!)
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [fullScreenFocus, setFullScreenFocus] = useState(false);
   const [notesOnLeft, setNotesOnLeft] = useState(true); // Default: Master Google Doc LEFT, Resource RIGHT!
   const [splitRatio, setSplitRatio] = useState<40 | 50 | 60>(50);
   const [editorView, setEditorView] = useState<'edit' | 'split' | 'preview'>('edit');
@@ -598,7 +599,7 @@ export default function NotebookWorkspaceTab({
     }
   }, [selectedSession, savingNotes, notesMarkdown]);
 
-  // Keyboard shortcuts: Ctrl+S to Save & Sync, Ctrl+Shift+R to Mark Red!
+  // Keyboard shortcuts: Ctrl+S to Save & Sync, Ctrl+Shift+R to Mark Red, Esc to exit Full Screen!
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
@@ -607,11 +608,27 @@ export default function NotebookWorkspaceTab({
       } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'r') {
         e.preventDefault();
         wrapEditorSelection('<red>', '</red>', 'discussed in class');
+      } else if (e.key === 'Escape' && fullScreenFocus) {
+        setFullScreenFocus(false);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [handleSaveNotes, wrapEditorSelection]);
+  }, [handleSaveNotes, wrapEditorSelection, fullScreenFocus]);
+
+  // Flat ordered session list for active semester (powers Prev/Next lecture steppers in Full Screen!)
+  const flatSemesterSessions = useMemo(
+    () => oneNoteTree.flatMap((b) => b.weeksList.flatMap((w) => w.items)),
+    [oneNoteTree]
+  );
+
+  const stepAdjacentSession = (delta: -1 | 1) => {
+    if (!selectedSession || flatSemesterSessions.length === 0) return;
+    const idx = flatSemesterSessions.findIndex((s) => s.id === selectedSession.id);
+    if (idx === -1) return;
+    const next = flatSemesterSessions[idx + delta];
+    if (next) void selectSession(next);
+  };
 
   const handlePrewriteNotes = async () => {
     if (!selectedSession || prewritingNotes) return;
@@ -761,15 +778,28 @@ export default function NotebookWorkspaceTab({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-          {selectedSession && !notesMarkdown.trim() && (
+          {selectedSession && (
             <button
               type="button"
               disabled={prewritingNotes}
               onClick={() => void handlePrewriteNotes()}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gradient-to-r from-indigo-500/25 to-cyan-500/25 border border-cyan-500/40 text-[11px] font-semibold text-cyan-100 hover:brightness-110 disabled:opacity-50 cursor-pointer"
+              title="Have Gemini pre-write slide-aligned notes into your Master Google Doc & load them here"
             >
               <Sparkles className={`h-3 w-3 ${prewritingNotes ? 'animate-spin' : ''}`} />
               <span>{prewritingNotes ? 'Writing...' : 'Pre-Write'}</span>
+            </button>
+          )}
+          {selectedSession && (
+            <button
+              type="button"
+              disabled={loadingNotes}
+              onClick={() => void selectSession(selectedSession)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[11px] text-zinc-200 disabled:opacity-40 cursor-pointer"
+              title="Pull latest edits & RED highlights directly from your Master Google Doc"
+            >
+              <Download className="h-3 w-3 text-cyan-400" />
+              <span className="hidden sm:inline">Pull</span>
             </button>
           )}
           <button
@@ -1267,10 +1297,16 @@ export default function NotebookWorkspaceTab({
   };
 
   return (
-    <div className="space-y-3">
+    <div
+      className={
+        fullScreenFocus
+          ? 'fixed inset-0 z-[70] bg-[#0A0A0D] p-2 sm:p-3 flex flex-col gap-2 overflow-hidden'
+          : 'space-y-3'
+      }
+    >
       {/* Top OneNote Global Search + Split Layout Controls */}
-      <div className="p-3 rounded-2xl bg-[#101017] border border-zinc-800/90 flex flex-wrap items-center justify-between gap-2.5 relative">
-        <div className="flex items-center gap-2 flex-1 min-w-[240px]">
+      <div className="p-2.5 rounded-2xl bg-[#101017] border border-zinc-800/90 flex flex-wrap items-center justify-between gap-2 relative shrink-0">
+        <div className="flex items-center gap-1.5 flex-1 min-w-[220px]">
           <button
             type="button"
             onClick={() => setSidebarOpen((v) => !v)}
@@ -1279,6 +1315,26 @@ export default function NotebookWorkspaceTab({
           >
             {sidebarOpen ? <PanelLeftClose className="h-4 w-4" /> : <PanelLeftOpen className="h-4 w-4" />}
           </button>
+
+          {/* Quick Prev / Next Lecture Stepper (great when sidebar is hidden in Full Screen!) */}
+          <div className="inline-flex items-center rounded-xl bg-zinc-900 border border-zinc-800 overflow-hidden shrink-0">
+            <button
+              type="button"
+              onClick={() => stepAdjacentSession(-1)}
+              className="p-2 text-zinc-400 hover:text-white hover:bg-zinc-800 cursor-pointer"
+              title="Previous lecture/assignment"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => stepAdjacentSession(1)}
+              className="p-2 text-zinc-400 hover:text-white hover:bg-zinc-800 border-l border-zinc-800 cursor-pointer"
+              title="Next lecture/assignment"
+            >
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
 
           {/* OneNote-Style Instant Exact + Gemini AI Concept Search */}
           <form
@@ -1362,7 +1418,31 @@ export default function NotebookWorkspaceTab({
             ))}
           </div>
 
-          {onJumpToAnkiInbox && (
+          <button
+            type="button"
+            onClick={() => {
+              setFullScreenFocus((prev) => {
+                const next = !prev;
+                if (next) setSidebarOpen(false);
+                return next;
+              });
+            }}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold transition cursor-pointer ${
+              fullScreenFocus
+                ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-100 hover:bg-cyan-500/30'
+                : 'bg-gradient-to-r from-indigo-500/15 to-cyan-500/15 hover:from-indigo-500/25 hover:to-cyan-500/25 border-cyan-500/35 text-cyan-200'
+            }`}
+            title={
+              fullScreenFocus
+                ? 'Exit Full-Screen Study Mode (Esc)'
+                : 'Hide Kevin-OS sidebar & top header for 100% Full-Screen Notes + Slides!'
+            }
+          >
+            {fullScreenFocus ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+            <span>{fullScreenFocus ? 'Exit Full Screen' : 'Full Screen'}</span>
+          </button>
+
+          {onJumpToAnkiInbox && !fullScreenFocus && (
             <button
               type="button"
               onClick={onJumpToAnkiInbox}
@@ -1513,7 +1593,11 @@ export default function NotebookWorkspaceTab({
       )}
 
       {/* Main OneNote-Style 3-Column Layout: [Collapsible Nav Rail] + [Swappable Split Panes] */}
-      <div className="flex flex-col lg:flex-row gap-3 h-[78vh] min-h-[620px]">
+      <div
+        className={`flex flex-col lg:flex-row gap-3 ${
+          fullScreenFocus ? 'flex-1 min-h-0' : 'h-[78vh] min-h-[620px]'
+        }`}
+      >
         {/* OneNote Hierarchical Navigation Sidebar (Semester -> Block -> Week -> Page) */}
         {sidebarOpen && (
           <aside className="w-full lg:w-72 shrink-0 rounded-2xl bg-[#101017] border border-zinc-800/90 flex flex-col overflow-hidden max-h-[38vh] lg:max-h-full">

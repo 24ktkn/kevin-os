@@ -18,7 +18,9 @@ import {
   Layers,
   Loader2,
   Lock,
+  Maximize2,
   MessageSquare,
+  Minimize2,
   Presentation,
   RefreshCw,
   Search,
@@ -244,6 +246,7 @@ export default function StudyStudioTab({
   onOpenQbank,
 }: StudyStudioTabProps) {
   const [loading, setLoading] = useState(true);
+  const [fullScreenStudio, setFullScreenStudio] = useState(false);
   const [catalog, setCatalog] = useState<StudioSessionCatalogItem[]>([]);
   const [semesterFilter, setSemesterFilter] = useState<'all' | 'winter-2027' | 'fall-2026'>('all');
   const [sourceSearch, setSourceSearch] = useState('');
@@ -324,6 +327,15 @@ export default function StudyStudioTab({
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, asking]);
+
+  useEffect(() => {
+    if (!fullScreenStudio) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setFullScreenStudio(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [fullScreenStudio]);
 
   const filteredCatalog = useMemo(() => {
     const q = sourceSearch.trim().toLowerCase();
@@ -628,11 +640,17 @@ export default function StudyStudioTab({
   };
 
   return (
-    <div className="space-y-4">
+    <div
+      className={
+        fullScreenStudio
+          ? 'fixed inset-0 z-[70] bg-[#0A0A0D] p-2.5 sm:p-4 flex flex-col gap-3 overflow-hidden'
+          : 'space-y-4'
+      }
+    >
       {/* Top Status Banner */}
       {(studioError || studioStatus) && (
         <div
-          className={`px-4 py-2.5 rounded-2xl border text-xs flex items-center justify-between gap-2 ${
+          className={`px-4 py-2.5 rounded-2xl border text-xs flex items-center justify-between gap-2 shrink-0 ${
             studioError
               ? 'bg-rose-500/10 border-rose-500/35 text-rose-200'
               : 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
@@ -653,9 +671,17 @@ export default function StudyStudioTab({
       )}
 
       {/* 3-Pane NotebookLM-Style Workspace */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+      <div
+        className={`grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch ${
+          fullScreenStudio ? 'flex-1 min-h-0' : ''
+        }`}
+      >
         {/* LEFT PANE: Checkbox Source Picker (Unlimited Sources across Blocks/Weeks!) */}
-        <div className="xl:col-span-3 rounded-2xl bg-[#101017] border border-zinc-800/90 overflow-hidden flex flex-col max-h-[80vh]">
+        <div
+          className={`xl:col-span-3 rounded-2xl bg-[#101017] border border-zinc-800/90 overflow-hidden flex flex-col ${
+            fullScreenStudio ? 'h-full min-h-0' : 'max-h-[80vh]'
+          }`}
+        >
           <div className="p-3.5 border-b border-zinc-800/80 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -918,7 +944,11 @@ export default function StudyStudioTab({
         </div>
 
         {/* CENTER PANE: Strict Sources-Only Grounded Chat (NotebookLM Core!) */}
-        <div className="xl:col-span-5 rounded-2xl bg-[#101017] border border-zinc-800/90 flex flex-col h-[80vh] overflow-hidden">
+        <div
+          className={`xl:col-span-5 rounded-2xl bg-[#101017] border border-zinc-800/90 flex flex-col overflow-hidden ${
+            fullScreenStudio ? 'h-full min-h-0' : 'h-[80vh]'
+          }`}
+        >
           <div className="px-4 py-3 border-b border-zinc-800/80 flex flex-wrap items-center justify-between gap-2 bg-[#13131D]">
             <div className="flex items-center gap-2">
               <MessageSquare className="h-4 w-4 text-cyan-400" />
@@ -1101,18 +1131,33 @@ export default function StudyStudioTab({
         </div>
 
         {/* RIGHT PANE: Studio Generators (Summary Guide, .pptx Slides, Q-Bank Quiz, Anki Cards, NLM Bundle) */}
-        <div className="xl:col-span-4 rounded-2xl bg-[#101017] border border-zinc-800/90 flex flex-col h-[80vh] overflow-hidden">
+        <div
+          className={`xl:col-span-4 rounded-2xl bg-[#101017] border border-zinc-800/90 flex flex-col overflow-hidden ${
+            fullScreenStudio ? 'h-full min-h-0' : 'h-[80vh]'
+          }`}
+        >
           <div className="p-3.5 border-b border-zinc-800/80 bg-[#13131D] space-y-2.5">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Sparkles className="h-4 w-4 text-indigo-400" />
                 <h2 className="text-xs font-bold text-white uppercase tracking-wider">Studio Generators</h2>
               </div>
-              {selectedStats.redCount > 0 && (
-                <span className="text-[10px] text-rose-300 font-semibold">
-                  🔥 {selectedStats.redCount} RED pts
-                </span>
-              )}
+              <div className="flex items-center gap-2">
+                {selectedStats.redCount > 0 && (
+                  <span className="text-[10px] text-rose-300 font-semibold">
+                    🔥 {selectedStats.redCount} RED pts
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setFullScreenStudio((v) => !v)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[10px] font-semibold text-cyan-200 cursor-pointer"
+                  title={fullScreenStudio ? 'Exit Full Screen (Esc)' : 'Expand Study Studio to Full Screen'}
+                >
+                  {fullScreenStudio ? <Minimize2 className="h-3 w-3" /> : <Maximize2 className="h-3 w-3" />}
+                  <span>{fullScreenStudio ? 'Exit' : 'Full Screen'}</span>
+                </button>
+              </div>
             </div>
 
             <input

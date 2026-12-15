@@ -15,6 +15,8 @@ import {
   Home,
   LayoutGrid,
   Mail,
+  PanelLeftClose,
+  PanelLeftOpen,
   Rocket,
   Search,
   Sparkles,
@@ -62,6 +64,30 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [assistantSeedPrompt, setAssistantSeedPrompt] = useState<string | undefined>(undefined);
   const [moreSheetOpen, setMoreSheetOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+
+  // Restore saved desktop sidebar collapse preference
+  useEffect(() => {
+    try {
+      if (window.localStorage.getItem('kevin_os_sidebar_collapsed_v1') === 'true') {
+        setSidebarCollapsed(true);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const toggleSidebarCollapsed = () => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('kevin_os_sidebar_collapsed_v1', String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
 
   // Register lightweight PWA service worker once on mount
   useEffect(() => {
@@ -94,20 +120,36 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
 
   return (
     <div className="flex min-h-screen bg-[#0A0A0D] text-white">
-      {/* Desktop Persistent Sidebar */}
-      <aside className="hidden md:flex flex-col w-64 border-r border-zinc-800/80 bg-[#0F0F14] sticky top-0 h-screen z-50">
+      {/* Desktop Persistent Sidebar (Collapsible to sleek icon rail for full-width study!) */}
+      <aside
+        className={`hidden md:flex flex-col border-r border-zinc-800/80 bg-[#0F0F14] sticky top-0 h-screen z-50 transition-all duration-200 shrink-0 ${
+          sidebarCollapsed ? 'w-[68px]' : 'w-64'
+        }`}
+      >
         {/* Brand Header */}
-        <div className="p-4 border-b border-zinc-800/80 space-y-3">
-          <div className="flex items-center gap-3">
-            <div className="h-9 w-9 rounded-xl bg-gradient-to-tr from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20">
-              <Sparkles className="h-5 w-5 text-white" />
+        <div className={`${sidebarCollapsed ? 'p-2.5' : 'p-4'} border-b border-zinc-800/80 space-y-3`}>
+          <div className={`flex items-center ${sidebarCollapsed ? 'flex-col gap-2' : 'justify-between gap-2'}`}>
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="h-9 w-9 rounded-xl bg-gradient-to-tr from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 shrink-0">
+                <Sparkles className="h-5 w-5 text-white" />
+              </div>
+              {!sidebarCollapsed && (
+                <div className="min-w-0">
+                  <h1 className="text-sm font-bold tracking-tight text-white flex items-center gap-1.5">
+                    Kevin-OS <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-cyan-500/10 text-cyan-400 border border-cyan-500/20 font-mono">v2.5</span>
+                  </h1>
+                  <p className="text-[11px] text-zinc-400 truncate">Personal Command Center</p>
+                </div>
+              )}
             </div>
-            <div>
-              <h1 className="text-sm font-bold tracking-tight text-white flex items-center gap-1.5">
-                Kevin-OS <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-cyan-500/10 text-cyan-400 border border-cyan-500/20 font-mono">v2.5</span>
-              </h1>
-              <p className="text-[11px] text-zinc-400">Personal Command Center</p>
-            </div>
+            <button
+              type="button"
+              onClick={toggleSidebarCollapsed}
+              className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800/80 transition cursor-pointer shrink-0"
+              title={sidebarCollapsed ? 'Expand Kevin-OS sidebar' : 'Collapse Kevin-OS sidebar for wider view'}
+            >
+              {sidebarCollapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+            </button>
           </div>
 
           {/* Global Cmd+K Search & Cmd+J Gemini Assistant Triggers */}
@@ -115,40 +157,54 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
             <button
               type="button"
               onClick={() => setPaletteOpen(true)}
-              className="w-full flex items-center justify-between px-3 py-2 rounded-xl bg-[#0A0B10] border border-zinc-800 hover:border-cyan-500/40 text-xs text-zinc-400 hover:text-zinc-200 transition cursor-pointer"
+              title="Search Vault & OS (⌘K)"
+              className={`w-full flex items-center ${
+                sidebarCollapsed ? 'justify-center px-0 py-2' : 'justify-between px-3 py-2'
+              } rounded-xl bg-[#0A0B10] border border-zinc-800 hover:border-cyan-500/40 text-xs text-zinc-400 hover:text-zinc-200 transition cursor-pointer`}
             >
               <span className="flex items-center gap-2">
                 <Search className="h-3.5 w-3.5 text-cyan-400" />
-                <span>Search Vault &amp; OS</span>
+                {!sidebarCollapsed && <span>Search Vault &amp; OS</span>}
               </span>
-              <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-400">
-                ⌘K
-              </kbd>
+              {!sidebarCollapsed && (
+                <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-400">
+                  ⌘K
+                </kbd>
+              )}
             </button>
 
             <button
               type="button"
               onClick={() => setAssistantOpen(true)}
-              className="w-full flex items-center justify-between px-3 py-2 rounded-xl bg-gradient-to-r from-indigo-500/15 to-cyan-500/15 border border-indigo-500/35 hover:border-cyan-400/50 text-xs text-cyan-200 hover:text-white transition cursor-pointer"
+              title="Ask Gemini Assistant (⌘J)"
+              className={`w-full flex items-center ${
+                sidebarCollapsed ? 'justify-center px-0 py-2' : 'justify-between px-3 py-2'
+              } rounded-xl bg-gradient-to-r from-indigo-500/15 to-cyan-500/15 border border-indigo-500/35 hover:border-cyan-400/50 text-xs text-cyan-200 hover:text-white transition cursor-pointer`}
             >
               <span className="flex items-center gap-2 font-medium">
                 <Bot className="h-3.5 w-3.5 text-cyan-300" />
-                <span>Ask Gemini Assistant</span>
+                {!sidebarCollapsed && <span>Ask Gemini Assistant</span>}
               </span>
-              <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-950/80 border border-indigo-500/40 text-indigo-200">
-                ⌘J
-              </kbd>
+              {!sidebarCollapsed && (
+                <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-950/80 border border-indigo-500/40 text-indigo-200">
+                  ⌘J
+                </kbd>
+              )}
             </button>
           </div>
         </div>
 
         {/* Grouped Navigation Links */}
-        <nav className="flex-1 p-3 space-y-4 overflow-y-auto">
+        <nav className={`flex-1 ${sidebarCollapsed ? 'p-2 space-y-2' : 'p-3 space-y-4'} overflow-y-auto`}>
           {(['Core', 'Performance', 'Strategy'] as const).map((groupName) => (
             <div key={groupName} className="space-y-1">
-              <div className="px-3 text-[10px] font-bold uppercase tracking-wider text-zinc-500">
-                {groupName}
-              </div>
+              {!sidebarCollapsed ? (
+                <div className="px-3 text-[10px] font-bold uppercase tracking-wider text-zinc-500">
+                  {groupName}
+                </div>
+              ) : (
+                <div className="h-px bg-zinc-800/70 mx-2 my-1" />
+              )}
               {NAV_ITEMS.filter((i) => i.group === groupName).map((item) => {
                 const Icon = item.icon;
                 const isActive = item.activeMatch(pathname);
@@ -156,14 +212,17 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
                   <Link
                     key={item.name}
                     href={item.href}
-                    className={`flex items-center gap-3 px-3.5 py-2 rounded-xl text-xs font-medium transition-all duration-150 ${
+                    title={sidebarCollapsed ? item.name : undefined}
+                    className={`flex items-center ${
+                      sidebarCollapsed ? 'justify-center px-0 py-2.5' : 'gap-3 px-3.5 py-2'
+                    } rounded-xl text-xs font-medium transition-all duration-150 ${
                       isActive
                         ? 'bg-gradient-to-r from-zinc-800 to-zinc-800/80 text-white shadow-sm border border-zinc-700/80 font-semibold'
                         : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
                     }`}
                   >
-                    <Icon className={`h-4 w-4 ${isActive ? 'text-cyan-400' : 'text-zinc-400'}`} />
-                    <span>{item.name}</span>
+                    <Icon className={`h-4 w-4 shrink-0 ${isActive ? 'text-cyan-400' : 'text-zinc-400'}`} />
+                    {!sidebarCollapsed && <span>{item.name}</span>}
                   </Link>
                 );
               })}
@@ -172,18 +231,23 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
         </nav>
 
         {/* User Card */}
-        <div className="p-4 border-t border-zinc-800/80 bg-[#121218]/50">
+        <div className={`${sidebarCollapsed ? 'p-2.5 flex justify-center' : 'p-4'} border-t border-zinc-800/80 bg-[#121218]/50`}>
           <div className="flex items-center gap-2.5">
-            <div className="h-8 w-8 rounded-full bg-gradient-to-tr from-purple-500 to-indigo-600 flex items-center justify-center text-xs font-bold text-white shadow-md shadow-purple-500/20">
+            <div
+              className="h-8 w-8 rounded-full bg-gradient-to-tr from-purple-500 to-indigo-600 flex items-center justify-center text-xs font-bold text-white shadow-md shadow-purple-500/20 shrink-0"
+              title="Kevin Nguyen · Schulich MD"
+            >
               KN
             </div>
-            <div className="flex-1 min-w-0">
-              <div className="text-xs font-medium text-white truncate">Kevin Nguyen</div>
-              <div className="text-[10px] text-zinc-400 flex items-center gap-1.5">
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                <span>Schulich MD · Live</span>
+            {!sidebarCollapsed && (
+              <div className="flex-1 min-w-0">
+                <div className="text-xs font-medium text-white truncate">Kevin Nguyen</div>
+                <div className="text-[10px] text-zinc-400 flex items-center gap-1.5">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                  <span>Schulich MD · Live</span>
+                </div>
               </div>
-            </div>
+            )}
           </div>
         </div>
       </aside>

@@ -7,6 +7,8 @@ import {
   Bot,
   Brain,
   Calendar,
+  ChevronDown,
+  ChevronUp,
   ClipboardCheck,
   Database,
   FileText,
@@ -97,6 +99,29 @@ function MedSchoolCommandCenterInner() {
   const [needsMigration, setNeedsMigration] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [headerCompact, setHeaderCompact] = useState(false);
+
+  useEffect(() => {
+    try {
+      if (window.localStorage.getItem('kevin_os_school_header_compact_v1') === 'true') {
+        setHeaderCompact(true);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const toggleHeaderCompact = () => {
+    setHeaderCompact((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('kevin_os_school_header_compact_v1', String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
   const [desktopStatus, setDesktopStatus] = useState<{
     isDesktop: boolean;
     ankiConnected?: boolean;
@@ -179,90 +204,106 @@ function MedSchoolCommandCenterInner() {
 
   return (
     <div className="min-h-screen bg-[#0A0A0D] text-white">
-      {/* Unified Med School Command Center Header */}
-      <header className="sticky top-0 z-30 border-b border-zinc-800/80 bg-[#0F0F14]/95 backdrop-blur-md px-4 sm:px-8 pt-3.5 pb-2.5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="h-9 w-9 rounded-xl bg-gradient-to-tr from-cyan-500 via-blue-600 to-indigo-600 flex items-center justify-center shadow-lg shadow-cyan-500/20">
-              <GraduationCap className="h-5 w-5 text-white" />
+      {/* Unified Med School Command Center Header (Collapsible top banner for max vertical space!) */}
+      <header
+        className={`sticky top-0 z-30 border-b border-zinc-800/80 bg-[#0F0F14]/95 backdrop-blur-md px-4 sm:px-6 ${
+          headerCompact ? 'py-2' : 'pt-3.5 pb-2.5 space-y-3'
+        }`}
+      >
+        {!headerCompact && (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="h-9 w-9 rounded-xl bg-gradient-to-tr from-cyan-500 via-blue-600 to-indigo-600 flex items-center justify-center shadow-lg shadow-cyan-500/20">
+                <GraduationCap className="h-5 w-5 text-white" />
+              </div>
+              <div>
+                <h1 className="text-base font-semibold tracking-tight text-white flex items-center gap-2 flex-wrap">
+                  <span>Med School Command Center</span>
+                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/10 text-cyan-300 border border-cyan-500/25 font-mono">
+                    Schulich {profile.program_year || 'M1'}
+                  </span>
+                </h1>
+                <p className="text-xs text-zinc-400">
+                  Elentra · OneNote Workspace · Study Studio · Timer · DSSG/ISGL · Q-Bank · Anki Studio · Clerkship Vault
+                </p>
+              </div>
             </div>
-            <div>
-              <h1 className="text-base font-semibold tracking-tight text-white flex items-center gap-2 flex-wrap">
-                <span>Med School Command Center</span>
-                <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/10 text-cyan-300 border border-cyan-500/25 font-mono">
-                  Schulich {profile.program_year || 'M1'}
-                </span>
-              </h1>
-              <p className="text-xs text-zinc-400">
-                Elentra · Editable Slide Notebooks · DSSG/ISGL · Q-Bank · Anki Studio · Clerkship Vault
-              </p>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {desktopStatus.isDesktop && (
+                <button
+                  onClick={handleDesktopElentraLogin}
+                  className={`inline-flex items-center gap-1.5 text-[11px] px-2.5 py-1.5 rounded-lg border transition cursor-pointer ${
+                    desktopStatus.elentraSsoStatus === 'connected'
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                      : 'bg-amber-500/15 border-amber-500/35 text-amber-200 hover:bg-amber-500/25'
+                  }`}
+                  title="Persistent Western SSO Session in Kevin-OS Desktop"
+                >
+                  {desktopStatus.elentraSsoStatus === 'connected' ? (
+                    <Laptop className="h-3.5 w-3.5" />
+                  ) : (
+                    <KeyRound className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {desktopStatus.elentraSsoStatus === 'connected'
+                      ? 'Desktop · Elentra SSO ✓'
+                      : 'Sign in Elentra SSO'}
+                  </span>
+                </button>
+              )}
+
+              <button
+                onClick={() => setWizardOpen(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-white bg-gradient-to-r from-indigo-500 to-cyan-500 hover:from-indigo-400 hover:to-cyan-400 transition shadow-sm shadow-indigo-500/20 cursor-pointer"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>Plan My Week</span>
+              </button>
+
+              <button
+                onClick={() => setSettingsOpen(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white bg-zinc-900 border border-zinc-800 hover:border-zinc-700 transition cursor-pointer"
+                title="Study Profile, Gemini Model Picker & DSSG/ISGL Style Settings"
+              >
+                <Settings className="h-3.5 w-3.5 text-cyan-400" />
+                <span className="hidden sm:inline">Settings</span>
+              </button>
             </div>
           </div>
+        )}
 
-          <div className="flex flex-wrap items-center gap-2">
-            {desktopStatus.isDesktop && (
-              <button
-                onClick={handleDesktopElentraLogin}
-                className={`inline-flex items-center gap-1.5 text-[11px] px-2.5 py-1.5 rounded-lg border transition cursor-pointer ${
-                  desktopStatus.elentraSsoStatus === 'connected'
-                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                    : 'bg-amber-500/15 border-amber-500/35 text-amber-200 hover:bg-amber-500/25'
-                }`}
-                title="Persistent Western SSO Session in Kevin-OS Desktop"
-              >
-                {desktopStatus.elentraSsoStatus === 'connected' ? (
-                  <Laptop className="h-3.5 w-3.5" />
-                ) : (
-                  <KeyRound className="h-3.5 w-3.5" />
-                )}
-                <span>
-                  {desktopStatus.elentraSsoStatus === 'connected'
-                    ? 'Desktop · Elentra SSO ✓'
-                    : 'Sign in Elentra SSO'}
-                </span>
-              </button>
-            )}
-
-            <button
-              onClick={() => setWizardOpen(true)}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-white bg-gradient-to-r from-indigo-500 to-cyan-500 hover:from-indigo-400 hover:to-cyan-400 transition shadow-sm shadow-indigo-500/20 cursor-pointer"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              <span>Plan My Week</span>
-            </button>
-
-            <button
-              onClick={() => setSettingsOpen(true)}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white bg-zinc-900 border border-zinc-800 hover:border-zinc-700 transition cursor-pointer"
-              title="Study Profile, Gemini Model Picker & DSSG/ISGL Style Settings"
-            >
-              <Settings className="h-3.5 w-3.5 text-cyan-400" />
-              <span className="hidden sm:inline">Settings</span>
-            </button>
+        {/* Command Bar + Compact Header Toggle */}
+        <div className="flex items-center gap-2">
+          <div className="flex gap-1.5 overflow-x-auto pb-0.5 scrollbar-none flex-1 min-w-0">
+            {navTabs.map((t) => {
+              const Icon = t.icon;
+              const isActive = activeTab === t.key;
+              return (
+                <button
+                  key={t.key}
+                  onClick={() => setTab(t.key)}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap transition cursor-pointer ${
+                    isActive
+                      ? 'bg-gradient-to-r from-cyan-500/20 to-indigo-500/20 text-white border border-cyan-500/40 shadow-sm'
+                      : 'bg-[#121218] text-zinc-400 hover:text-zinc-200 border border-zinc-800/70 hover:border-zinc-700'
+                  }`}
+                >
+                  <Icon className={`h-3.5 w-3.5 ${isActive ? 'text-cyan-300' : 'text-zinc-400'}`} />
+                  <span className="hidden sm:inline">{t.label}</span>
+                  <span className="sm:hidden">{t.shortLabel}</span>
+                </button>
+              );
+            })}
           </div>
-        </div>
-
-        {/* 8-Tab Command Bar */}
-        <div className="flex gap-1.5 overflow-x-auto pb-0.5 scrollbar-none">
-          {navTabs.map((t) => {
-            const Icon = t.icon;
-            const isActive = activeTab === t.key;
-            return (
-              <button
-                key={t.key}
-                onClick={() => setTab(t.key)}
-                className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium whitespace-nowrap transition cursor-pointer ${
-                  isActive
-                    ? 'bg-gradient-to-r from-cyan-500/20 to-indigo-500/20 text-white border border-cyan-500/40 shadow-sm'
-                    : 'bg-[#121218] text-zinc-400 hover:text-zinc-200 border border-zinc-800/70 hover:border-zinc-700'
-                }`}
-              >
-                <Icon className={`h-3.5 w-3.5 ${isActive ? 'text-cyan-300' : 'text-zinc-400'}`} />
-                <span className="hidden sm:inline">{t.label}</span>
-                <span className="sm:hidden">{t.shortLabel}</span>
-              </button>
-            );
-          })}
+          <button
+            type="button"
+            onClick={toggleHeaderCompact}
+            className="p-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-400 hover:text-white transition shrink-0 cursor-pointer"
+            title={headerCompact ? 'Expand Med School Command Center header' : 'Collapse top banner for more screen height'}
+          >
+            {headerCompact ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronUp className="h-3.5 w-3.5" />}
+          </button>
         </div>
       </header>
 
