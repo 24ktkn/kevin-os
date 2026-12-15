@@ -1,0 +1,1686 @@
+'use client';
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeftRight,
+  Bold,
+  BookOpen,
+  Brain,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  ExternalLink,
+  Eye,
+  FileSpreadsheet,
+  FileText,
+  Flame,
+  Heading2,
+  Highlighter,
+  Italic,
+  Laptop,
+  List,
+  Loader2,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Pin,
+  RefreshCw,
+  Save,
+  Search,
+  Sparkles,
+  Upload,
+  Video,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { getOneNoteSymbolPrefix } from '@/lib/schulich-curriculum';
+import type { SchoolMaterial, SchoolSession, SlideAsset, TranscriptSegment } from '@/types/school';
+import type { WorkspaceSearchHit } from '@/app/api/school/workspace/search/route';
+
+interface NotebookWorkspaceTabProps {
+  initialSessionId?: string;
+  onJumpToAnkiInbox?: () => void;
+}
+
+const BLOCK_COLORS: Record<string, string> = {
+  Cardio: '#f43f5e',
+  Resp: '#06b6d4',
+  GI: '#f59e0b',
+  GU: '#10b981',
+  Review: '#8b5cf6',
+  FoM: '#6366f1',
+  Heme: '#ec4899',
+  'I&I': '#14b8a6',
+};
+
+const LAYOUT_STORAGE_KEY = 'kevin_os_onenote_workspace_layout_v1';
+
+function getEmbeddableFileUrl(mat: SchoolMaterial | null): string {
+  if (!mat) return '';
+  if (mat.gdrive_file_id) {
+    if (/^https?:\/\//i.test(mat.gdrive_file_id)) {
+      const m = mat.gdrive_file_id.match(/drive\.google\.com\/file\/d\/([^/]+)/i);
+      return m ? `https://drive.google.com/file/d/${m[1]}/preview` : mat.gdrive_file_id;
+    }
+    return `https://drive.google.com/file/d/${mat.gdrive_file_id}/preview`;
+  }
+  if (mat.local_path && /^https?:\/\//i.test(mat.local_path)) {
+    return mat.local_path;
+  }
+  return '';
+}
+
+function renderHighlightedSnippet(text: string, query: string): React.ReactNode {
+  if (!query.trim()) return text;
+  const escaped = query.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const parts = text.split(new RegExp(`(${escaped})`, 'gi'));
+  return parts.map((p, idx) =>
+    p.toLowerCase() === query.trim().toLowerCase() ? (
+      <mark key={idx} className="bg-amber-400/35 text-amber-100 px-0.5 rounded">
+        {p}
+      </mark>
+    ) : (
+      <React.Fragment key={idx}>{p}</React.Fragment>
+    )
+  );
+}
+
+/**
+ * Renders Kevin's Google Doc notes with live <red>...</red> red-text styling AND clickable [Slide N] jump chips!
+ */
+function renderAnnotatedNotesPreview(
+  md: string,
+  onClickSlideRef: (slideNum: number) => void
+): React.ReactNode {
+  const lines = String(md || '').replace(/\r\n/g, '\n').split('\n');
+
+  const renderInline = (raw: string, keyPfx: string): React.ReactNode => {
+    const tokens = raw.split(
+      /(<red>[\s\S]+?<\/red>|\*\*[^*]+\*\*|\*[^*]+\*|\[Slide\s+\d+\]|\[[^\]]+\]\(https?:\/\/[^)]+\))/gi
+    );
+    return tokens.map((tok, idx) => {
+      if (/^<red>[\s\S]+<\/red>$/i.test(tok)) {
+        const inner = tok.replace(/^<red>|<\/red>$/gi, '');
+        return (
+          <span
+            key={`${keyPfx}-${idx}`}
+            className="text-rose-400 bg-rose-500/12 border-b border-rose-500/50 px-1 rounded font-medium"
+            title="Marked RED — Discussed in Class (Priority #1)"
+          >
+            {renderInline(inner, `${keyPfx}-r-${idx}`)}
+          </span>
+        );
+      }
+      if (tok.startsWith('**') && tok.endsWith('**')) {
+        return (
+          <strong key={`${keyPfx}-${idx}`} className="text-white font-semibold">
+            {tok.slice(2, -2)}
+          </strong>
+        );
+      }
+      if (tok.startsWith('*') && tok.endsWith('*') && tok.length > 2) {
+        return (
+          <em key={`${keyPfx}-${idx}`} className="text-zinc-300 italic">
+            {tok.slice(1, -1)}
+          </em>
+        );
+      }
+      const slMatch = tok.match(/^\[Slide\s+(\d+)\]$/i);
+      if (slMatch) {
+        const n = parseInt(slMatch[1], 10);
+        return (
+          <button
+            key={`${keyPfx}-${idx}`}
+            type="button"
+            onClick={() => onClickSlideRef(n)}
+            className="inline-flex items-center px-1.5 py-0.2 mx-0.5 rounded bg-cyan-500/15 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 font-mono text-[10px] font-semibold cursor-pointer"
+            title={`Jump to Slide ${n}`}
+          >
+            Slide {n}
+          </button>
+        );
+      }
+      const linkMatch = tok.match(/^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/);
+      if (linkMatch) {
+        return (
+          <a
+            key={`${keyPfx}-${idx}`}
+            href={linkMatch[2]}
+            target="_blank"
+            rel="noreferrer"
+            className="text-cyan-300 underline hover:text-cyan-200"
+          >
+            {linkMatch[1]}
+          </a>
+        );
+      }
+      return <React.Fragment key={`${keyPfx}-${idx}`}>{tok}</React.Fragment>;
+    });
+  };
+
+  return (
+    <div className="space-y-1.5">
+      {lines.map((line, i) => {
+        const trimmed = line.trim();
+        if (!trimmed) return <div key={i} className="h-2" />;
+        if (trimmed.startsWith('### ')) {
+          return (
+            <h4 key={i} className="text-xs font-bold text-indigo-200 pt-2">
+              {renderInline(trimmed.slice(4), `l-${i}`)}
+            </h4>
+          );
+        }
+        if (trimmed.startsWith('## ')) {
+          return (
+            <h3 key={i} className="text-sm font-bold text-cyan-200 pt-3 pb-1 border-b border-zinc-800/80">
+              {renderInline(trimmed.slice(3), `l-${i}`)}
+            </h3>
+          );
+        }
+        if (trimmed.startsWith('# ')) {
+          return (
+            <h2 key={i} className="text-base font-bold text-white pt-1">
+              {renderInline(trimmed.slice(2), `l-${i}`)}
+            </h2>
+          );
+        }
+        if (/^[-*•]\s+/.test(trimmed)) {
+          const indent = line.length - line.trimStart().length;
+          return (
+            <div
+              key={i}
+              className="flex items-start gap-2 text-xs text-zinc-200 leading-relaxed"
+              style={{ paddingLeft: `${Math.min(40, Math.floor(indent / 2) * 14)}px` }}
+            >
+              <span className="text-cyan-400 mt-0.5">•</span>
+              <span>{renderInline(trimmed.replace(/^[-*•]\s+/, ''), `l-${i}`)}</span>
+            </div>
+          );
+        }
+        return (
+          <p key={i} className="text-xs text-zinc-200 leading-relaxed">
+            {renderInline(trimmed, `l-${i}`)}
+          </p>
+        );
+      })}
+    </div>
+  );
+}
+
+export default function NotebookWorkspaceTab({
+  initialSessionId,
+  onJumpToAnkiInbox,
+}: NotebookWorkspaceTabProps) {
+  // Layout state (persisted in localStorage!)
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [notesOnLeft, setNotesOnLeft] = useState(true); // Default: Master Google Doc LEFT, Resource RIGHT!
+  const [splitRatio, setSplitRatio] = useState<40 | 50 | 60>(50);
+  const [editorView, setEditorView] = useState<'edit' | 'split' | 'preview'>('edit');
+
+  // Navigation tree state
+  const [loadingSessions, setLoadingSessions] = useState(true);
+  const [sessions, setSessions] = useState<SchoolSession[]>([]);
+  const [semesterView, setSemesterView] = useState<'winter-2027' | 'fall-2026'>('winter-2027');
+  const [collapsedBlocks, setCollapsedBlocks] = useState<Record<string, boolean>>({});
+  const [collapsedWeeks, setCollapsedWeeks] = useState<Record<string, boolean>>({});
+  const [selectedSession, setSelectedSession] = useState<SchoolSession | null>(null);
+
+  // OneNote-style Full-Text + Gemini AI Search state
+  const [searchQuery, setSearchQuery] = useState('');
+  const [useAiSearch, setUseAiSearch] = useState(true);
+  const [searching, setSearching] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchHits, setSearchHits] = useState<WorkspaceSearchHit[]>([]);
+  const [expandedConcepts, setExpandedConcepts] = useState<string[]>([]);
+  const [aiSearchSummary, setAiSearchSummary] = useState('');
+
+  // Active Session Notes (Master Google Doc synced!)
+  const [notesMarkdown, setNotesMarkdown] = useState('');
+  const [savedMarkdownSnapshot, setSavedMarkdownSnapshot] = useState('');
+  const [tabUrl, setTabUrl] = useState('');
+  const [tabTitle, setTabTitle] = useState('');
+  const [loadingNotes, setLoadingNotes] = useState(false);
+  const [savingNotes, setSavingNotes] = useState(false);
+  const [prewritingNotes, setPrewritingNotes] = useState(false);
+  const [auditingAnki, setAuditingAnki] = useState(false);
+  const [workspaceStatus, setWorkspaceStatus] = useState<string | null>(null);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // Active Session Resources (PDF / PPTX / DOCX / Module Text / Panopto SRT)
+  const [materials, setMaterials] = useState<SchoolMaterial[]>([]);
+  const [activeMaterialId, setActiveMaterialId] = useState<string>('');
+  const [resourceViewMode, setResourceViewMode] = useState<'slides' | 'embed'>('slides');
+  const [slideZoom, setSlideZoom] = useState<number>(100);
+  const [inResourceFilter, setInResourceFilter] = useState('');
+  const [uploadingFile, setUploadingFile] = useState(false);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const slideRefs = useRef<Record<number, HTMLDivElement | null>>({});
+
+  // Restore saved layout preferences
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(LAYOUT_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { notesOnLeft?: boolean; splitRatio?: 40 | 50 | 60 };
+        if (typeof parsed.notesOnLeft === 'boolean') setNotesOnLeft(parsed.notesOnLeft);
+        if (parsed.splitRatio === 40 || parsed.splitRatio === 50 || parsed.splitRatio === 60) {
+          setSplitRatio(parsed.splitRatio);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const persistLayout = (nextNotesOnLeft: boolean, nextSplit: 40 | 50 | 60) => {
+    try {
+      window.localStorage.setItem(
+        LAYOUT_STORAGE_KEY,
+        JSON.stringify({ notesOnLeft: nextNotesOnLeft, splitRatio: nextSplit })
+      );
+    } catch {
+      // ignore
+    }
+  };
+
+  // Load all curriculum sessions
+  const loadSessions = useCallback(async () => {
+    setLoadingSessions(true);
+    try {
+      const res = await fetch('/api/school/sessions?semester=all', { cache: 'no-store' });
+      const data = await res.json();
+      if (data.success && Array.isArray(data.sessions)) {
+        const list = data.sessions as SchoolSession[];
+        setSessions(list);
+      }
+    } finally {
+      setLoadingSessions(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSessions();
+  }, [loadSessions]);
+
+  // Select a session -> load BOTH Master Google Doc section AND Attached Resources!
+  const selectSession = useCallback(
+    async (
+      sess: SchoolSession,
+      opts?: { targetMaterialId?: string; targetSlideNumber?: number }
+    ) => {
+      setSelectedSession(sess);
+      setWorkspaceError(null);
+      setWorkspaceStatus(null);
+      setInResourceFilter('');
+      setLoadingNotes(true);
+
+      try {
+        const [nbRes, gdocRes] = await Promise.all([
+          fetch(`/api/school/notebooks?sessionId=${encodeURIComponent(sess.id)}`, { cache: 'no-store' }).then((r) =>
+            r.json()
+          ),
+          fetch('/api/school/gdoc', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'pull_session_section', sessionId: sess.id }),
+          })
+            .then((r) => r.json())
+            .catch(() => null),
+        ]);
+
+        const mats = Array.isArray(nbRes?.materials) ? (nbRes.materials as SchoolMaterial[]) : [];
+        setMaterials(mats);
+
+        // Pick target material (prefer requested material -> slides_pdf/pptx -> docx/handout -> first)
+        const preferred =
+          (opts?.targetMaterialId && mats.find((m) => m.id === opts.targetMaterialId)) ||
+          mats.find((m) => m.file_type === 'slides_pdf' || m.file_type === 'pptx') ||
+          mats.find((m) => m.file_type === 'handout' || m.file_type === 'docx' || m.file_type === 'dssg_guide') ||
+          mats[0] ||
+          null;
+        setActiveMaterialId(preferred?.id || '');
+
+        const hasRenderedSlides = Boolean(
+          preferred && Array.isArray(preferred.slides_json) && preferred.slides_json.length > 0
+        );
+        const hasEmbedUrl = Boolean(getEmbeddableFileUrl(preferred));
+        setResourceViewMode(hasRenderedSlides ? 'slides' : hasEmbedUrl ? 'embed' : 'slides');
+
+        const pulledMd =
+          (gdocRes?.success && typeof gdocRes.markdown === 'string' && gdocRes.markdown) ||
+          String(nbRes?.notebook?.user_notes_markdown || '');
+        setNotesMarkdown(pulledMd);
+        setSavedMarkdownSnapshot(pulledMd);
+        setTabUrl(gdocRes?.tabUrl || nbRes?.notebook?.md_mirror_path || '');
+        setTabTitle(
+          gdocRes?.tabTitle || `${sess.block_name || 'Block'} → Week ${sess.week_number || 1}`
+        );
+
+        if (opts?.targetSlideNumber) {
+          setTimeout(() => {
+            slideRefs.current[opts.targetSlideNumber!]?.scrollIntoView({
+              behavior: 'smooth',
+              block: 'start',
+            });
+          }, 250);
+        }
+      } catch (err) {
+        setWorkspaceError(err instanceof Error ? err.message : 'Failed to load lecture workspace.');
+      } finally {
+        setLoadingNotes(false);
+      }
+    },
+    []
+  );
+
+  // Auto-select initialSessionId or first session with materials/notes
+  useEffect(() => {
+    if (sessions.length === 0) return;
+    if (initialSessionId) {
+      const match = sessions.find((s) => s.id === initialSessionId);
+      if (match && selectedSession?.id !== match.id) {
+        if (match.semester_key === 'fall-2026') setSemesterView('fall-2026');
+        else setSemesterView('winter-2027');
+        void selectSession(match);
+        return;
+      }
+    }
+    if (!selectedSession) {
+      const inSem = sessions.filter((s) => s.semester_key === semesterView);
+      const best =
+        inSem.find((s) => (s.material_count || 0) > 0 || s.status_flags?.notes_ready) ||
+        inSem[0] ||
+        sessions[0];
+      if (best) void selectSession(best);
+    }
+  }, [initialSessionId, sessions, selectedSession, semesterView, selectSession]);
+
+  // Listen for Capture Window live updates so newly downloaded slides pop into the Resource pane immediately!
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.kevinDesktop?.onCaptureUpdate) return;
+    const unsub = window.kevinDesktop.onCaptureUpdate((ev) => {
+      if (selectedSession && ev.sessionId === selectedSession.id) {
+        setWorkspaceStatus(`✅ ${ev.detail}`);
+        void selectSession(selectedSession);
+      }
+    });
+    return () => unsub();
+  }, [selectedSession, selectSession]);
+
+  // Organize OneNote 3-level hierarchy: Block -> Week -> Sessions
+  const oneNoteTree = useMemo(() => {
+    const inSem = sessions.filter((s) => s.semester_key === semesterView);
+    const blockOrder: Record<string, number> = {
+      Cardio: 1,
+      Resp: 2,
+      GI: 3,
+      GU: 4,
+      Review: 5,
+      FoM: 10,
+      Heme: 11,
+      'I&I': 12,
+    };
+
+    const blkMap = new Map<
+      string,
+      {
+        code: string;
+        name: string;
+        color: string;
+        order: number;
+        weeks: Map<number, { weekNumber: number; weekRange: string; items: SchoolSession[] }>;
+      }
+    >();
+
+    for (const s of inSem) {
+      const code = s.block_short_code || 'Other';
+      const name = s.block_name || code;
+      let blk = blkMap.get(code);
+      if (!blk) {
+        blk = {
+          code,
+          name,
+          color: BLOCK_COLORS[code] || '#06b6d4',
+          order: blockOrder[code] ?? 99,
+          weeks: new Map(),
+        };
+        blkMap.set(code, blk);
+      }
+      const wkNum = s.week_number || 1;
+      let wk = blk.weeks.get(wkNum);
+      if (!wk) {
+        wk = { weekNumber: wkNum, weekRange: s.week_range_label || '', items: [] };
+        blk.weeks.set(wkNum, wk);
+      }
+      wk.items.push(s);
+    }
+
+    return Array.from(blkMap.values())
+      .sort((a, b) => a.order - b.order)
+      .map((b) => ({
+        ...b,
+        weeksList: Array.from(b.weeks.values()).sort((a, b2) => a.weekNumber - b2.weekNumber),
+      }));
+  }, [sessions, semesterView]);
+
+  // OneNote Exact + Gemini AI Search
+  const runWorkspaceSearch = useCallback(
+    async (qOverride?: string, aiOverride?: boolean) => {
+      const q = (qOverride ?? searchQuery).trim();
+      if (q.length < 2) {
+        setSearchHits([]);
+        setExpandedConcepts([]);
+        setAiSearchSummary('');
+        return;
+      }
+      setSearching(true);
+      setSearchOpen(true);
+      try {
+        const useAiFlag = aiOverride ?? useAiSearch;
+        const res = await fetch(
+          `/api/school/workspace/search?q=${encodeURIComponent(q)}&ai=${useAiFlag ? 'true' : 'false'}&semester=all`,
+          { cache: 'no-store' }
+        );
+        const data = await res.json();
+        if (data.success) {
+          setSearchHits(Array.isArray(data.hits) ? data.hits : []);
+          setExpandedConcepts(Array.isArray(data.expandedConcepts) ? data.expandedConcepts : []);
+          setAiSearchSummary(String(data.aiSummary || ''));
+        }
+      } finally {
+        setSearching(false);
+      }
+    },
+    [searchQuery, useAiSearch]
+  );
+
+  // Instant exact search on typing (debounced 320ms, AI expansion triggered on Enter or ✨ button)
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (q.length < 2) {
+      setSearchHits([]);
+      setSearchOpen(false);
+      return;
+    }
+    const id = window.setTimeout(() => {
+      void runWorkspaceSearch(q, false);
+    }, 320);
+    return () => window.clearTimeout(id);
+  }, [searchQuery, runWorkspaceSearch]);
+
+  // Editor formatting helpers (including Ctrl+Shift+R for RED Highlight & Ctrl+S for Save!)
+  const wrapEditorSelection = useCallback((before: string, after = '', fallbackText = 'text') => {
+    const ta = textareaRef.current;
+    if (!ta) {
+      setNotesMarkdown((prev) => `${prev}${prev ? '\n' : ''}${before}${fallbackText}${after}`);
+      return;
+    }
+    const start = ta.selectionStart;
+    const end = ta.selectionEnd;
+    const selected = notesMarkdown.slice(start, end);
+
+    // If nothing selected & applying <red>, mark the ENTIRE current line red (super fast during live class!)
+    if (!selected && before === '<red>') {
+      const lineStart = notesMarkdown.lastIndexOf('\n', start - 1) + 1;
+      const nextNl = notesMarkdown.indexOf('\n', start);
+      const lineEnd = nextNl === -1 ? notesMarkdown.length : nextNl;
+      const lineText = notesMarkdown.slice(lineStart, lineEnd);
+      if (lineText.trim()) {
+        const prefixMatch = lineText.match(/^(\s*(?:#{1,3}|[-*•])\s+)/);
+        const pfx = prefixMatch ? prefixMatch[1] : '';
+        const body = lineText.slice(pfx.length);
+        const nextVal =
+          notesMarkdown.slice(0, lineStart) +
+          pfx +
+          `<red>${body}</red>` +
+          notesMarkdown.slice(lineEnd);
+        setNotesMarkdown(nextVal);
+        return;
+      }
+    }
+
+    const replacement = `${before}${selected || fallbackText}${after}`;
+    const nextVal = notesMarkdown.slice(0, start) + replacement + notesMarkdown.slice(end);
+    setNotesMarkdown(nextVal);
+    requestAnimationFrame(() => {
+      ta.focus();
+      const newCursor = start + before.length + (selected || fallbackText).length + after.length;
+      ta.setSelectionRange(newCursor, newCursor);
+    });
+  }, [notesMarkdown]);
+
+  const insertAtCursor = useCallback((snippet: string) => {
+    const ta = textareaRef.current;
+    if (!ta) {
+      setNotesMarkdown((prev) => `${prev}${prev && !prev.endsWith('\n') ? '\n' : ''}${snippet}`);
+      return;
+    }
+    const start = ta.selectionStart;
+    const end = ta.selectionEnd;
+    const nextVal = notesMarkdown.slice(0, start) + snippet + notesMarkdown.slice(end);
+    setNotesMarkdown(nextVal);
+    requestAnimationFrame(() => {
+      ta.focus();
+      const pos = start + snippet.length;
+      ta.setSelectionRange(pos, pos);
+    });
+  }, [notesMarkdown]);
+
+  const handleSaveNotes = useCallback(async () => {
+    if (!selectedSession || savingNotes) return;
+    setSavingNotes(true);
+    setWorkspaceError(null);
+    setWorkspaceStatus(null);
+    try {
+      const res = await fetch('/api/school/gdoc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'save_workspace_notes',
+          sessionId: selectedSession.id,
+          customMarkdown: notesMarkdown,
+        }),
+      });
+      const data = await res.json();
+      if (!data.success) {
+        setWorkspaceError(data.error || 'Could not save notes.');
+      } else {
+        setSavedMarkdownSnapshot(notesMarkdown);
+        if (data.tabUrl) setTabUrl(data.tabUrl);
+        setWorkspaceStatus(data.message || 'Saved & synced to Master Google Doc!');
+      }
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : 'Save failed.');
+    } finally {
+      setSavingNotes(false);
+    }
+  }, [selectedSession, savingNotes, notesMarkdown]);
+
+  // Keyboard shortcuts: Ctrl+S to Save & Sync, Ctrl+Shift+R to Mark Red!
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void handleSaveNotes();
+      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'r') {
+        e.preventDefault();
+        wrapEditorSelection('<red>', '</red>', 'discussed in class');
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [handleSaveNotes, wrapEditorSelection]);
+
+  const handlePrewriteNotes = async () => {
+    if (!selectedSession || prewritingNotes) return;
+    setPrewritingNotes(true);
+    setWorkspaceError(null);
+    setWorkspaceStatus(null);
+    try {
+      const res = await fetch('/api/school/gdoc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'write_session_notes',
+          sessionId: selectedSession.id,
+          coupleAnkiAudit: selectedSession.category === 'module',
+        }),
+      });
+      const data = await res.json();
+      if (!data.success) {
+        setWorkspaceError(data.error || 'Could not pre-write notes.');
+      } else {
+        setWorkspaceStatus(data.message || 'Pre-written notes added to your Master Google Doc!');
+        await selectSession(selectedSession);
+      }
+    } finally {
+      setPrewritingNotes(false);
+    }
+  };
+
+  const handleAuditRedAnki = async () => {
+    if (!selectedSession || auditingAnki) return;
+    setAuditingAnki(true);
+    setWorkspaceError(null);
+    try {
+      // Save latest edits first so red highlights are synced!
+      if (notesMarkdown !== savedMarkdownSnapshot) {
+        await handleSaveNotes();
+      }
+      const res = await fetch('/api/school/gdoc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'audit_anki_from_red',
+          semesterKey: selectedSession.semester_key === 'fall-2026' ? 'fall-2026' : 'winter-2027',
+          sessionId: selectedSession.id,
+        }),
+      });
+      const data = await res.json();
+      if (!data.success) {
+        setWorkspaceError(data.error || 'Could not run Pass 2 Red → Anki Diff.');
+      } else {
+        setWorkspaceStatus(data.message || 'Staged Priority #1 Anki diff in Approval Inbox!');
+      }
+    } finally {
+      setAuditingAnki(false);
+    }
+  };
+
+  const handleToggleCompleted = async (sess: SchoolSession) => {
+    const nextVal = !Boolean(sess.status_flags?.completed);
+    const res = await fetch('/api/school/sessions', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: sess.id, status_flags: { completed: nextVal } }),
+    });
+    const data = await res.json();
+    if (data.success) {
+      const updated = { ...sess, status_flags: { ...sess.status_flags, completed: nextVal } };
+      setSessions((prev) => prev.map((s) => (s.id === sess.id ? updated : s)));
+      if (selectedSession?.id === sess.id) setSelectedSession(updated);
+    }
+  };
+
+  const handleQuickUpload = async (files: FileList | null) => {
+    if (!files || files.length === 0 || !selectedSession || uploadingFile) return;
+    setUploadingFile(true);
+    setWorkspaceError(null);
+    try {
+      for (const file of Array.from(files)) {
+        const fd = new FormData();
+        fd.append('file', file);
+        fd.append('sessionId', selectedSession.id);
+        if (selectedSession.block_id) fd.append('blockId', selectedSession.block_id);
+        fd.append('category', selectedSession.category);
+        if (selectedSession.panopto_url) fd.append('panoptoUrl', selectedSession.panopto_url);
+        const res = await fetch('/api/school/materials/upload', { method: 'POST', body: fd });
+        const data = await res.json();
+        if (!data.success) throw new Error(data.error || `Failed to upload ${file.name}`);
+      }
+      setWorkspaceStatus('Uploaded & indexed file onto this page!');
+      await selectSession(selectedSession);
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : 'Upload failed.');
+    } finally {
+      setUploadingFile(false);
+      if (uploadInputRef.current) uploadInputRef.current.value = '';
+    }
+  };
+
+  const activeMaterial = useMemo(
+    () => materials.find((m) => m.id === activeMaterialId) || materials[0] || null,
+    [materials, activeMaterialId]
+  );
+
+  const activeEmbedUrl = useMemo(() => getEmbeddableFileUrl(activeMaterial), [activeMaterial]);
+
+  const redHighlightCount = useMemo(() => {
+    const matches = notesMarkdown.match(/<red>[\s\S]+?<\/red>/gi);
+    return matches ? matches.length : 0;
+  }, [notesMarkdown]);
+
+  const hasUnsavedChanges = notesMarkdown !== savedMarkdownSnapshot;
+
+  const jumpToSlideNumber = (slideNum: number) => {
+    setResourceViewMode('slides');
+    setTimeout(() => {
+      slideRefs.current[slideNum]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  };
+
+  // Notes Panel (Master Google Doc Synced Editor!)
+  const renderNotesPane = () => (
+    <div className="h-full flex flex-col bg-[#0F1017] rounded-2xl border border-zinc-800/90 overflow-hidden">
+      {/* Header */}
+      <div className="px-3.5 py-2.5 border-b border-zinc-800/80 bg-[#13141E] flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <BookOpen className="h-3.5 w-3.5 text-cyan-400 shrink-0" />
+            <span className="text-xs font-bold text-white truncate">
+              {selectedSession
+                ? `${getOneNoteSymbolPrefix(selectedSession.category, Boolean(selectedSession.status_flags?.completed))}${selectedSession.title}`
+                : 'Master Google Doc Notes'}
+            </span>
+            {hasUnsavedChanges && (
+              <span className="text-[9px] px-1.5 py-0.2 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/35 font-semibold shrink-0">
+                Unsaved
+              </span>
+            )}
+          </div>
+          <div className="text-[10px] text-zinc-400 flex items-center gap-2 mt-0.5">
+            <span className="truncate">{tabTitle || 'Master Semester Google Doc'}</span>
+            {redHighlightCount > 0 && (
+              <span className="text-rose-300 font-semibold shrink-0">
+                🔴 {redHighlightCount} discussed-in-class
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          {selectedSession && !notesMarkdown.trim() && (
+            <button
+              type="button"
+              disabled={prewritingNotes}
+              onClick={() => void handlePrewriteNotes()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gradient-to-r from-indigo-500/25 to-cyan-500/25 border border-cyan-500/40 text-[11px] font-semibold text-cyan-100 hover:brightness-110 disabled:opacity-50 cursor-pointer"
+            >
+              <Sparkles className={`h-3 w-3 ${prewritingNotes ? 'animate-spin' : ''}`} />
+              <span>{prewritingNotes ? 'Writing...' : 'Pre-Write'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={savingNotes || !selectedSession}
+            onClick={() => void handleSaveNotes()}
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition disabled:opacity-40 cursor-pointer ${
+              hasUnsavedChanges
+                ? 'bg-emerald-500/25 border-emerald-400/50 text-emerald-100 hover:bg-emerald-500/35'
+                : 'bg-zinc-900 border-zinc-700 text-zinc-200 hover:border-cyan-500/40'
+            }`}
+            title="Save edits & sync real Red RGB highlights to your Master Google Doc (Ctrl+S)"
+          >
+            <Save className="h-3 w-3" />
+            <span>{savingNotes ? 'Syncing...' : 'Save → GDoc'}</span>
+          </button>
+          {tabUrl && (
+            <a
+              href={tabUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-900 border border-zinc-700 hover:border-cyan-500/40 text-[11px] text-cyan-300"
+              title="Open this Week subtab directly in Google Docs"
+            >
+              <ExternalLink className="h-3 w-3" />
+              <span className="hidden sm:inline">GDoc</span>
+            </a>
+          )}
+        </div>
+      </div>
+
+      {/* Rich OneNote Annotation Toolbar */}
+      <div className="px-3 py-1.5 border-b border-zinc-800/70 bg-[#0C0C13] flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1">
+          <button
+            type="button"
+            onClick={() => wrapEditorSelection('**', '**', 'bold term')}
+            className="p-1.5 rounded-lg hover:bg-zinc-800 text-zinc-300 hover:text-white cursor-pointer"
+            title="Bold"
+          >
+            <Bold className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => wrapEditorSelection('*', '*', 'italic')}
+            className="p-1.5 rounded-lg hover:bg-zinc-800 text-zinc-300 hover:text-white cursor-pointer"
+            title="Italic"
+          >
+            <Italic className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => insertAtCursor('\n## ')}
+            className="p-1.5 rounded-lg hover:bg-zinc-800 text-zinc-300 hover:text-white cursor-pointer"
+            title="Section Heading (##)"
+          >
+            <Heading2 className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => insertAtCursor('\n- ')}
+            className="p-1.5 rounded-lg hover:bg-zinc-800 text-zinc-300 hover:text-white cursor-pointer"
+            title="Bullet point"
+          >
+            <List className="h-3.5 w-3.5" />
+          </button>
+          <div className="h-4 w-px bg-zinc-800 mx-0.5" />
+          <button
+            type="button"
+            onClick={() => wrapEditorSelection('<red>', '</red>', 'discussed in class')}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/28 border border-rose-500/40 text-[11px] font-bold text-rose-300 cursor-pointer"
+            title="Mark selected text (or current line) RED = Actually Discussed in Class (Ctrl+Shift+R)"
+          >
+            <Highlighter className="h-3 w-3" />
+            <span>Mark RED</span>
+          </button>
+          <button
+            type="button"
+            disabled={auditingAnki || !selectedSession}
+            onClick={() => void handleAuditRedAnki()}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-violet-500/12 hover:bg-violet-500/22 border border-violet-500/35 text-[11px] font-semibold text-violet-200 disabled:opacity-40 cursor-pointer"
+            title="Run Pass 2 Smart Anki Diff from your RED highlights & edits"
+          >
+            <Brain className="h-3 w-3" />
+            <span className="hidden md:inline">{auditingAnki ? 'Auditing...' : 'Red → Anki'}</span>
+          </button>
+        </div>
+
+        <div className="inline-flex p-0.5 rounded-lg bg-zinc-950 border border-zinc-800 text-[10px]">
+          {(['edit', 'split', 'preview'] as const).map((m) => (
+            <button
+              key={m}
+              type="button"
+              onClick={() => setEditorView(m)}
+              className={`px-2 py-0.5 rounded font-semibold capitalize cursor-pointer ${
+                editorView === m ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              {m}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Editor / Preview Body */}
+      <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+        {loadingNotes ? (
+          <div className="flex-1 flex items-center justify-center text-xs text-zinc-500 gap-2">
+            <Loader2 className="h-4 w-4 animate-spin text-cyan-400" />
+            <span>Loading Master Google Doc notes...</span>
+          </div>
+        ) : editorView === 'preview' ? (
+          <div className="flex-1 overflow-y-auto p-5">
+            {notesMarkdown.trim() ? (
+              renderAnnotatedNotesPreview(notesMarkdown, jumpToSlideNumber)
+            ) : (
+              <div className="h-full flex flex-col items-center justify-center text-center text-xs text-zinc-500 space-y-2">
+                <p>No notes for this lecture yet.</p>
+                <p className="text-[11px]">
+                  Click <strong>Pre-Write</strong> above or switch to <strong>Edit</strong> to start annotating!
+                </p>
+              </div>
+            )}
+          </div>
+        ) : editorView === 'split' ? (
+          <div className="flex-1 min-h-0 grid grid-rows-2 divide-y divide-zinc-800">
+            <textarea
+              ref={textareaRef}
+              value={notesMarkdown}
+              onChange={(e) => setNotesMarkdown(e.target.value)}
+              placeholder="Annotate your notes here... Tip: select text (or place cursor on a line) and press Ctrl+Shift+R to mark RED (Actually Discussed in Class)!"
+              className="w-full h-full resize-none bg-[#0B0C12] p-4 text-xs font-mono text-zinc-100 leading-relaxed focus:outline-none"
+            />
+            <div className="overflow-y-auto p-4 bg-[#0F1017]">
+              {notesMarkdown.trim() ? (
+                renderAnnotatedNotesPreview(notesMarkdown, jumpToSlideNumber)
+              ) : (
+                <span className="text-xs text-zinc-500">Live preview appears here...</span>
+              )}
+            </div>
+          </div>
+        ) : (
+          <textarea
+            ref={textareaRef}
+            value={notesMarkdown}
+            onChange={(e) => setNotesMarkdown(e.target.value)}
+            placeholder="Start typing or click Pre-Write to pull slide-aligned notes from your Master Google Doc...\n\nShortcuts:\n• Ctrl+Shift+R — Mark selected text or current line RED (Discussed in Class)\n• Ctrl+S — Save & sync straight to your Master Google Doc tab\n• Click 'Cite Slide N' on any slide beside you to link directly to it!"
+            className="flex-1 w-full resize-none bg-[#0B0C12] p-4 text-[13px] font-sans text-zinc-100 leading-relaxed focus:outline-none"
+          />
+        )}
+      </div>
+    </div>
+  );
+
+  // Resource Viewer Panel (Slides PDF / PowerPoint / Word Doc / Module Text / Panopto Transcript!)
+  const renderResourcePane = () => {
+    const slides = (Array.isArray(activeMaterial?.slides_json) ? activeMaterial.slides_json : []) as SlideAsset[];
+    const segments = (
+      Array.isArray(activeMaterial?.transcript_segments) ? activeMaterial.transcript_segments : []
+    ) as TranscriptSegment[];
+    const filterQ = inResourceFilter.trim().toLowerCase();
+
+    const visibleSlides = filterQ
+      ? slides.filter(
+          (sl) =>
+            String(sl.text || '').toLowerCase().includes(filterQ) ||
+            String(sl.ocrText || '').toLowerCase().includes(filterQ) ||
+            String(sl.slideNumber) === filterQ
+        )
+      : slides;
+
+    const visibleSegments = filterQ
+      ? segments.filter((seg) => String(seg.text || '').toLowerCase().includes(filterQ))
+      : segments;
+
+    return (
+      <div className="h-full flex flex-col bg-[#0F1017] rounded-2xl border border-zinc-800/90 overflow-hidden">
+        {/* Resource File Tabs + Action Bar */}
+        <div className="px-3 py-2 border-b border-zinc-800/80 bg-[#13141E] space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none flex-1 min-w-0">
+              {materials.length === 0 ? (
+                <span className="text-xs text-zinc-400">No files attached yet</span>
+              ) : (
+                materials.map((m) => {
+                  const isAct = activeMaterial?.id === m.id;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveMaterialId(m.id);
+                        const hasSlides = Array.isArray(m.slides_json) && m.slides_json.length > 0;
+                        setResourceViewMode(hasSlides ? 'slides' : getEmbeddableFileUrl(m) ? 'embed' : 'slides');
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium whitespace-nowrap border transition cursor-pointer ${
+                        isAct
+                          ? 'bg-cyan-500/20 border-cyan-500/45 text-white'
+                          : 'bg-[#0B0C12] border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      {m.file_type === 'pptx' ? (
+                        <FileSpreadsheet className="h-3 w-3 text-amber-300" />
+                      ) : m.file_type === 'transcript_srt' || m.file_type === 'transcript_txt' ? (
+                        <Video className="h-3 w-3 text-violet-300" />
+                      ) : (
+                        <FileText
+                          className={`h-3 w-3 ${
+                            m.file_type === 'reading' ? 'text-amber-300' : 'text-cyan-300'
+                          }`}
+                        />
+                      )}
+                      <span className="max-w-[160px] truncate">{m.file_name}</span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <input
+                ref={uploadInputRef}
+                type="file"
+                multiple
+                accept=".pdf,.pptx,.docx,.srt,.vtt,.txt"
+                className="hidden"
+                onChange={(e) => void handleQuickUpload(e.target.files)}
+              />
+              <button
+                type="button"
+                disabled={uploadingFile || !selectedSession}
+                onClick={() => uploadInputRef.current?.click()}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[11px] text-zinc-200 cursor-pointer"
+                title="Upload PDF, PPTX, DOCX, or SRT to this lecture"
+              >
+                <Upload className="h-3 w-3 text-cyan-400" />
+                <span>{uploadingFile ? 'Uploading...' : 'Upload'}</span>
+              </button>
+              {selectedSession &&
+                typeof window !== 'undefined' &&
+                window.kevinDesktop?.openModuleCaptureWindow && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void window.kevinDesktop?.openModuleCaptureWindow?.({
+                        sessionId: selectedSession.id,
+                        sessionTitle: selectedSession.title,
+                        elentraUid: selectedSession.elentra_uid || undefined,
+                        elentraUrl: selectedSession.elentra_url || undefined,
+                        panoptoUrl: selectedSession.panopto_url || undefined,
+                        blockId: selectedSession.block_id || null,
+                        blockName: selectedSession.block_name,
+                        weekNumber: selectedSession.week_number || null,
+                        semesterKey: selectedSession.semester_key,
+                        category: selectedSession.category,
+                      })
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-cyan-500/15 border border-cyan-500/35 text-[11px] text-cyan-200 cursor-pointer"
+                    title="Open Elentra / Rise Module Capture Window"
+                  >
+                    <Laptop className="h-3 w-3" />
+                    <span className="hidden sm:inline">Capture</span>
+                  </button>
+                )}
+            </div>
+          </div>
+
+          {/* Sub-bar: Slide Printout vs Embed toggle, Zoom, In-File Search & Open Local */}
+          {activeMaterial && (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex items-center gap-1.5 flex-1 min-w-[160px]">
+                <div className="relative flex-1 max-w-[220px]">
+                  <Search className="h-3 w-3 text-zinc-500 absolute left-2 top-2" />
+                  <input
+                    type="text"
+                    value={inResourceFilter}
+                    onChange={(e) => setInResourceFilter(e.target.value)}
+                    placeholder="Find inside this file..."
+                    className="w-full pl-7 pr-2 py-1 rounded-lg bg-[#0A0A0F] border border-zinc-800 text-[11px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-cyan-500/40"
+                  />
+                </div>
+
+                {slides.length > 0 && activeEmbedUrl && (
+                  <div className="inline-flex p-0.5 rounded-lg bg-zinc-950 border border-zinc-800 text-[10px]">
+                    <button
+                      type="button"
+                      onClick={() => setResourceViewMode('slides')}
+                      className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
+                        resourceViewMode === 'slides' ? 'bg-zinc-800 text-white' : 'text-zinc-400'
+                      }`}
+                    >
+                      Slides ({slides.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setResourceViewMode('embed')}
+                      className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
+                        resourceViewMode === 'embed' ? 'bg-zinc-800 text-white' : 'text-zinc-400'
+                      }`}
+                    >
+                      PDF Embed
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {slides.length > 0 && resourceViewMode === 'slides' && (
+                  <div className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-zinc-900 border border-zinc-800">
+                    <button
+                      type="button"
+                      onClick={() => setSlideZoom((z) => Math.max(70, z - 15))}
+                      className="text-zinc-400 hover:text-white cursor-pointer"
+                    >
+                      <ZoomOut className="h-3 w-3" />
+                    </button>
+                    <span className="font-mono text-[10px] text-zinc-300 w-8 text-center">{slideZoom}%</span>
+                    <button
+                      type="button"
+                      onClick={() => setSlideZoom((z) => Math.min(145, z + 15))}
+                      className="text-zinc-400 hover:text-white cursor-pointer"
+                    >
+                      <ZoomIn className="h-3 w-3" />
+                    </button>
+                  </div>
+                )}
+
+                {selectedSession?.panopto_url && (
+                  <a
+                    href={selectedSession.panopto_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-violet-500/15 border border-violet-500/35 text-[10px] font-semibold text-violet-200"
+                    title="Open Panopto recording (great for second monitor!)"
+                  >
+                    <Video className="h-3 w-3" />
+                    <span>Panopto ↗</span>
+                  </a>
+                )}
+
+                {activeMaterial.local_path &&
+                  !/^https?:\/\//i.test(activeMaterial.local_path) &&
+                  typeof window !== 'undefined' &&
+                  window.kevinDesktop?.openLocalPath && (
+                    <button
+                      type="button"
+                      onClick={() => void window.kevinDesktop?.openLocalPath(activeMaterial.local_path)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-900 border border-zinc-700 text-[10px] text-zinc-200 hover:border-cyan-500/40 cursor-pointer"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      <span>Local</span>
+                    </button>
+                  )}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Resource Body */}
+        <div className="flex-1 min-h-0 overflow-y-auto bg-[#0A0B10]">
+          {!activeMaterial ? (
+            <div className="h-full flex flex-col items-center justify-center text-center p-6 space-y-3 text-xs text-zinc-500">
+              <FileText className="h-8 w-8 text-zinc-700" />
+              <div className="space-y-1 max-w-sm">
+                <p className="text-zinc-300 font-medium">No slides or documents attached to this lecture yet.</p>
+                <p>
+                  Click <strong>Upload</strong> above (supports PDF, PowerPoint, Word, Panopto SRT) or open the{' '}
+                  <strong>Capture Window</strong> to pull slides straight from Elentra.
+                </p>
+              </div>
+            </div>
+          ) : resourceViewMode === 'embed' && activeEmbedUrl ? (
+            <iframe
+              src={activeEmbedUrl}
+              title={activeMaterial.file_name}
+              className="w-full h-full border-0 bg-white"
+            />
+          ) : slides.length > 0 ? (
+            /* OneNote-Style Continuous Vertical Slide Printout! */
+            <div className="p-4 space-y-4">
+              {visibleSlides.map((sl) => (
+                <div
+                  key={sl.slideNumber}
+                  ref={(el) => {
+                    slideRefs.current[sl.slideNumber] = el;
+                  }}
+                  className="mx-auto rounded-2xl bg-[#12131C] border border-zinc-800/90 overflow-hidden shadow-lg"
+                  style={{ maxWidth: `${Math.round(7.4 * slideZoom)}px` }}
+                >
+                  <div className="px-3.5 py-2 bg-[#171825] border-b border-zinc-800/80 flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-mono font-bold text-cyan-300">
+                      Slide {sl.slideNumber} / {slides.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => insertAtCursor(` [Slide ${sl.slideNumber}] `)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[10px] font-semibold text-cyan-200 cursor-pointer"
+                      title={`Insert [Slide ${sl.slideNumber}] citation into your notes`}
+                    >
+                      <Pin className="h-2.5 w-2.5" />
+                      <span>Cite [Slide {sl.slideNumber}]</span>
+                    </button>
+                  </div>
+
+                  {sl.imageUrl && (
+                    <div className="bg-white">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={sl.imageUrl}
+                        alt={`Slide ${sl.slideNumber}`}
+                        className="w-full h-auto block"
+                        loading="lazy"
+                      />
+                    </div>
+                  )}
+
+                  {(sl.text || sl.ocrText) && (
+                    <div className="p-3.5 text-xs text-zinc-300 leading-relaxed space-y-1.5 border-t border-zinc-800/70">
+                      {sl.text && <p>{renderHighlightedSnippet(sl.text, inResourceFilter)}</p>}
+                      {sl.ocrText && (
+                        <p className="text-[11px] text-indigo-300/90">
+                          <strong>Diagram OCR:</strong> {renderHighlightedSnippet(sl.ocrText, inResourceFilter)}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : segments.length > 0 ? (
+            /* Timestamped Panopto Transcript Reader */
+            <div className="p-4 space-y-2">
+              {visibleSegments.map((seg, idx) => {
+                const jumpHref = selectedSession?.panopto_url
+                  ? `${selectedSession.panopto_url}${selectedSession.panopto_url.includes('?') ? '&' : '?'}start=${Math.floor(seg.startSecs || 0)}`
+                  : '';
+                return (
+                  <div
+                    key={idx}
+                    className="p-3 rounded-xl bg-[#12131C] border border-zinc-800/80 flex items-start gap-3 text-xs"
+                  >
+                    <div className="flex flex-col items-start gap-1 shrink-0">
+                      {jumpHref ? (
+                        <a
+                          href={jumpHref}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="px-2 py-0.5 rounded bg-violet-500/20 border border-violet-500/40 text-violet-200 font-mono text-[10px] font-bold hover:bg-violet-500/30"
+                        >
+                          ▶ {seg.timeStr}
+                        </a>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-400 font-mono text-[10px]">
+                          {seg.timeStr}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => insertAtCursor(` [Panopto ${seg.timeStr}] `)}
+                        className="text-[10px] text-cyan-400 hover:underline cursor-pointer"
+                      >
+                        + Cite
+                      </button>
+                    </div>
+                    <p className="text-zinc-200 leading-relaxed flex-1">
+                      {renderHighlightedSnippet(seg.text, inResourceFilter)}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            /* Clean Word (.docx) / Module Text / Reading Document Viewer */
+            <div className="p-5 space-y-3">
+              <div className="flex items-center justify-between pb-2 border-b border-zinc-800">
+                <span className="text-xs font-bold text-white">{activeMaterial.file_name}</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    insertAtCursor(`\n> From ${activeMaterial.file_name}: `)
+                  }
+                  className="text-[11px] text-cyan-300 hover:underline cursor-pointer"
+                >
+                  + Cite in Notes
+                </button>
+              </div>
+              <div className="text-xs text-zinc-200 leading-relaxed whitespace-pre-wrap">
+                {renderHighlightedSnippet(activeMaterial.extracted_text || 'No extracted text available.', inResourceFilter)}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-3">
+      {/* Top OneNote Global Search + Split Layout Controls */}
+      <div className="p-3 rounded-2xl bg-[#101017] border border-zinc-800/90 flex flex-wrap items-center justify-between gap-2.5 relative">
+        <div className="flex items-center gap-2 flex-1 min-w-[240px]">
+          <button
+            type="button"
+            onClick={() => setSidebarOpen((v) => !v)}
+            className="p-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 hover:text-white cursor-pointer"
+            title={sidebarOpen ? 'Hide OneNote navigation rail' : 'Show OneNote navigation rail'}
+          >
+            {sidebarOpen ? <PanelLeftClose className="h-4 w-4" /> : <PanelLeftOpen className="h-4 w-4" />}
+          </button>
+
+          {/* OneNote-Style Instant Exact + Gemini AI Concept Search */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void runWorkspaceSearch(searchQuery, useAiSearch);
+            }}
+            className="relative flex-1 max-w-xl flex items-center gap-1.5"
+          >
+            <div className="relative flex-1">
+              <Search className="h-3.5 w-3.5 text-cyan-400 absolute left-3 top-2.5" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onFocus={() => {
+                  if (searchHits.length > 0) setSearchOpen(true);
+                }}
+                placeholder="OneNote Search: find exact words or concepts across ALL lectures & notes..."
+                className="w-full pl-9 pr-8 py-2 rounded-xl bg-[#0A0A0F] border border-zinc-800 focus:border-cyan-500/50 text-xs text-white placeholder:text-zinc-500 focus:outline-none"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setSearchHits([]);
+                    setSearchOpen(false);
+                  }}
+                  className="absolute right-2.5 top-2.5 text-zinc-500 hover:text-white cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            <button
+              type="submit"
+              disabled={searching || searchQuery.trim().length < 2}
+              onClick={() => setUseAiSearch(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-gradient-to-r from-indigo-500/20 to-cyan-500/20 hover:from-indigo-500/30 hover:to-cyan-500/30 border border-cyan-500/40 text-xs font-semibold text-cyan-200 disabled:opacity-40 shrink-0 cursor-pointer"
+              title="Run Gemini AI semantic & concept-expansion search across every lecture and note"
+            >
+              {searching ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+              <span className="hidden sm:inline">AI Concept Search</span>
+            </button>
+          </form>
+        </div>
+
+        {/* Split-Screen Controls: Swap Sides + Ratio */}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              const next = !notesOnLeft;
+              setNotesOnLeft(next);
+              persistLayout(next, splitRatio);
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 hover:border-cyan-500/45 text-xs font-semibold text-zinc-200 transition cursor-pointer"
+            title="Switch Master Google Doc and Resource Viewer between Left & Right sides"
+          >
+            <ArrowLeftRight className="h-3.5 w-3.5 text-cyan-400" />
+            <span>{notesOnLeft ? 'Doc Left · Slides Right' : 'Slides Left · Doc Right'}</span>
+          </button>
+
+          <div className="hidden md:inline-flex p-0.5 rounded-xl bg-[#0A0A0F] border border-zinc-800 text-[10px]">
+            {([40, 50, 60] as const).map((r) => (
+              <button
+                key={r}
+                type="button"
+                onClick={() => {
+                  setSplitRatio(r);
+                  persistLayout(notesOnLeft, r);
+                }}
+                className={`px-2 py-1 rounded-lg font-mono font-semibold cursor-pointer ${
+                  splitRatio === r ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                {r}/{100 - r}
+              </button>
+            ))}
+          </div>
+
+          {onJumpToAnkiInbox && (
+            <button
+              type="button"
+              onClick={onJumpToAnkiInbox}
+              className="hidden lg:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-violet-500/12 hover:bg-violet-500/22 border border-violet-500/35 text-xs font-medium text-violet-200 cursor-pointer"
+            >
+              <Brain className="h-3.5 w-3.5" />
+              <span>Anki Inbox</span>
+            </button>
+          )}
+        </div>
+
+        {/* OneNote-Style Global Search Results Dropdown */}
+        {searchOpen && (searchHits.length > 0 || searching || aiSearchSummary) && (
+          <div className="absolute left-0 right-0 top-full mt-2 z-40 rounded-2xl bg-[#12131D] border border-cyan-500/40 shadow-2xl max-h-[60vh] overflow-y-auto p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-zinc-800">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-bold text-white">
+                  {searching ? 'Searching across all lectures & notes...' : `${searchHits.length} matching lecture(s) / note(s)`}
+                </span>
+                {expandedConcepts.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="text-[10px] text-indigo-300">✨ AI concepts:</span>
+                    {expandedConcepts.map((c) => (
+                      <span
+                        key={c}
+                        className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-200"
+                      >
+                        {c}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setSearchOpen(false)}
+                className="text-zinc-400 hover:text-white cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {aiSearchSummary && (
+              <div className="p-2.5 rounded-xl bg-indigo-500/10 border border-indigo-500/30 text-xs text-indigo-100">
+                <strong className="text-indigo-300">✨ Concept Anchor:</strong> {aiSearchSummary}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              {searchHits.map((hit) => (
+                <div
+                  key={hit.sessionId}
+                  className="p-3 rounded-xl bg-[#0B0C13] border border-zinc-800 hover:border-cyan-500/50 transition space-y-2"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = sessions.find((s) => s.id === hit.sessionId);
+                        if (target) {
+                          if (target.semester_key === 'fall-2026') setSemesterView('fall-2026');
+                          else setSemesterView('winter-2027');
+                          void selectSession(target, {
+                            targetMaterialId: hit.snippets[0]?.materialId,
+                            targetSlideNumber: hit.snippets[0]?.slideNumber,
+                          });
+                        }
+                        setSearchOpen(false);
+                      }}
+                      className="text-left min-w-0 flex-1 cursor-pointer"
+                    >
+                      <div className="text-xs font-bold text-white hover:text-cyan-200 truncate">
+                        {hit.sessionTitle}
+                      </div>
+                      <div className="text-[10px] text-zinc-400">
+                        {hit.blockName} · Week {hit.weekNumber} · {hit.matchCount} match{hit.matchCount === 1 ? '' : 'es'}
+                      </div>
+                    </button>
+                    <span
+                      className={`text-[9px] uppercase font-bold px-1.5 py-0.5 rounded shrink-0 ${
+                        hit.matchType === 'exact'
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : hit.matchType === 'both'
+                          ? 'bg-cyan-500/15 text-cyan-300'
+                          : 'bg-indigo-500/15 text-indigo-300'
+                      }`}
+                    >
+                      {hit.matchType === 'ai_concept' ? '✨ AI' : hit.matchType}
+                    </span>
+                  </div>
+
+                  <div className="space-y-1">
+                    {hit.snippets.slice(0, 2).map((sn, si) => (
+                      <button
+                        key={si}
+                        type="button"
+                        onClick={() => {
+                          const target = sessions.find((s) => s.id === hit.sessionId);
+                          if (target) {
+                            if (target.semester_key === 'fall-2026') setSemesterView('fall-2026');
+                            else setSemesterView('winter-2027');
+                            void selectSession(target, {
+                              targetMaterialId: sn.materialId,
+                              targetSlideNumber: sn.slideNumber,
+                            });
+                          }
+                          setSearchOpen(false);
+                        }}
+                        className="w-full text-left p-2 rounded-lg bg-zinc-900/70 hover:bg-zinc-800/80 text-[11px] space-y-0.5 cursor-pointer"
+                      >
+                        <div className={`text-[10px] font-semibold ${sn.isRed ? 'text-rose-300' : 'text-cyan-300'}`}>
+                          {sn.sourceLabel}
+                        </div>
+                        <div className="text-zinc-300 line-clamp-2">
+                          {renderHighlightedSnippet(sn.excerpt, searchQuery)}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Inline Status / Error Toast */}
+      {(workspaceStatus || workspaceError) && (
+        <div
+          className={`px-3.5 py-2 rounded-xl border text-xs flex items-center justify-between gap-2 ${
+            workspaceError
+              ? 'bg-rose-500/10 border-rose-500/35 text-rose-200'
+              : 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
+          }`}
+        >
+          <span>{workspaceError || workspaceStatus}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setWorkspaceError(null);
+              setWorkspaceStatus(null);
+            }}
+            className="text-zinc-400 hover:text-white cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {/* Main OneNote-Style 3-Column Layout: [Collapsible Nav Rail] + [Swappable Split Panes] */}
+      <div className="flex flex-col lg:flex-row gap-3 h-[78vh] min-h-[620px]">
+        {/* OneNote Hierarchical Navigation Sidebar (Semester -> Block -> Week -> Page) */}
+        {sidebarOpen && (
+          <aside className="w-full lg:w-72 shrink-0 rounded-2xl bg-[#101017] border border-zinc-800/90 flex flex-col overflow-hidden max-h-[38vh] lg:max-h-full">
+            <div className="p-2.5 border-b border-zinc-800/80 bg-[#13141E] space-y-2">
+              <div className="grid grid-cols-2 gap-1 p-0.5 rounded-xl bg-[#0A0A0F] border border-zinc-800 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setSemesterView('winter-2027')}
+                  className={`py-1 rounded-lg font-semibold cursor-pointer ${
+                    semesterView === 'winter-2027' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Winter 2027
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSemesterView('fall-2026')}
+                  className={`py-1 rounded-lg font-semibold cursor-pointer ${
+                    semesterView === 'fall-2026' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Fall 2026
+                </button>
+              </div>
+              <div className="text-[10px] text-zinc-500 px-1 flex items-center justify-between">
+                <span>** Mod · ++ Lec · == DSSG · ^^ ISGL</span>
+                <button
+                  type="button"
+                  onClick={() => void loadSessions()}
+                  className="hover:text-white cursor-pointer"
+                  title="Refresh notebooks"
+                >
+                  <RefreshCw className={`h-3 w-3 ${loadingSessions ? 'animate-spin' : ''}`} />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
+              {loadingSessions ? (
+                <div className="py-10 text-center text-xs text-zinc-500">Loading OneNote hierarchy...</div>
+              ) : (
+                oneNoteTree.map((blk) => {
+                  const isBlkCollapsed = Boolean(collapsedBlocks[blk.code]);
+                  return (
+                    <div key={blk.code} className="rounded-xl bg-[#0B0C12] border border-zinc-800/70 overflow-hidden">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCollapsedBlocks((prev) => ({ ...prev, [blk.code]: !prev[blk.code] }))
+                        }
+                        className="w-full px-2.5 py-2 bg-[#141520] hover:bg-[#191B29] flex items-center gap-2 text-left cursor-pointer relative"
+                      >
+                        <span
+                          className="absolute left-0 top-1.5 bottom-1.5 w-1 rounded-r-full"
+                          style={{ backgroundColor: blk.color }}
+                        />
+                        {isBlkCollapsed ? (
+                          <ChevronRight className="h-3.5 w-3.5 text-zinc-500 shrink-0 ml-1" />
+                        ) : (
+                          <ChevronDown className="h-3.5 w-3.5 text-zinc-300 shrink-0 ml-1" />
+                        )}
+                        <span className="text-xs font-bold text-white truncate flex-1">{blk.name}</span>
+                        <span className="text-[10px] text-zinc-500 font-mono">{blk.weeksList.length}w</span>
+                      </button>
+
+                      {!isBlkCollapsed && (
+                        <div className="p-1.5 space-y-1">
+                          {blk.weeksList.map((wk) => {
+                            const wkKey = `${blk.code}|W${wk.weekNumber}`;
+                            const isWkCollapsed = Boolean(collapsedWeeks[wkKey]);
+                            return (
+                              <div key={wkKey}>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCollapsedWeeks((prev) => ({ ...prev, [wkKey]: !prev[wkKey] }))
+                                  }
+                                  className="w-full px-2 py-1 rounded-lg hover:bg-zinc-900 flex items-center justify-between text-[11px] font-semibold text-zinc-300 cursor-pointer"
+                                >
+                                  <span className="flex items-center gap-1.5">
+                                    {isWkCollapsed ? (
+                                      <ChevronRight className="h-3 w-3 text-zinc-500" />
+                                    ) : (
+                                      <ChevronDown className="h-3 w-3 text-cyan-400" />
+                                    )}
+                                    <span>Week {wk.weekNumber}</span>
+                                  </span>
+                                  <span className="text-[10px] text-zinc-500 font-mono">
+                                    {wk.items.length}
+                                  </span>
+                                </button>
+
+                                {!isWkCollapsed && (
+                                  <div className="pl-3 pr-0.5 py-0.5 space-y-0.5">
+                                    {wk.items.map((sess) => {
+                                      const isSelected = selectedSession?.id === sess.id;
+                                      const isDone = Boolean(sess.status_flags?.completed);
+                                      const prefix = getOneNoteSymbolPrefix(sess.category, isDone);
+                                      return (
+                                        <div
+                                          key={sess.id}
+                                          className={`group flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[11px] transition cursor-pointer ${
+                                            isSelected
+                                              ? 'bg-gradient-to-r from-cyan-500/20 to-indigo-500/20 border border-cyan-500/40 text-white font-semibold'
+                                              : 'text-zinc-300 hover:bg-zinc-900/90 hover:text-white border border-transparent'
+                                          }`}
+                                          onClick={() => void selectSession(sess)}
+                                        >
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              void handleToggleCompleted(sess);
+                                            }}
+                                            className={`font-mono text-[10px] font-bold px-1 rounded shrink-0 cursor-pointer ${
+                                              isDone
+                                                ? 'text-emerald-400 bg-emerald-500/12'
+                                                : 'text-amber-300 bg-amber-500/10 hover:bg-emerald-500/20'
+                                            }`}
+                                            title={isDone ? 'Completed (click to mark incomplete)' : 'Incomplete (click to mark complete)'}
+                                          >
+                                            {prefix}
+                                          </button>
+                                          <span className="truncate flex-1" title={sess.title}>
+                                            {sess.title}
+                                          </span>
+                                          {(sess.material_count || 0) > 0 && (
+                                            <span className="text-[9px] font-mono text-cyan-300 shrink-0">
+                                              📎{sess.material_count}
+                                            </span>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </aside>
+        )}
+
+        {/* Swappable Side-by-Side Workspace Panes */}
+        <div className="flex-1 min-w-0 grid grid-cols-1 lg:grid-cols-12 gap-3 h-full overflow-hidden">
+          <div
+            className={`h-full min-h-0 ${
+              splitRatio === 40 ? 'lg:col-span-5' : splitRatio === 60 ? 'lg:col-span-7' : 'lg:col-span-6'
+            }`}
+          >
+            {notesOnLeft ? renderNotesPane() : renderResourcePane()}
+          </div>
+          <div
+            className={`h-full min-h-0 ${
+              splitRatio === 40 ? 'lg:col-span-7' : splitRatio === 60 ? 'lg:col-span-5' : 'lg:col-span-6'
+            }`}
+          >
+            {notesOnLeft ? renderResourcePane() : renderNotesPane()}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

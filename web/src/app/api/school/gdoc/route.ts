@@ -13,7 +13,9 @@ import {
   initializeSemesterMasterDoc,
   loadSemesterGdocStore,
   readSemesterDocWithRedHighlights,
+  readSessionSectionFromTab,
   saveSemesterGdocStore,
+  upsertSessionSectionInTab,
 } from '@/lib/google-docs-school';
 import {
   classifySchulichSession,
@@ -113,7 +115,9 @@ export async function POST(req: NextRequest) {
         | 'write_session_notes'
         | 'sync_from_gdoc'
         | 'export_notebooklm'
-        | 'audit_anki_from_red';
+        | 'audit_anki_from_red'
+        | 'pull_session_section'
+        | 'save_workspace_notes';
       semesterKey?: 'winter-2027' | 'fall-2026';
       existingDocumentId?: string;
       sessionId?: string;
@@ -767,6 +771,244 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
         ...auditJson,
         redHighlightCount: combinedRed.length,
         message: `Smart Post-Edit Diff staged (${combinedRed.length} red highlights scanned): ${auditJson.counts?.edits || 0} in-place edit(s), ${auditJson.counts?.unsuspend || 0} unsuspend(s), ${auditJson.counts?.outdated || 0} low-yield flag(s), and ${auditJson.counts?.newCards || 0} true-gap card(s) in /school?tab=anki Approval Inbox!`,
+      });
+    }
+
+    // 6. Pull a Single Session's Live Section from Master Google Doc (preserving <red>...</red> spans!)
+    if (body.action === 'pull_session_section') {
+      if (!body.sessionId) {
+        return NextResponse.json({ success: false, error: 'sessionId is required.' }, { status: 400 });
+      }
+      const [sessRes, nbRes, store, clients] = await Promise.all([
+        sb.from('school_sessions').select('*').eq('id', body.sessionId).maybeSingle(),
+        sb.from('school_notebooks').select('*').eq('session_id', body.sessionId).maybeSingle(),
+        loadSemesterGdocStore(),
+        getGoogleDocsAndDriveClients(),
+      ]);
+      const session = sessRes.data;
+      if (!session) {
+        return NextResponse.json({ success: false, error: 'Session not found.' }, { status: 404 });
+      }
+      const placement = classifySchulichSession(session.session_date, session.title);
+      const targetSem: 'winter-2027' | 'fall-2026' =
+        placement.semesterKey === 'fall-2026' ? 'fall-2026' : 'winter-2027';
+      const docCfg = store.bySemester[targetSem];
+      const targetTab = docCfg
+        ? resolveTabForSession(
+            docCfg,
+            placement.blockShortCode,
+            session.week_number || placement.semesterWeekNumber
+          )
+        : null;
+
+      if (clients.connected && clients.docs && docCfg && targetTab) {
+        try {
+          const pulled = await readSessionSectionFromTab({
+            docs: clients.docs,
+            documentId: docCfg.documentId,
+            tabId: targetTab.tabId,
+            sessionTitle: session.title,
+          });
+          if (pulled.found && pulled.markdown) {
+            await sb.from('school_notebooks').upsert(
+              {
+                session_id: session.id,
+                block_id: session.block_id || null,
+                title: session.title,
+                user_notes_markdown: pulled.markdown,
+                md_mirror_path: pulled.tabUrl,
+                ai_generated_json: {
+                  ...(nbRes.data?.ai_generated_json || {}),
+                  red_highlights: pulled.redHighlights,
+                },
+                updated_at: new Date().toISOString(),
+              },
+              { onConflict: 'session_id' }
+            );
+            return NextResponse.json({
+              success: true,
+              source: 'google_doc',
+              markdown: pulled.markdown,
+              redHighlights: pulled.redHighlights,
+              tabUrl: pulled.tabUrl,
+              tabTitle: targetTab.tabTitle,
+              documentId: docCfg.documentId,
+              tabId: targetTab.tabId,
+            });
+          }
+        } catch {
+          // fall back gracefully to local Supabase notebook
+        }
+      }
+
+      const fallbackMd = String(nbRes.data?.user_notes_markdown || '');
+      const fallbackRed = Array.isArray(nbRes.data?.ai_generated_json?.red_highlights)
+        ? (nbRes.data.ai_generated_json.red_highlights as string[])
+        : [];
+      return NextResponse.json({
+        success: true,
+        source: fallbackMd ? 'supabase' : 'empty',
+        markdown: fallbackMd,
+        redHighlights: fallbackRed,
+        tabUrl: targetTab?.tabUrl || nbRes.data?.md_mirror_path || '',
+        tabTitle: targetTab?.tabTitle || `${placement.blockName} → Week ${session.week_number || placement.semesterWeekNumber}`,
+        documentId: docCfg?.documentId || '',
+        tabId: targetTab?.tabId || '',
+      });
+    }
+
+    // 7. Save In-App Workspace Notes & <red>...</red> Highlights -> Supabase + Clerkship Vault + Live Master Google Doc!
+    if (body.action === 'save_workspace_notes') {
+      if (!body.sessionId) {
+        return NextResponse.json({ success: false, error: 'sessionId is required.' }, { status: 400 });
+      }
+      const markdown = String(body.customMarkdown ?? '').trim();
+      const [sessRes, nbRes, store, clients] = await Promise.all([
+        sb.from('school_sessions').select('*').eq('id', body.sessionId).maybeSingle(),
+        sb.from('school_notebooks').select('*').eq('session_id', body.sessionId).maybeSingle(),
+        loadSemesterGdocStore(),
+        getGoogleDocsAndDriveClients(),
+      ]);
+      const session = sessRes.data;
+      if (!session) {
+        return NextResponse.json({ success: false, error: 'Session not found.' }, { status: 404 });
+      }
+
+      // Extract all <red>...</red> spans so they immediately power Anki Priority #1 & Clerkship Vault!
+      const redMatches: string[] = [];
+      const redRx = /<red>([\s\S]+?)<\/red>/gi;
+      let rm: RegExpExecArray | null;
+      while ((rm = redRx.exec(markdown)) !== null) {
+        const cleanRed = rm[1].replace(/\*\*|\*/g, '').replace(/\s+/g, ' ').trim();
+        if (cleanRed.length >= 3) redMatches.push(cleanRed);
+      }
+      const uniqueRed = Array.from(new Set(redMatches));
+
+      const placement = classifySchulichSession(session.session_date, session.title);
+      const targetSem: 'winter-2027' | 'fall-2026' =
+        placement.semesterKey === 'fall-2026' ? 'fall-2026' : 'winter-2027';
+      const docCfg = store.bySemester[targetSem];
+      const targetTab = docCfg
+        ? resolveTabForSession(
+            docCfg,
+            placement.blockShortCode,
+            session.week_number || placement.semesterWeekNumber
+          )
+        : null;
+
+      let gdocSynced = false;
+      let gdocError = '';
+      let tabUrl = targetTab?.tabUrl || nbRes.data?.md_mirror_path || '';
+
+      if (clients.connected && clients.docs && docCfg && targetTab && markdown) {
+        try {
+          const isCompleted = Boolean(session.status_flags?.completed);
+          const headingTitle = formatOneNoteHeadingTitle(session.title, session.category, isCompleted);
+          const fullSectionMarkdown = [
+            `# ${headingTitle}`,
+            `*${placement.blockName} · Week ${session.week_number || placement.semesterWeekNumber}*`,
+            '',
+            markdown,
+            '',
+          ].join('\n');
+
+          const upRes = await upsertSessionSectionInTab({
+            docs: clients.docs,
+            documentId: docCfg.documentId,
+            tabId: targetTab.tabId,
+            sessionTitle: session.title,
+            fullSectionMarkdown,
+          });
+          gdocSynced = true;
+          tabUrl = upRes.tabUrl;
+        } catch (err) {
+          gdocError = err instanceof Error ? err.message : 'Google Doc sync failed';
+        }
+      }
+
+      const { data: savedNb, error: saveErr } = await sb
+        .from('school_notebooks')
+        .upsert(
+          {
+            session_id: session.id,
+            block_id: session.block_id || null,
+            title: session.title,
+            user_notes_markdown: markdown,
+            md_mirror_path: tabUrl,
+            is_completed: Boolean(session.status_flags?.completed),
+            ai_generated_json: {
+              ...(nbRes.data?.ai_generated_json || {}),
+              red_highlights: uniqueRed,
+            },
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'session_id' }
+        )
+        .select('*')
+        .single();
+
+      if (saveErr) {
+        return NextResponse.json({ success: false, error: saveErr.message }, { status: 500 });
+      }
+
+      // Update Clerkship Knowledge Vault chunks immediately so OneNote Search & Study Studio see the edits right away!
+      if (savedNb?.id && markdown) {
+        await sb.from('school_knowledge_chunks').delete().eq('source_id', savedNb.id);
+        const plainForSearch = markdown.replace(/<\/?red>/gi, '');
+        const vaultChunks: Array<Record<string, unknown>> = [];
+        if (uniqueRed.length > 0) {
+          const redText = `HIGH IMPORTANCE DISCUSSED IN CLASS (${session.title}):\n${uniqueRed.map((r) => `- ${r}`).join('\n')}`;
+          const emb = await embedMultimodalContent({ text: redText });
+          vaultChunks.push({
+            block_id: session.block_id || null,
+            session_id: session.id,
+            source_type: 'note',
+            source_id: savedNb.id,
+            title: `${session.title} (Discussed in Class — RED)`,
+            subtitle: `${placement.blockName} · Week ${session.week_number || placement.semesterWeekNumber} · Priority #1`,
+            content: redText.slice(0, 6000),
+            is_completed_source: true,
+            ...(emb ? { embedding: emb } : {}),
+          });
+        }
+        const embMain = await embedMultimodalContent({
+          text: `${session.title}\n${plainForSearch.slice(0, 5000)}`,
+        });
+        vaultChunks.push({
+          block_id: session.block_id || null,
+          session_id: session.id,
+          source_type: 'note',
+          source_id: savedNb.id,
+          title: `${session.title} (Google Doc Notes)`,
+          subtitle: `${placement.blockName} · Week ${session.week_number || placement.semesterWeekNumber}`,
+          content: plainForSearch.slice(0, 6000),
+          is_completed_source: Boolean(session.status_flags?.completed),
+          ...(embMain ? { embedding: embMain } : {}),
+        });
+        await sb.from('school_knowledge_chunks').insert(vaultChunks);
+      }
+
+      await sb
+        .from('school_sessions')
+        .update({
+          status_flags: {
+            ...(session.status_flags || {}),
+            notes_ready: Boolean(markdown),
+          },
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', session.id);
+
+      return NextResponse.json({
+        success: true,
+        gdocSynced,
+        gdocError: gdocError || undefined,
+        tabUrl,
+        redHighlightCount: uniqueRed.length,
+        redHighlights: uniqueRed,
+        message: gdocSynced
+          ? `Saved & synced directly to Master Google Doc (${uniqueRed.length} red highlight${uniqueRed.length === 1 ? '' : 's'})!`
+          : `Saved to Kevin-OS & Clerkship Vault (${uniqueRed.length} red highlights)${gdocError ? ` · Google Doc warning: ${gdocError}` : ''}.`,
       });
     }
 

@@ -39,6 +39,8 @@ const PAGES = [
   { name: 'Home Dashboard', href: '/', icon: Home, keywords: 'home overview morning brief readiness' },
   { name: 'Mission Control (Tasks)', href: '/tasks', icon: Rocket, keywords: 'tasks calendar schedule todo' },
   { name: 'Med School Command Center', href: '/school', icon: GraduationCap, keywords: 'school modules lectures elentra schulich planner' },
+  { name: 'Notebook Workspace (OneNote Split View)', href: '/school?tab=workspace', icon: BookOpen, keywords: 'onenote workspace split screen slides google doc annotate red search' },
+  { name: 'Study Studio (NotebookLM)', href: '/school?tab=studio', icon: Sparkles, keywords: 'notebooklm studio sources only citations summary slides pptx quiz flashcards' },
   { name: 'Study Timer & Subject Totals', href: '/study', icon: Timer, keywords: 'study timer stopwatch pomodoro focus latent projects subjects hours calendar' },
   { name: 'Lecture Notebooks & Slides', href: '/school?tab=notebooks', icon: BookOpen, keywords: 'notebooks slides panopto notes onenote' },
   { name: 'DSSG & ISGL Prep Studio', href: '/school?tab=assignments', icon: Sparkles, keywords: 'dssg isgl case of the week cow assignments' },

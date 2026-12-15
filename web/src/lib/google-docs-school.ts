@@ -548,13 +548,15 @@ interface ParsedInlineSpan {
   endOffset: number;
   bold?: boolean;
   italic?: boolean;
+  red?: boolean;
   url?: string;
 }
 
 function parseMarkdownInline(raw: string): { text: string; spans: ParsedInlineSpan[] } {
   let out = '';
   const spans: ParsedInlineSpan[] = [];
-  const tokenRegex = /(\[([^\]]+)\]\((https?:\/\/[^)]+)\)|\*\*([^*]+)\*\*|`([^`]+)`)/g;
+  const tokenRegex =
+    /(<red>([\s\S]+?)<\/red>|\[([^\]]+)\]\((https?:\/\/[^)]+)\)|\*\*([^*]+)\*\*|`([^`]+)`|\*([^*]+)\*)/g;
   let lastIdx = 0;
   let m: RegExpExecArray | null;
 
@@ -563,18 +565,34 @@ function parseMarkdownInline(raw: string): { text: string; spans: ParsedInlineSp
       out += raw.slice(lastIdx, m.index);
     }
     const startOffset = out.length;
-    if (m[2] && m[3]) {
+    if (m[2] !== undefined) {
+      // <red>...</red> -> nested bold supported inside red span too!
+      const inner = parseMarkdownInline(m[2]);
+      out += inner.text;
+      spans.push({ startOffset, endOffset: out.length, red: true });
+      for (const isp of inner.spans) {
+        spans.push({
+          ...isp,
+          startOffset: startOffset + isp.startOffset,
+          endOffset: startOffset + isp.endOffset,
+        });
+      }
+    } else if (m[3] && m[4]) {
       // [label](url)
-      out += m[2];
-      spans.push({ startOffset, endOffset: out.length, url: m[3] });
-    } else if (m[4]) {
-      // **bold**
-      out += m[4];
-      spans.push({ startOffset, endOffset: out.length, bold: true });
+      out += m[3];
+      spans.push({ startOffset, endOffset: out.length, url: m[4] });
     } else if (m[5]) {
-      // `code` -> render clean bold monospace-like emphasis
+      // **bold**
       out += m[5];
       spans.push({ startOffset, endOffset: out.length, bold: true });
+    } else if (m[6]) {
+      // `code` -> clean bold emphasis
+      out += m[6];
+      spans.push({ startOffset, endOffset: out.length, bold: true });
+    } else if (m[7]) {
+      // *italic*
+      out += m[7];
+      spans.push({ startOffset, endOffset: out.length, italic: true });
     }
     lastIdx = m.index + m[0].length;
   }
@@ -586,21 +604,19 @@ function parseMarkdownInline(raw: string): { text: string; spans: ParsedInlineSp
 }
 
 /**
- * Appends cleanly formatted Markdown (H1/H2/H3, bullets with nesting, **bold**, [links](url))
- * into a specific Google Doc tab using exact JavaScript UTF-16 code-unit indexing.
+ * Helper to convert Markdown (supporting H1/H2/H3, nested bullets, **bold**, *italic*, [links](url),
+ * and <red>discussed-in-class</red> real Red RGB text!) into Google Docs batchUpdate requests at `insertIndex`.
  */
-export async function appendFormattedMarkdownToTab(params: {
-  docs: docs_v1.Docs;
-  documentId: string;
+function buildFormattedInsertRequests(params: {
   tabId: string;
+  insertIndex: number;
   markdown: string;
-}): Promise<{ tabUrl: string; insertedChars: number }> {
-  const { docs, documentId, tabId, markdown } = params;
-  const baseIndex = await getTabEndIndex(docs, documentId, tabId);
-
+  leadingNewline?: boolean;
+}) {
+  const { tabId, insertIndex, markdown, leadingNewline } = params;
   const rawLines = markdown.replace(/\r\n/g, '\n').split('\n');
-  let fullText = baseIndex > 1 ? '\n' : '';
-  const offsetDelta = baseIndex;
+  let fullText = leadingNewline ? '\n' : '';
+  const offsetDelta = insertIndex;
 
   interface LineMeta {
     start: number;
@@ -614,6 +630,8 @@ export async function appendFormattedMarkdownToTab(params: {
     start: number;
     end: number;
     bold?: boolean;
+    italic?: boolean;
+    red?: boolean;
     url?: string;
   }> = [];
 
@@ -656,37 +674,37 @@ export async function appendFormattedMarkdownToTab(params: {
         start: lineStart + sp.startOffset,
         end: lineStart + sp.endOffset,
         bold: sp.bold,
+        italic: sp.italic,
+        red: sp.red,
         url: sp.url,
       });
     }
   }
 
   if (!fullText.trim()) {
-    return { tabUrl: buildGoogleDocTabUrl(documentId, tabId), insertedChars: 0 };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    return { requests: [] as any[], insertedChars: 0 };
   }
 
-  // Build atomic Google Docs batchUpdate requests
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const requests: any[] = [
     {
       insertText: {
-        location: { index: baseIndex, tabId },
+        location: { index: insertIndex, tabId },
         text: fullText,
       },
     },
   ];
 
-  // Apply paragraph headings
+  // Reset paragraph style cleanly first on inserted range, then apply headings
   for (const lm of lineMetas) {
-    if (lm.heading && lm.heading !== 'NORMAL_TEXT') {
-      requests.push({
-        updateParagraphStyle: {
-          range: { startIndex: lm.start, endIndex: lm.end, tabId },
-          paragraphStyle: { namedStyleType: lm.heading },
-          fields: 'namedStyleType',
-        },
-      });
-    }
+    requests.push({
+      updateParagraphStyle: {
+        range: { startIndex: lm.start, endIndex: lm.end, tabId },
+        paragraphStyle: { namedStyleType: lm.heading || 'NORMAL_TEXT' },
+        fields: 'namedStyleType',
+      },
+    });
   }
 
   // Group contiguous bullet lines into bullet lists
@@ -714,7 +732,7 @@ export async function appendFormattedMarkdownToTab(params: {
   }
   flushBullets();
 
-  // Apply bold and hyperlink text styles (keep black default text so Kevin can highlight red!)
+  // Apply bold, italic, red foreground color (#DC2626), and hyperlinks
   for (const sp of styleSpans) {
     if (sp.end <= sp.start) continue;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -723,6 +741,16 @@ export async function appendFormattedMarkdownToTab(params: {
     if (sp.bold) {
       textStyle.bold = true;
       fields.push('bold');
+    }
+    if (sp.italic) {
+      textStyle.italic = true;
+      fields.push('italic');
+    }
+    if (sp.red) {
+      textStyle.foregroundColor = {
+        color: { rgbColor: { red: 0.86, green: 0.14, blue: 0.14 } },
+      };
+      fields.push('foregroundColor');
     }
     if (sp.url) {
       textStyle.link = { url: sp.url };
@@ -739,6 +767,32 @@ export async function appendFormattedMarkdownToTab(params: {
     }
   }
 
+  return { requests, insertedChars: fullText.length };
+}
+
+/**
+ * Appends cleanly formatted Markdown (H1/H2/H3, bullets with nesting, **bold**, *italic*,
+ * <red>discussed-in-class</red>, [links](url)) into a specific Google Doc tab.
+ */
+export async function appendFormattedMarkdownToTab(params: {
+  docs: docs_v1.Docs;
+  documentId: string;
+  tabId: string;
+  markdown: string;
+}): Promise<{ tabUrl: string; insertedChars: number }> {
+  const { docs, documentId, tabId, markdown } = params;
+  const baseIndex = await getTabEndIndex(docs, documentId, tabId);
+  const { requests, insertedChars } = buildFormattedInsertRequests({
+    tabId,
+    insertIndex: baseIndex,
+    markdown,
+    leadingNewline: baseIndex > 1,
+  });
+
+  if (requests.length === 0) {
+    return { tabUrl: buildGoogleDocTabUrl(documentId, tabId), insertedChars: 0 };
+  }
+
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   await (docs.documents.batchUpdate as any)({
     documentId,
@@ -747,7 +801,209 @@ export async function appendFormattedMarkdownToTab(params: {
 
   return {
     tabUrl: buildGoogleDocTabUrl(documentId, tabId),
-    insertedChars: fullText.length,
+    insertedChars,
+  };
+}
+
+function normalizeTitleForSectionMatch(title: string): string {
+  return parseOneNoteCompletionFromHeading(title)
+    .cleanTitle.toLowerCase()
+    .replace(/^\(\d+\s*min(?:ute)?s?\)\s*/i, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+/**
+ * Reads a single session's H1 section directly from a Google Doc Week tab, preserving
+ * bold & red text runs as `<red>...</red>` so Kevin can edit & highlight right inside Kevin-OS!
+ */
+export async function readSessionSectionFromTab(params: {
+  docs: docs_v1.Docs;
+  documentId: string;
+  tabId: string;
+  sessionTitle: string;
+}): Promise<{
+  found: boolean;
+  tabUrl: string;
+  rawHeading: string;
+  markdown: string;
+  redHighlights: string[];
+  startIndex: number;
+  endIndex: number;
+}> {
+  const { docs, documentId, tabId, sessionTitle } = params;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const res = await (docs.documents.get as any)({
+    documentId,
+    includeTabsContent: true,
+  });
+  const tab = findTabRecursive(res?.data?.tabs || [], tabId);
+  const content = tab?.documentTab?.body?.content || [];
+  const targetNorm = normalizeTitleForSectionMatch(sessionTitle);
+
+  let secStart = -1;
+  let secEnd = -1;
+  let rawHeading = '';
+  const bodyLines: string[] = [];
+  const redHighlights: string[] = [];
+
+  for (const el of content) {
+    const para = el?.paragraph;
+    if (!para) continue;
+    const namedStyle = String(para?.paragraphStyle?.namedStyleType || 'NORMAL_TEXT');
+    const isBullet = Boolean(para?.bullet);
+    const elements = para?.elements || [];
+
+    let plainText = '';
+    let richLine = '';
+    let redBuf = '';
+    let hasRed = false;
+
+    for (const pel of elements) {
+      const run = pel?.textRun;
+      if (!run?.content) continue;
+      const rawChunk = String(run.content).replace(/\n$/, '');
+      if (!rawChunk) continue;
+      plainText += rawChunk;
+
+      const isBold = Boolean(run?.textStyle?.bold);
+      const isItalic = Boolean(run?.textStyle?.italic);
+      const linkUrl = String(run?.textStyle?.link?.url || '');
+      const fgRed = isRedRgbColor(run?.textStyle?.foregroundColor?.color?.rgbColor, 'foreground');
+      const bgRed = isRedRgbColor(run?.textStyle?.backgroundColor?.color?.rgbColor, 'background');
+      const isRed = (fgRed || bgRed) && Boolean(rawChunk.trim());
+
+      let piece = rawChunk;
+      if (linkUrl) piece = `[${piece}](${linkUrl})`;
+      else if (isBold) piece = `**${piece}**`;
+      else if (isItalic) piece = `*${piece}*`;
+      if (isRed) {
+        hasRed = true;
+        redBuf += rawChunk;
+        piece = `<red>${piece}</red>`;
+      }
+      richLine += piece;
+    }
+
+    const trimmedPlain = plainText.trim();
+
+    if (namedStyle === 'HEADING_1') {
+      if (secStart !== -1) {
+        secEnd = Number(el.startIndex || secStart);
+        break;
+      }
+      const hNorm = normalizeTitleForSectionMatch(trimmedPlain);
+      if (
+        hNorm &&
+        targetNorm &&
+        (hNorm === targetNorm || hNorm.includes(targetNorm) || targetNorm.includes(hNorm))
+      ) {
+        secStart = Number(el.startIndex || 1);
+        rawHeading = trimmedPlain;
+      }
+      continue;
+    }
+
+    if (secStart !== -1) {
+      if (!trimmedPlain) {
+        bodyLines.push('');
+        continue;
+      }
+      const prefix =
+        namedStyle === 'HEADING_2'
+          ? '## '
+          : namedStyle === 'HEADING_3'
+          ? '### '
+          : isBullet
+          ? '- '
+          : '';
+      bodyLines.push(`${prefix}${richLine.trim()}`);
+      if (hasRed && redBuf.trim().length >= 3) {
+        redHighlights.push(redBuf.trim().length >= trimmedPlain.length * 0.65 ? trimmedPlain : redBuf.trim());
+      }
+    }
+  }
+
+  if (secStart !== -1 && secEnd === -1 && content.length > 0) {
+    const lastEl = content[content.length - 1];
+    secEnd = Math.max(secStart, Number(lastEl?.endIndex || 2) - 1);
+  }
+
+  return {
+    found: secStart !== -1,
+    tabUrl: buildGoogleDocTabUrl(documentId, tabId),
+    rawHeading,
+    markdown: bodyLines.join('\n').replace(/\n{3,}/g, '\n\n').trim(),
+    redHighlights: Array.from(new Set(redHighlights)),
+    startIndex: secStart,
+    endIndex: secEnd,
+  };
+}
+
+/**
+ * Replaces an existing H1 session section IN-PLACE inside a Week tab (or appends it if new!),
+ * writing clean headings, bullets, bold, links, AND real Red RGB text (`<red>...</red>`).
+ */
+export async function upsertSessionSectionInTab(params: {
+  docs: docs_v1.Docs;
+  documentId: string;
+  tabId: string;
+  sessionTitle: string;
+  fullSectionMarkdown: string;
+}): Promise<{ tabUrl: string; updatedInPlace: boolean; insertedChars: number }> {
+  const { docs, documentId, tabId, sessionTitle, fullSectionMarkdown } = params;
+  const existing = await readSessionSectionFromTab({
+    docs,
+    documentId,
+    tabId,
+    sessionTitle,
+  });
+
+  if (existing.found && existing.endIndex > existing.startIndex) {
+    // Delete old section range first, then insert updated section at exact same index!
+    const { requests: insertReqs, insertedChars } = buildFormattedInsertRequests({
+      tabId,
+      insertIndex: existing.startIndex,
+      markdown: fullSectionMarkdown,
+      leadingNewline: false,
+    });
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const batchRequests: any[] = [
+      {
+        deleteContentRange: {
+          range: {
+            startIndex: existing.startIndex,
+            endIndex: existing.endIndex,
+            tabId,
+          },
+        },
+      },
+      ...insertReqs,
+    ];
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await (docs.documents.batchUpdate as any)({
+      documentId,
+      requestBody: { requests: batchRequests },
+    });
+
+    return {
+      tabUrl: buildGoogleDocTabUrl(documentId, tabId),
+      updatedInPlace: true,
+      insertedChars,
+    };
+  }
+
+  const appended = await appendFormattedMarkdownToTab({
+    docs,
+    documentId,
+    tabId,
+    markdown: fullSectionMarkdown,
+  });
+  return {
+    ...appended,
+    updatedInPlace: false,
   };
 }
 

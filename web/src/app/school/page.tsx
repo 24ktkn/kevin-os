@@ -13,6 +13,8 @@ import {
   GraduationCap,
   KeyRound,
   Laptop,
+  Layers,
+  PanelLeft,
   Search,
   Settings,
   Sparkles,
@@ -23,6 +25,8 @@ import { SchoolCommandTab, SchoolStudyProfile } from '@/types/school';
 import SchoolPlannerTab from '@/components/school/SchoolPlannerTab';
 import SchoolSettingsModal from '@/components/school/SchoolSettingsModal';
 import NotebooksTab from '@/components/school/NotebooksTab';
+import NotebookWorkspaceTab from '@/components/school/NotebookWorkspaceTab';
+import StudyStudioTab from '@/components/school/StudyStudioTab';
 import AssignmentsTab from '@/components/school/AssignmentsTab';
 import QuestionBankTab from '@/components/school/QuestionBankTab';
 import WeakSpotsTab from '@/components/school/WeakSpotsTab';
@@ -34,6 +38,8 @@ import AnkiCommandCenter from '@/components/anki/AnkiCommandCenter';
 
 const VALID_TABS: SchoolCommandTab[] = [
   'planner',
+  'workspace',
+  'studio',
   'study',
   'notebooks',
   'assignments',
@@ -159,7 +165,9 @@ function MedSchoolCommandCenterInner() {
     icon: React.ComponentType<{ className?: string }>;
   }> = [
     { key: 'planner', label: 'Planner & Elentra', shortLabel: 'Planner', icon: Calendar },
-    { key: 'study', label: 'Study Timer', shortLabel: 'Study', icon: Timer },
+    { key: 'workspace', label: 'Notebook Workspace', shortLabel: 'Workspace', icon: PanelLeft },
+    { key: 'studio', label: 'Study Studio', shortLabel: 'Studio', icon: Layers },
+    { key: 'study', label: 'Study Timer', shortLabel: 'Timer', icon: Timer },
     { key: 'notebooks', label: 'Lectures & Files', shortLabel: 'Lectures', icon: BookOpen },
     { key: 'assignments', label: 'DSSG & ISGL Prep', shortLabel: 'DSSG/ISGL', icon: FileText },
     { key: 'qbank', label: 'Question Bank', shortLabel: 'Q-Bank', icon: ClipboardCheck },
@@ -258,8 +266,14 @@ function MedSchoolCommandCenterInner() {
         </div>
       </header>
 
-      {/* Main Container */}
-      <main className="max-w-7xl mx-auto px-4 sm:px-8 py-6 space-y-6">
+      {/* Main Container (expands cleanly to widescreen for OneNote Split-Screen & NotebookLM 3-Pane Studio!) */}
+      <main
+        className={`${
+          activeTab === 'workspace' || activeTab === 'studio'
+            ? 'max-w-[1720px] px-3 sm:px-5 py-4'
+            : 'max-w-7xl px-4 sm:px-8 py-6'
+        } mx-auto space-y-6`}
+      >
         {needsMigration && (
           <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/35 text-xs space-y-1.5">
             <div className="font-semibold text-amber-200 flex items-center gap-2">
@@ -292,6 +306,30 @@ function MedSchoolCommandCenterInner() {
               setFocusedNotebookSearch(title);
               setTab('notebooks');
             }}
+          />
+        )}
+
+        {activeTab === 'workspace' && (
+          <NotebookWorkspaceTab
+            initialSessionId={focusedNotebookSessionId}
+            onJumpToAnkiInbox={() => {
+              setAnkiInitialSubTab('ai');
+              setTab('anki');
+            }}
+          />
+        )}
+
+        {activeTab === 'studio' && (
+          <StudyStudioTab
+            onOpenInWorkspace={(sessionId) => {
+              setFocusedNotebookSessionId(sessionId);
+              setTab('workspace');
+            }}
+            onOpenAnkiInbox={() => {
+              setAnkiInitialSubTab('ai');
+              setTab('anki');
+            }}
+            onOpenQbank={() => setTab('qbank')}
           />
         )}
 
