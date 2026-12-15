@@ -134,6 +134,9 @@ function enrichProjectsAndStats(projects: StudyProject[], sessions: StudyTimerSe
   };
 }
 
+// Google Calendar API v3 event colorId '10' = Basil (deep green)
+const GOOGLE_CALENDAR_BASIL_COLOR_ID = '10';
+
 function buildCalendarEventBody(params: {
   project: StudyProject;
   session: StudyTimerSession;
@@ -177,6 +180,7 @@ function buildCalendarEventBody(params: {
   return {
     summary: `📚 Study: ${project.name}`,
     description: descLines.join('\n'),
+    colorId: GOOGLE_CALENDAR_BASIL_COLOR_ID,
     start: { dateTime: startDate.toISOString(), timeZone: DEFAULT_TIMEZONE },
     end: { dateTime: validEnd.toISOString(), timeZone: DEFAULT_TIMEZONE },
   };
@@ -503,7 +507,11 @@ export async function PATCH(req: NextRequest) {
             .patch({
               calendarId: calId,
               eventId: updated.calendar_event_id,
-              requestBody: { summary: bodyPatch.summary, description: bodyPatch.description },
+              requestBody: {
+                summary: bodyPatch.summary,
+                description: bodyPatch.description,
+                colorId: bodyPatch.colorId,
+              },
             })
             .catch(() => {});
         }
