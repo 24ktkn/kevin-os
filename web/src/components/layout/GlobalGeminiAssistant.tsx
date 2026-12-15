@@ -28,6 +28,7 @@ interface AssistantMsg {
   role: 'user' | 'assistant';
   text: string;
   model?: string;
+  domains?: string[];
   citations?: VaultCitation[];
 }
 
@@ -76,6 +77,7 @@ export default function GlobalGeminiAssistant({
           role: 'assistant',
           text: data.success ? data.reply : `⚠️ ${data.error || 'Could not reach Gemini Assistant.'}`,
           model: data.modelUsed,
+          domains: Array.isArray(data.domainsAccessed) ? data.domainsAccessed : [],
           citations: Array.isArray(data.vaultCitations) ? data.vaultCitations : [],
         },
       ]);
@@ -122,7 +124,7 @@ export default function GlobalGeminiAssistant({
                 </span>
               </h2>
               <p className="text-[10px] text-zinc-400">
-                Grounded in Clerkship Vault, Schedule &amp; Anki · Page: {pathname}
+                All-Access OS · Health, Workouts, Tasks, Calendar, School &amp; Email · {pathname}
               </p>
             </div>
           </div>
@@ -153,17 +155,17 @@ export default function GlobalGeminiAssistant({
             <div className="py-8 space-y-4 text-center">
               <Sparkles className="h-8 w-8 text-cyan-400/70 mx-auto" />
               <div className="space-y-1">
-                <div className="text-xs font-semibold text-white">Ask anything across Schulich &amp; Kevin-OS</div>
+                <div className="text-xs font-semibold text-white">Ask anything across ALL of Kevin-OS</div>
                 <p className="text-[11px] text-zinc-400 max-w-xs mx-auto leading-relaxed">
-                  Automatically retrieves matching lecture slides, your personal notes, Panopto timestamps, Anki stats, and today&apos;s Elentra schedule.
+                  Connected live to Health &amp; Sleep, Workouts, Google Calendar &amp; Tasks, Study Timer, Habits, Meals, Journal, CaRMS Portfolio, Email, Anki &amp; Schulich Notes.
                 </p>
               </div>
               <div className="space-y-1.5 text-left">
                 {[
-                  "What's on my Elentra schedule & Anki due load today?",
-                  'Search my notes for Approach to Fever and red flags',
-                  'Summarize nephritic vs nephrotic syndrome from my slides',
-                  'Quiz me with 1 high-yield Schulich clinical vignette',
+                  'What has my sleep average hours been in November and December?',
+                  "What's on my calendar, tasks, and Anki due load today?",
+                  'How are my recent workouts, muscle recovery, and habit streaks?',
+                  'Summarize my study timer hours this week & any urgent emails',
                 ].map((chip) => (
                   <button
                     key={chip}
@@ -186,7 +188,21 @@ export default function GlobalGeminiAssistant({
                   }`}
                 >
                   {m.text}
-                  {m.model && <div className="text-[9px] font-mono text-zinc-500 mt-1.5">{m.model}</div>}
+                  {(m.model || (m.domains && m.domains.length > 0)) && (
+                    <div className="flex flex-wrap items-center gap-1 mt-2 pt-1.5 border-t border-zinc-800/70">
+                      {m.domains?.map((d) => (
+                        <span
+                          key={d}
+                          className="text-[9px] px-1.5 py-0.2 rounded-full bg-cyan-500/12 border border-cyan-500/30 text-cyan-300 font-medium"
+                        >
+                          {d}
+                        </span>
+                      ))}
+                      {m.model && (
+                        <span className="text-[9px] font-mono text-zinc-500 ml-auto">{m.model}</span>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {m.citations && m.citations.length > 0 && (
@@ -228,7 +244,7 @@ export default function GlobalGeminiAssistant({
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="Ask Gemini about slides, schedule, or Anki..."
+            placeholder="Ask about sleep, workouts, tasks, calendar, email, or school..."
             className="flex-1 bg-[#131521] border border-zinc-800 focus:border-cyan-500 rounded-xl px-3 py-2 text-xs text-white focus:outline-none"
           />
           <button

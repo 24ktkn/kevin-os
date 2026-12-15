@@ -37,15 +37,23 @@ export const AVAILABLE_GEMINI_MODELS = [
 ] as const;
 
 export const DEFAULT_FREE_MODEL = 'gemini-4-hydrogen';
+export const FALLBACK_FREE_MODEL = 'gemini-3.5-flash-lite';
 export const MULTIMODAL_EMBEDDING_MODEL = 'gemini-embedding-2';
 export const EMBEDDING_DIMENSIONS = 768;
 
 let cachedAiClient: GoogleGenAI | null = null;
+let cachedApiKey = '';
 
 export function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+  const apiKey = (
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY ||
+    ''
+  ).trim();
   if (!apiKey) return null;
-  if (!cachedAiClient) {
+  if (!cachedAiClient || cachedApiKey !== apiKey) {
+    cachedApiKey = apiKey;
     cachedAiClient = new GoogleGenAI({ apiKey });
   }
   return cachedAiClient;
@@ -180,12 +188,14 @@ export async function runGeminiInteraction(params: {
   }
 
   const cfg = await resolveGeminiModelConfig(params.tier || 'in_app', params.overrideModel);
-  const modelsToTry = Array.from(new Set([cfg.model, DEFAULT_FREE_MODEL]));
+  const modelsToTry = Array.from(new Set([cfg.model, DEFAULT_FREE_MODEL, FALLBACK_FREE_MODEL]));
   const shouldSearch = Boolean(params.enableGoogleSearch && cfg.useGoogleSearch);
 
   let lastError: unknown = null;
 
-  for (const model of modelsToTry) {
+  for (let mIdx = 0; mIdx < modelsToTry.length; mIdx += 1) {
+    const model = modelsToTry[mIdx];
+    const hasNextFallback = mIdx < modelsToTry.length - 1;
     try {
       const requestPayload: Record<string, unknown> = {
         model,
@@ -209,7 +219,15 @@ export async function runGeminiInteraction(params: {
       }
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const response = await (client.interactions.create as any)(requestPayload);
+      const callPromise = (client.interactions.create as any)(requestPayload);
+      // Guard against slow 503 demand-spike hangs when another healthy fallback model is queued next
+      const timeoutMs = hasNextFallback ? (params.tier === 'heavy' ? 18000 : 10000) : 55000;
+      const response = await Promise.race([
+        callPromise,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error(`${model} timed out after ${timeoutMs}ms`)), timeoutMs)
+        ),
+      ]);
 
       // Extract output text from modern Interactions API response shape
       let text = '';
