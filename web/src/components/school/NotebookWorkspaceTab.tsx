@@ -13,6 +13,7 @@ import {
   ExternalLink,
   FileSpreadsheet,
   FileText,
+  Filter,
   Heading2,
   Highlighter,
   Italic,
@@ -29,6 +30,7 @@ import {
   Save,
   Search,
   Sparkles,
+  Tag,
   Upload,
   Video,
   X,
@@ -67,6 +69,19 @@ const BLOCK_COLORS: Record<string, string> = {
 };
 
 const LAYOUT_STORAGE_KEY = 'kevin_os_onenote_workspace_layout_v1';
+
+const SUGGESTED_CUSTOM_TAGS = [
+  'High-Yield',
+  'Exam Focus',
+  'Re-watch',
+  'Needs Anki',
+  'Pharm',
+  'Path',
+  'Clinical Pearl',
+  'PT1',
+  'PT2',
+  'PT3',
+];
 
 function getEmbeddableFileUrl(mat: SchoolMaterial | null): string {
   if (!mat) return '';
@@ -251,7 +266,19 @@ export default function NotebookWorkspaceTab({
   const [addCompleted, setAddCompleted] = useState(false);
   const [addElentraUrl, setAddElentraUrl] = useState('');
   const [addPanoptoUrl, setAddPanoptoUrl] = useState('');
+  const [addTagsText, setAddTagsText] = useState('');
   const [creatingSession, setCreatingSession] = useState(false);
+
+  // Category, Status & Custom Multi-Tag Filters (Sidebar + Quick View!)
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'incomplete' | 'complete'>('all');
+  const [selectedTagFilters, setSelectedTagFilters] = useState<string[]>([]);
+  const [tagMatchMode, setTagMatchMode] = useState<'any' | 'all'>('any');
+  const [flatFilteredView, setFlatFilteredView] = useState(false);
+
+  // Inline Custom Tag Editor Popover on Active Session
+  const [tagPopoverOpen, setTagPopoverOpen] = useState(false);
+  const [tagInput, setTagInput] = useState('');
 
   // OneNote-style Full-Text + Gemini AI Search state
   const [searchQuery, setSearchQuery] = useState('');
@@ -442,9 +469,67 @@ export default function NotebookWorkspaceTab({
     return () => unsub();
   }, [selectedSession, selectSession]);
 
-  // Organize OneNote 3-level hierarchy: Block -> Week -> Sessions
+  // All sessions in active semester (for counts, tag catalog, and block selector)
+  const semesterSessions = useMemo(
+    () => sessions.filter((s) => s.semester_key === semesterView),
+    [sessions, semesterView]
+  );
+
+  const categoryCounts = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const s of semesterSessions) {
+      map[s.category] = (map[s.category] || 0) + 1;
+    }
+    return map;
+  }, [semesterSessions]);
+
+  const allTagsWithCounts = useMemo(() => {
+    const map = new Map<string, { label: string; count: number }>();
+    for (const s of semesterSessions) {
+      for (const raw of s.tags || []) {
+        const key = raw.toLowerCase();
+        const prev = map.get(key);
+        if (prev) prev.count += 1;
+        else map.set(key, { label: raw, count: 1 });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  }, [semesterSessions]);
+
+  const hasActiveFilters =
+    categoryFilter !== 'all' || statusFilter !== 'all' || selectedTagFilters.length > 0;
+
+  const filteredSemesterSessions = useMemo(() => {
+    return semesterSessions.filter((s) => {
+      if (categoryFilter !== 'all' && s.category !== categoryFilter) return false;
+      const isDone = Boolean(s.status_flags?.completed);
+      if (statusFilter === 'complete' && !isDone) return false;
+      if (statusFilter === 'incomplete' && isDone) return false;
+      if (selectedTagFilters.length > 0) {
+        const sTagKeys = new Set((s.tags || []).map((t) => t.toLowerCase()));
+        if (tagMatchMode === 'all') {
+          if (!selectedTagFilters.every((tf) => sTagKeys.has(tf.toLowerCase()))) return false;
+        } else {
+          if (!selectedTagFilters.some((tf) => sTagKeys.has(tf.toLowerCase()))) return false;
+        }
+      }
+      return true;
+    });
+  }, [semesterSessions, categoryFilter, statusFilter, selectedTagFilters, tagMatchMode]);
+
+  // All unique blocks in semester (even if currently filtered out, for Add Modal selector)
+  const semesterBlockOptions = useMemo(() => {
+    const map = new Map<string, { code: string; name: string }>();
+    for (const s of semesterSessions) {
+      const code = s.block_short_code || 'Other';
+      if (!map.has(code)) map.set(code, { code, name: s.block_name || code });
+    }
+    return Array.from(map.values());
+  }, [semesterSessions]);
+
+  // Organize 3-level hierarchy: Block -> Week -> Sessions (respects active Category, Status & Tag filters!)
   const oneNoteTree = useMemo(() => {
-    const inSem = sessions.filter((s) => s.semester_key === semesterView);
+    const inSem = filteredSemesterSessions;
     const blockOrder: Record<string, number> = {
       Cardio: 1,
       Resp: 2,
@@ -496,7 +581,7 @@ export default function NotebookWorkspaceTab({
         ...b,
         weeksList: Array.from(b.weeks.values()).sort((a, b2) => a.weekNumber - b2.weekNumber),
       }));
-  }, [sessions, semesterView]);
+  }, [filteredSemesterSessions]);
 
   // OneNote Exact + Gemini AI Search
   const runWorkspaceSearch = useCallback(
@@ -648,6 +733,8 @@ export default function NotebookWorkspaceTab({
       } else if (e.key === 'Escape') {
         if (addModalOpen) {
           setAddModalOpen(false);
+        } else if (tagPopoverOpen) {
+          setTagPopoverOpen(false);
         } else if (jumpModalOpen) {
           setJumpModalOpen(false);
         } else if (fullScreenFocus) {
@@ -657,7 +744,7 @@ export default function NotebookWorkspaceTab({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [handleSaveNotes, wrapEditorSelection, fullScreenFocus, jumpModalOpen, addModalOpen]);
+  }, [handleSaveNotes, wrapEditorSelection, fullScreenFocus, jumpModalOpen, addModalOpen, tagPopoverOpen]);
 
   // Flat ordered session list for active semester (powers Prev/Next & Ctrl+G Quick Jumper!)
   const flatSemesterSessions = useMemo(
@@ -771,20 +858,74 @@ export default function NotebookWorkspaceTab({
     const res = await fetch('/api/school/sessions', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: sess.id, status_flags: { completed: nextVal } }),
+      body: JSON.stringify({
+        id: sess.id,
+        status_flags: { completed: nextVal },
+        syncGoogleTask: true,
+      }),
     });
     const data = await res.json();
     if (data.success) {
       const updated = { ...sess, status_flags: { ...sess.status_flags, completed: nextVal } };
       setSessions((prev) => prev.map((s) => (s.id === sess.id ? updated : s)));
       if (selectedSession?.id === sess.id) setSelectedSession(updated);
+      const syncBits: string[] = [];
+      if (data.taskSync?.googleTaskPatched) syncBits.push('Google Task checked off');
+      if (data.taskSync?.calendarPatched) syncBits.push('Homepage/Calendar timeblock updated');
+      else if (data.taskSync?.synced) syncBits.push('Homepage & Scheduler synced');
+      syncBits.push(nextVal ? 'Green banner syncing to Google Doc' : 'Red banner syncing to Google Doc');
       setWorkspaceStatus(
-        nextVal
-          ? `🟢 Marked Complete (syncing Green heading banner to Master Google Doc)`
-          : `🔴 Marked Incomplete / In Progress (syncing Red heading banner to Master Google Doc)`
+        `${nextVal ? '🟢 Marked Complete' : '🔴 Marked Incomplete / In Progress'} · ${syncBits.join(' · ')}`
       );
       void syncHeadingToGoogleDocQuietly(sess.id);
     }
+  };
+
+  const handleUpdateSessionTags = async (sess: SchoolSession, nextTags: string[]) => {
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of nextTags) {
+      const c = raw.replace(/^#+/, '').replace(/\s+/g, ' ').trim().slice(0, 32);
+      if (!c) continue;
+      const k = c.toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      deduped.push(c);
+    }
+    const res = await fetch('/api/school/sessions', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: sess.id, tags: deduped }),
+    });
+    const data = await res.json();
+    if (data.success) {
+      const savedTags: string[] = Array.isArray(data.session?.tags) ? data.session.tags : deduped;
+      const updated = {
+        ...sess,
+        tags: savedTags,
+        status_flags: { ...sess.status_flags, custom_tags: savedTags },
+      };
+      setSessions((prev) => prev.map((s) => (s.id === sess.id ? updated : s)));
+      if (selectedSession?.id === sess.id) setSelectedSession(updated);
+    }
+  };
+
+  const handleToggleTagOnSelected = async (tagLabel: string) => {
+    if (!selectedSession) return;
+    const current = selectedSession.tags || [];
+    const exists = current.some((t) => t.toLowerCase() === tagLabel.toLowerCase());
+    const next = exists
+      ? current.filter((t) => t.toLowerCase() !== tagLabel.toLowerCase())
+      : [...current, tagLabel];
+    await handleUpdateSessionTags(selectedSession, next);
+  };
+
+  const toggleTagFilterChip = (tagLabel: string) => {
+    setSelectedTagFilters((prev) =>
+      prev.some((t) => t.toLowerCase() === tagLabel.toLowerCase())
+        ? prev.filter((t) => t.toLowerCase() !== tagLabel.toLowerCase())
+        : [...prev, tagLabel]
+    );
   };
 
   const handleChangeCategory = async (sess: SchoolSession, nextCat: CurriculumSessionCategory) => {
@@ -818,6 +959,7 @@ export default function NotebookWorkspaceTab({
     setAddCompleted(false);
     setAddElentraUrl('');
     setAddPanoptoUrl('');
+    setAddTagsText('');
     setAddModalOpen(true);
   };
 
@@ -853,6 +995,10 @@ export default function NotebookWorkspaceTab({
             elentra_url: addElentraUrl.trim(),
             panopto_url: addPanoptoUrl.trim(),
             status_flags: { completed: addCompleted },
+            tags: addTagsText
+              .split(',')
+              .map((t) => t.trim())
+              .filter(Boolean),
           },
         }),
       });
@@ -984,6 +1130,119 @@ export default function NotebookWorkspaceTab({
                     </option>
                   ))}
                 </select>
+
+                {/* Custom Lecture / Tab Tags + Inline "+ Tag" Picker */}
+                {(selectedSession.tags || []).map((t) => (
+                  <span
+                    key={t}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-[10px] font-semibold text-amber-200"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleTagFilterChip(t)}
+                      className="hover:underline cursor-pointer"
+                      title={`Filter sidebar by #${t}`}
+                    >
+                      #{t}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleTagOnSelected(t)}
+                      className="text-amber-300/70 hover:text-white cursor-pointer"
+                      title={`Remove #${t}`}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTagPopoverOpen((v) => !v);
+                      setTagInput('');
+                    }}
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 hover:border-amber-500/40 text-[10px] font-semibold text-zinc-300 hover:text-amber-200 cursor-pointer"
+                    title="Add custom tags to this lecture/tab for custom filtering"
+                  >
+                    <Tag className="h-2.5 w-2.5 text-amber-400" />
+                    <span>+ Tag</span>
+                  </button>
+
+                  {tagPopoverOpen && (
+                    <div
+                      className="absolute left-0 top-full mt-1.5 w-64 rounded-xl bg-[#12131D] border border-amber-500/40 shadow-2xl p-2.5 space-y-2 z-50"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="text"
+                          autoFocus
+                          value={tagInput}
+                          onChange={(e) => setTagInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              const clean = tagInput.trim();
+                              if (clean) {
+                                void handleToggleTagOnSelected(clean);
+                                setTagInput('');
+                              }
+                            }
+                          }}
+                          placeholder="New tag + Enter (e.g. PT1, ECG)..."
+                          className="flex-1 px-2 py-1 rounded-lg bg-[#0A0A0F] border border-zinc-700 focus:border-amber-500/50 text-[11px] text-white focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const clean = tagInput.trim();
+                            if (clean) {
+                              void handleToggleTagOnSelected(clean);
+                              setTagInput('');
+                            }
+                          }}
+                          className="px-2 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-[10px] font-bold text-amber-200 cursor-pointer"
+                        >
+                          Add
+                        </button>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="text-[9px] uppercase tracking-wider font-bold text-zinc-500">
+                          Quick Tags (click to toggle)
+                        </div>
+                        <div className="flex flex-wrap gap-1 max-h-32 overflow-y-auto">
+                          {Array.from(
+                            new Set([
+                              ...allTagsWithCounts.map((t) => t.label),
+                              ...SUGGESTED_CUSTOM_TAGS,
+                            ])
+                          ).map((tagOpt) => {
+                            const active = (selectedSession.tags || []).some(
+                              (t) => t.toLowerCase() === tagOpt.toLowerCase()
+                            );
+                            return (
+                              <button
+                                key={tagOpt}
+                                type="button"
+                                onClick={() => void handleToggleTagOnSelected(tagOpt)}
+                                className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold border transition cursor-pointer ${
+                                  active
+                                    ? 'bg-amber-500/25 border-amber-400/60 text-amber-100'
+                                    : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-white hover:border-zinc-600'
+                                }`}
+                              >
+                                {active ? '✓ ' : '+ '}#{tagOpt}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
               </>
             )}
             <span className="truncate text-zinc-400">{tabTitle || 'Master Semester Google Doc'}</span>
@@ -1896,14 +2155,215 @@ export default function NotebookWorkspaceTab({
                   </button>
                 </div>
               </div>
+
+              {/* Category Filter Dropdown + Status Filter Toggle */}
+              <div className="flex items-center gap-1">
+                <div className="relative flex-1 min-w-0">
+                  <select
+                    value={categoryFilter}
+                    onChange={(e) => setCategoryFilter(e.target.value)}
+                    aria-label="Filter by category"
+                    className="w-full px-2 py-1 rounded-lg bg-[#0A0A0F] border border-zinc-800 hover:border-cyan-500/40 text-[11px] font-medium text-zinc-200 focus:outline-none cursor-pointer"
+                  >
+                    <option value="all" className="bg-[#12131C]">
+                      All Types ({semesterSessions.length})
+                    </option>
+                    {SESSION_CATEGORY_OPTIONS.map((opt) => {
+                      const cnt = categoryCounts[opt.value] || 0;
+                      return (
+                        <option key={opt.value} value={opt.value} className="bg-[#12131C]">
+                          {opt.icon} {opt.label} ({cnt})
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+
+                <div className="inline-flex p-0.5 rounded-lg bg-[#0A0A0F] border border-zinc-800 text-[10px] shrink-0">
+                  {(
+                    [
+                      ['all', 'All', 'Show all'],
+                      ['incomplete', '🔴', 'Incomplete only'],
+                      ['complete', '🟢', 'Complete only'],
+                    ] as const
+                  ).map(([val, lbl, tip]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setStatusFilter(val)}
+                      title={tip}
+                      className={`px-1.5 py-0.5 rounded font-semibold cursor-pointer ${
+                        statusFilter === val
+                          ? 'bg-zinc-800 text-white'
+                          : 'text-zinc-500 hover:text-zinc-200'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Custom Multi-Tag Filter Bar */}
+              {(allTagsWithCounts.length > 0 || hasActiveFilters) && (
+                <div className="space-y-1.5 pt-0.5">
+                  {allTagsWithCounts.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1 max-h-20 overflow-y-auto">
+                      <Tag className="h-3 w-3 text-amber-400 shrink-0" />
+                      {allTagsWithCounts.map(({ label, count }) => {
+                        const isPicked = selectedTagFilters.some(
+                          (t) => t.toLowerCase() === label.toLowerCase()
+                        );
+                        return (
+                          <button
+                            key={label}
+                            type="button"
+                            onClick={() => toggleTagFilterChip(label)}
+                            className={`px-1.5 py-0.5 rounded-full text-[9px] font-semibold border transition cursor-pointer ${
+                              isPicked
+                                ? 'bg-amber-500/25 border-amber-400/60 text-amber-100'
+                                : 'bg-[#0A0A0F] border-zinc-800 text-zinc-400 hover:text-amber-200 hover:border-amber-500/35'
+                            }`}
+                            title={isPicked ? `Remove #${label} filter` : `Filter by #${label}`}
+                          >
+                            #{label} <span className="opacity-70">{count}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {hasActiveFilters && (
+                    <div className="flex items-center justify-between gap-1 text-[10px] px-1">
+                      <span className="text-cyan-300 font-semibold flex items-center gap-1">
+                        <Filter className="h-2.5 w-2.5" />
+                        {filteredSemesterSessions.length} match{filteredSemesterSessions.length === 1 ? '' : 'es'}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {selectedTagFilters.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => setTagMatchMode((m) => (m === 'any' ? 'all' : 'any'))}
+                            className="px-1.5 py-0.2 rounded bg-zinc-900 border border-zinc-700 text-[9px] text-zinc-300 hover:text-white cursor-pointer"
+                            title="Switch between matching ANY selected tag vs ALL selected tags"
+                          >
+                            {tagMatchMode === 'any' ? 'ANY' : 'ALL'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setFlatFilteredView((v) => !v)}
+                          className="px-1.5 py-0.2 rounded bg-zinc-900 border border-zinc-700 text-[9px] text-zinc-300 hover:text-white cursor-pointer"
+                          title="Toggle between Flat combined list and Block/Week tree"
+                        >
+                          {flatFilteredView ? 'Tree' : 'Flat List'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCategoryFilter('all');
+                            setStatusFilter('all');
+                            setSelectedTagFilters([]);
+                            setFlatFilteredView(false);
+                          }}
+                          className="px-1.5 py-0.2 rounded bg-rose-500/15 border border-rose-500/35 text-[9px] text-rose-200 hover:bg-rose-500/25 cursor-pointer"
+                        >
+                          Reset
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
               {loadingSessions ? (
                 <div className="py-10 text-center text-xs text-zinc-500">Loading curriculum...</div>
+              ) : filteredSemesterSessions.length === 0 ? (
+                <div className="py-10 px-3 text-center text-xs text-zinc-500 space-y-2">
+                  <p>No lectures or assignments match the active filter.</p>
+                  {hasActiveFilters && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCategoryFilter('all');
+                        setStatusFilter('all');
+                        setSelectedTagFilters([]);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-700 text-cyan-300 hover:text-white cursor-pointer"
+                    >
+                      Clear Filters
+                    </button>
+                  )}
+                </div>
+              ) : hasActiveFilters && flatFilteredView ? (
+                /* Flat Combined Filtered View — see all matching category/tag items together at once! */
+                <div className="space-y-1">
+                  {filteredSemesterSessions.map((sess) => {
+                    const isSelected = selectedSession?.id === sess.id;
+                    const isDone = Boolean(sess.status_flags?.completed);
+                    const catMeta = getSessionCategoryMeta(sess.category);
+                    const sessTags = sess.tags || [];
+                    return (
+                      <div
+                        key={sess.id}
+                        className={`group flex flex-col gap-1 px-2 py-1.5 rounded-lg text-[11px] transition cursor-pointer border ${
+                          isSelected
+                            ? isDone
+                              ? 'bg-emerald-500/22 border-emerald-400/70 text-white font-semibold shadow-sm'
+                              : 'bg-rose-500/20 border-rose-400/70 text-white font-semibold shadow-sm'
+                            : isDone
+                            ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-100/95 hover:bg-emerald-500/18'
+                            : 'bg-rose-500/8 border-rose-500/25 text-rose-100/90 hover:bg-rose-500/16'
+                        }`}
+                        onClick={() => void selectSession(sess)}
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleToggleCompleted(sess);
+                            }}
+                            className={`h-4 w-4 rounded-full flex items-center justify-center text-[9px] shrink-0 border transition cursor-pointer ${
+                              isDone
+                                ? 'bg-emerald-500/30 border-emerald-400 text-emerald-200 hover:bg-emerald-500/50'
+                                : 'bg-rose-500/25 border-rose-400 text-rose-200 hover:bg-emerald-500/35'
+                            }`}
+                            title={
+                              isDone
+                                ? 'Complete (Green) — click to mark Incomplete'
+                                : 'Incomplete / In Progress (Red) — click to mark Complete & check off Google Task'
+                            }
+                          >
+                            {isDone ? '✓' : '•'}
+                          </button>
+                          <span className={`text-[9px] font-bold px-1 py-0.2 rounded border shrink-0 leading-tight ${catMeta.badgeClass}`}>
+                            {catMeta.icon} {catMeta.shortLabel}
+                          </span>
+                          <span className="truncate flex-1" title={sess.title}>
+                            {sess.title}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1 pl-5 text-[9px] text-zinc-400">
+                          <span>{sess.block_short_code || ''} · Wk {sess.week_number || 1}</span>
+                          {sessTags.slice(0, 3).map((t) => (
+                            <span
+                              key={t}
+                              className="px-1 py-0 rounded bg-amber-500/15 border border-amber-500/30 text-amber-200"
+                            >
+                              #{t}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               ) : (
                 oneNoteTree.map((blk) => {
-                  const isBlkCollapsed = Boolean(collapsedBlocks[blk.code]);
+                  const isBlkCollapsed = !hasActiveFilters && Boolean(collapsedBlocks[blk.code]);
                   return (
                     <div key={blk.code} className="rounded-xl bg-[#0B0C12] border border-zinc-800/70 overflow-hidden">
                       <button
@@ -1930,7 +2390,7 @@ export default function NotebookWorkspaceTab({
                         <div className="p-1.5 space-y-1">
                           {blk.weeksList.map((wk) => {
                             const wkKey = `${blk.code}|W${wk.weekNumber}`;
-                            const isWkCollapsed = Boolean(collapsedWeeks[wkKey]);
+                            const isWkCollapsed = !hasActiveFilters && Boolean(collapsedWeeks[wkKey]);
                             return (
                               <div key={wkKey}>
                                 <div className="w-full px-2 py-1 rounded-lg hover:bg-zinc-900 flex items-center justify-between gap-1 text-[11px] font-semibold text-zinc-300">
@@ -1976,10 +2436,11 @@ export default function NotebookWorkspaceTab({
                                       const isSelected = selectedSession?.id === sess.id;
                                       const isDone = Boolean(sess.status_flags?.completed);
                                       const catMeta = getSessionCategoryMeta(sess.category);
+                                      const sessTags = sess.tags || [];
                                       return (
                                         <div
                                           key={sess.id}
-                                          className={`group flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[11px] transition cursor-pointer border ${
+                                          className={`group flex flex-col gap-1 px-2 py-1.5 rounded-lg text-[11px] transition cursor-pointer border ${
                                             isSelected
                                               ? isDone
                                                 ? 'bg-emerald-500/22 border-emerald-400/70 text-white font-semibold shadow-sm'
@@ -1990,38 +2451,57 @@ export default function NotebookWorkspaceTab({
                                           }`}
                                           onClick={() => void selectSession(sess)}
                                         >
-                                          <button
-                                            type="button"
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              void handleToggleCompleted(sess);
-                                            }}
-                                            className={`h-4 w-4 rounded-full flex items-center justify-center text-[9px] shrink-0 border transition cursor-pointer ${
-                                              isDone
-                                                ? 'bg-emerald-500/30 border-emerald-400 text-emerald-200 hover:bg-emerald-500/50'
-                                                : 'bg-rose-500/25 border-rose-400 text-rose-200 hover:bg-emerald-500/35'
-                                            }`}
-                                            title={
-                                              isDone
-                                                ? 'Complete (Green) — click to mark Incomplete'
-                                                : 'Incomplete / In Progress (Red) — click to mark Complete'
-                                            }
-                                          >
-                                            {isDone ? '✓' : '•'}
-                                          </button>
-                                          <span
-                                            className={`text-[9px] font-bold px-1 py-0.2 rounded border shrink-0 leading-tight ${catMeta.badgeClass}`}
-                                            title={catMeta.label}
-                                          >
-                                            {catMeta.icon} {catMeta.shortLabel}
-                                          </span>
-                                          <span className="truncate flex-1" title={sess.title}>
-                                            {sess.title}
-                                          </span>
-                                          {(sess.material_count || 0) > 0 && (
-                                            <span className="text-[9px] font-mono text-cyan-300 shrink-0">
-                                              📎{sess.material_count}
+                                          <div className="flex items-center gap-1.5">
+                                            <button
+                                              type="button"
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                void handleToggleCompleted(sess);
+                                              }}
+                                              className={`h-4 w-4 rounded-full flex items-center justify-center text-[9px] shrink-0 border transition cursor-pointer ${
+                                                isDone
+                                                  ? 'bg-emerald-500/30 border-emerald-400 text-emerald-200 hover:bg-emerald-500/50'
+                                                  : 'bg-rose-500/25 border-rose-400 text-rose-200 hover:bg-emerald-500/35'
+                                              }`}
+                                              title={
+                                                isDone
+                                                  ? 'Complete (Green) — click to mark Incomplete'
+                                                  : 'Incomplete / In Progress (Red) — click to mark Complete & check off Google Task'
+                                              }
+                                            >
+                                              {isDone ? '✓' : '•'}
+                                            </button>
+                                            <span
+                                              className={`text-[9px] font-bold px-1 py-0.2 rounded border shrink-0 leading-tight ${catMeta.badgeClass}`}
+                                              title={catMeta.label}
+                                            >
+                                              {catMeta.icon} {catMeta.shortLabel}
                                             </span>
+                                            <span className="truncate flex-1" title={sess.title}>
+                                              {sess.title}
+                                            </span>
+                                            {(sess.material_count || 0) > 0 && (
+                                              <span className="text-[9px] font-mono text-cyan-300 shrink-0">
+                                                📎{sess.material_count}
+                                              </span>
+                                            )}
+                                          </div>
+                                          {sessTags.length > 0 && (
+                                            <div className="flex flex-wrap items-center gap-1 pl-5">
+                                              {sessTags.slice(0, 3).map((t) => (
+                                                <span
+                                                  key={t}
+                                                  className="text-[9px] px-1 py-0 rounded bg-amber-500/15 border border-amber-500/30 text-amber-200 leading-tight"
+                                                >
+                                                  #{t}
+                                                </span>
+                                              ))}
+                                              {sessTags.length > 3 && (
+                                                <span className="text-[9px] text-amber-300/70">
+                                                  +{sessTags.length - 3}
+                                                </span>
+                                              )}
+                                            </div>
                                           )}
                                         </div>
                                       );
@@ -2305,7 +2785,7 @@ export default function NotebookWorkspaceTab({
                     onChange={(e) => setAddBlockCode(e.target.value)}
                     className="w-full px-2.5 py-2 rounded-xl bg-[#0A0A0F] border border-zinc-800 focus:border-cyan-500/50 text-xs text-white focus:outline-none cursor-pointer"
                   >
-                    {oneNoteTree.map((b) => (
+                    {semesterBlockOptions.map((b) => (
                       <option key={b.code} value={b.code} className="bg-[#12131C]">
                         {b.name}
                       </option>
@@ -2324,6 +2804,19 @@ export default function NotebookWorkspaceTab({
                     className="w-full px-3 py-2 rounded-xl bg-[#0A0A0F] border border-zinc-800 focus:border-cyan-500/50 text-xs text-white focus:outline-none"
                   />
                 </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-zinc-300 mb-1">
+                  Custom Tags <span className="text-zinc-500">(optional, comma-separated)</span>
+                </label>
+                <input
+                  type="text"
+                  value={addTagsText}
+                  onChange={(e) => setAddTagsText(e.target.value)}
+                  placeholder="e.g. High-Yield, PT1, ECG"
+                  className="w-full px-3 py-1.5 rounded-xl bg-[#0A0A0F] border border-zinc-800 focus:border-amber-500/50 text-[11px] text-white focus:outline-none"
+                />
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">

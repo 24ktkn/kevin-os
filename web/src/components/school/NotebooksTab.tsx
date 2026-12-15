@@ -23,6 +23,7 @@ import {
   RefreshCw,
   Search,
   Sparkles,
+  Tag,
   Trash2,
   Upload,
   Video,
@@ -119,6 +120,9 @@ export default function NotebooksTab({
   const [semesterView, setSemesterView] = useState<SemesterView>('winter-2027');
   const [blockFilter, setBlockFilter] = useState<string>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'incomplete' | 'complete'>('all');
+  const [selectedTagFilters, setSelectedTagFilters] = useState<string[]>([]);
+  const [tagDraft, setTagDraft] = useState('');
   const [searchQuery, setSearchQuery] = useState(initialSearch);
   const [collapsedWeeks, setCollapsedWeeks] = useState<Record<string, boolean>>({});
 
@@ -495,6 +499,7 @@ export default function NotebooksTab({
       body: JSON.stringify({
         id: selectedSession.id,
         status_flags: { completed: nextVal },
+        syncGoogleTask: true,
       }),
     });
     const data = await res.json();
@@ -505,16 +510,46 @@ export default function NotebooksTab({
       };
       setSelectedSession(updated);
       setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+      const bits: string[] = [];
+      if (data.taskSync?.googleTaskPatched) bits.push('Google Task checked off');
+      if (data.taskSync?.calendarPatched) bits.push('Homepage/Calendar timeblock updated');
+      else if (data.taskSync?.synced) bits.push('Homepage & Scheduler synced');
+      bits.push(nextVal ? 'Green banner syncing to Google Doc' : 'Red banner syncing to Google Doc');
       setStatusMsg(
-        nextVal
-          ? '🟢 Marked Complete (syncing Green heading banner to Master Google Doc)'
-          : '🔴 Marked Incomplete / In Progress (syncing Red heading banner to Master Google Doc)'
+        `${nextVal ? '🟢 Marked Complete' : '🔴 Marked Incomplete / In Progress'} · ${bits.join(' · ')}`
       );
       void fetch('/api/school/gdoc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'sync_session_heading', sessionId: updated.id }),
       }).catch(() => {});
+    }
+  };
+
+  const handleToggleTagOnSelected = async (rawTag: string) => {
+    if (!selectedSession) return;
+    const clean = rawTag.replace(/^#+/, '').replace(/\s+/g, ' ').trim().slice(0, 32);
+    if (!clean) return;
+    const current = selectedSession.tags || [];
+    const exists = current.some((t) => t.toLowerCase() === clean.toLowerCase());
+    const next = exists
+      ? current.filter((t) => t.toLowerCase() !== clean.toLowerCase())
+      : [...current, clean];
+    const res = await fetch('/api/school/sessions', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: selectedSession.id, tags: next }),
+    });
+    const data = await res.json();
+    if (data.success) {
+      const saved: string[] = Array.isArray(data.session?.tags) ? data.session.tags : next;
+      const updated = {
+        ...selectedSession,
+        tags: saved,
+        status_flags: { ...selectedSession.status_flags, custom_tags: saved },
+      };
+      setSelectedSession(updated);
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
     }
   };
 
@@ -817,19 +852,39 @@ export default function NotebooksTab({
     return Array.from(counts.values()).sort((a, b) => a.order - b.order);
   }, [semesterSessions]);
 
-  // Apply block, category, and keyword search filters
+  const allTagsWithCounts = useMemo(() => {
+    const map = new Map<string, { label: string; count: number }>();
+    for (const s of semesterSessions) {
+      for (const t of s.tags || []) {
+        const k = t.toLowerCase();
+        const prev = map.get(k);
+        if (prev) prev.count += 1;
+        else map.set(k, { label: t, count: 1 });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  }, [semesterSessions]);
+
+  // Apply block, category, status, tag, and keyword search filters
   const filteredSessions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return semesterSessions.filter((s) => {
       if (blockFilter !== 'all' && (s.block_short_code || 'Other') !== blockFilter) return false;
       if (categoryFilter !== 'all' && s.category !== categoryFilter) return false;
+      const isDone = Boolean(s.status_flags?.completed);
+      if (statusFilter === 'complete' && !isDone) return false;
+      if (statusFilter === 'incomplete' && isDone) return false;
+      if (selectedTagFilters.length > 0) {
+        const keys = new Set((s.tags || []).map((t) => t.toLowerCase()));
+        if (!selectedTagFilters.some((tf) => keys.has(tf.toLowerCase()))) return false;
+      }
       if (q) {
-        const hay = `${s.title} ${s.session_code} ${s.block_name || ''} ${s.block_short_code || ''} week ${s.week_number || ''} ${s.category}`.toLowerCase();
+        const hay = `${s.title} ${s.session_code} ${s.block_name || ''} ${s.block_short_code || ''} week ${s.week_number || ''} ${s.category} ${(s.tags || []).join(' ')}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [semesterSessions, blockFilter, categoryFilter, searchQuery]);
+  }, [semesterSessions, blockFilter, categoryFilter, statusFilter, selectedTagFilters, searchQuery]);
 
   // Group filtered sessions cleanly by Semester + Week # (sorted chronologically!)
   const weekGroups = useMemo(() => {
@@ -1201,19 +1256,80 @@ export default function NotebooksTab({
           <select
             value={categoryFilter}
             onChange={(e) => setCategoryFilter(e.target.value)}
-            className="bg-[#0A0A0D] border border-zinc-800 rounded-xl px-3 py-2 text-xs text-zinc-200 focus:outline-none focus:border-cyan-500/60"
+            className="bg-[#0A0A0D] border border-zinc-800 rounded-xl px-3 py-2 text-xs text-zinc-200 focus:outline-none focus:border-cyan-500/60 cursor-pointer"
           >
             <option value="all">All Types</option>
-            <option value="module">Online Modules</option>
-            <option value="lecture">Lectures / Classes</option>
-            <option value="dssg">DSSG / Case of the Week</option>
-            <option value="isgl">ISGL</option>
-            <option value="anatomy">Anatomy Labs</option>
-            <option value="clinical_skills">Clinical Skills / TOSCE</option>
-            <option value="practice">Exams / Progress Tests / Quizzes</option>
-            <option value="assignment">Assignments</option>
+            {SESSION_CATEGORY_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.icon} {opt.label}
+              </option>
+            ))}
           </select>
+          <div className="inline-flex p-0.5 rounded-xl bg-[#0A0A0D] border border-zinc-800 text-xs">
+            {(
+              [
+                ['all', 'All'],
+                ['incomplete', '🔴 Incomp'],
+                ['complete', '🟢 Done'],
+              ] as const
+            ).map(([val, lbl]) => (
+              <button
+                key={val}
+                type="button"
+                onClick={() => setStatusFilter(val)}
+                className={`px-2.5 py-1.5 rounded-lg font-semibold transition cursor-pointer ${
+                  statusFilter === val ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
         </div>
+
+        {/* Custom Tag Filter Bar (Lectures & Files) */}
+        {allTagsWithCounts.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300 flex items-center gap-1">
+              <Tag className="h-3 w-3" />
+              Tags:
+            </span>
+            {allTagsWithCounts.map(({ label, count }) => {
+              const active = selectedTagFilters.some(
+                (t) => t.toLowerCase() === label.toLowerCase()
+              );
+              return (
+                <button
+                  key={label}
+                  type="button"
+                  onClick={() =>
+                    setSelectedTagFilters((prev) =>
+                      prev.some((t) => t.toLowerCase() === label.toLowerCase())
+                        ? prev.filter((t) => t.toLowerCase() !== label.toLowerCase())
+                        : [...prev, label]
+                    )
+                  }
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border transition cursor-pointer ${
+                    active
+                      ? 'bg-amber-500/25 border-amber-400/60 text-amber-100'
+                      : 'bg-[#0A0A0D] border-zinc-800 text-zinc-400 hover:text-amber-200 hover:border-amber-500/40'
+                  }`}
+                >
+                  #{label} ({count})
+                </button>
+              );
+            })}
+            {selectedTagFilters.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setSelectedTagFilters([])}
+                className="text-[10px] px-2 py-0.5 rounded-full bg-rose-500/15 border border-rose-500/35 text-rose-200 hover:bg-rose-500/25 cursor-pointer"
+              >
+                Clear Tags
+              </button>
+            )}
+          </div>
+        )}
 
         {needsResyncBanner && (
           <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/35 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -1542,6 +1658,14 @@ export default function NotebooksTab({
                                     {matCount}
                                   </span>
                                 )}
+                                {(sess.tags || []).slice(0, 3).map((t) => (
+                                  <span
+                                    key={t}
+                                    className="text-[9px] px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-200 border border-amber-500/30 font-semibold"
+                                  >
+                                    #{t}
+                                  </span>
+                                ))}
                               </div>
                             </button>
                           );
@@ -1633,6 +1757,44 @@ export default function NotebooksTab({
                     <h2 className="text-base font-semibold text-white leading-snug">
                       {selectedSession.title}
                     </h2>
+                    {/* Inline Custom Tags Editor */}
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      <Tag className="h-3 w-3 text-amber-400 shrink-0" />
+                      {(selectedSession.tags || []).map((t) => (
+                        <span
+                          key={t}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-[10px] font-semibold text-amber-200"
+                        >
+                          <span>#{t}</span>
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleTagOnSelected(t)}
+                            className="text-amber-300/70 hover:text-white cursor-pointer"
+                            title={`Remove #${t}`}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          if (tagDraft.trim()) {
+                            void handleToggleTagOnSelected(tagDraft);
+                            setTagDraft('');
+                          }
+                        }}
+                        className="inline-flex items-center gap-1"
+                      >
+                        <input
+                          type="text"
+                          value={tagDraft}
+                          onChange={(e) => setTagDraft(e.target.value)}
+                          placeholder="+ Add tag (Enter)..."
+                          className="w-32 px-2 py-0.5 rounded-full bg-[#0A0A0D] border border-zinc-800 focus:border-amber-500/50 text-[10px] text-zinc-200 placeholder:text-zinc-500 focus:outline-none"
+                        />
+                      </form>
+                    </div>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">

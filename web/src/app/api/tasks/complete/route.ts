@@ -51,6 +51,7 @@ export async function POST(req: NextRequest) {
       calendar_name,
       completed,
       timeblockOnly,
+      skipSessionMirror,
     }: {
       taskId?: string;
       googleTaskId?: string;
@@ -59,6 +60,7 @@ export async function POST(req: NextRequest) {
       calendar_name?: string;
       completed: boolean;
       timeblockOnly?: boolean;
+      skipSessionMirror?: boolean;
     } = body;
 
     const isCompleted = Boolean(completed);
@@ -376,6 +378,39 @@ export async function POST(req: NextRequest) {
             .from('school_items')
             .update({ is_completed: isCompleted, updated_at: updatedAtIso })
             .in('uid', matchingSchoolUids)
+        );
+      }
+
+      // Also mirror completion onto matching school_sessions (so checking off a module on Homepage turns it Green in Workspace too!)
+      if (!isTimeblockOnly && !skipSessionMirror && cleanedQuery) {
+        dbOps.push(
+          (async () => {
+            try {
+              const { data: sessRows } = await sb
+                .from('school_sessions')
+                .select('id, title, status_flags')
+                .limit(1500);
+              const matchedSessions = (sessRows || []).filter((s) =>
+                titlesMatch(String(s.title || ''), taskTitle)
+              );
+              await Promise.all(
+                matchedSessions.map((ms) =>
+                  sb
+                    .from('school_sessions')
+                    .update({
+                      status_flags: {
+                        ...(ms.status_flags || {}),
+                        completed: isCompleted,
+                      },
+                      updated_at: updatedAtIso,
+                    })
+                    .eq('id', ms.id)
+                )
+              );
+            } catch {
+              // non-fatal mirror
+            }
+          })()
         );
       }
 

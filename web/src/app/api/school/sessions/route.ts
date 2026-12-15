@@ -3,11 +3,31 @@ import { supabase, supabaseAdmin } from '@/lib/supabase';
 import { isMissingSchoolEngineTableError } from '@/lib/gemini-client';
 import { CurriculumSessionCategory, SchoolBlock, SchoolEvent, SchoolSession } from '@/types/school';
 import { GET as fetchElentraGet } from '@/app/api/school/fetch/route';
+import { POST as completeTaskPost } from '@/app/api/tasks/complete/route';
 import {
   SCHULICH_2026_2027_BLOCKS,
   classifySchulichSession,
   extractElentraModuleMinutes,
 } from '@/lib/schulich-curriculum';
+
+function sanitizeCustomTags(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const clean = String(item || '')
+      .replace(/^#+/, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 32);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out.slice(0, 20);
+}
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -146,6 +166,10 @@ export async function GET(req: NextRequest) {
           ? s.week_number
           : placement.semesterWeekNumber;
 
+      const customTags = sanitizeCustomTags(
+        (s.status_flags as { custom_tags?: unknown } | null)?.custom_tags
+      );
+
       return {
         ...s,
         week_number: effectiveWeek,
@@ -157,6 +181,7 @@ export async function GET(req: NextRequest) {
         week_monday: placement.weekMonday,
         week_range_label: placement.weekRangeLabel,
         material_count: materialCounts.get(s.id) || 0,
+        tags: customTags,
       };
     });
 
@@ -186,7 +211,7 @@ export async function GET(req: NextRequest) {
     }
     if (q) {
       filtered = filtered.filter((s) =>
-        `${s.title} ${s.session_code} ${s.lecturer} ${s.category} ${s.block_name || ''} week ${s.week_number || ''}`
+        `${s.title} ${s.session_code} ${s.lecturer} ${s.category} ${s.block_name || ''} week ${s.week_number || ''} ${(s.tags || []).join(' ')}`
           .toLowerCase()
           .includes(q)
       );
@@ -237,7 +262,8 @@ export async function POST(req: NextRequest) {
         objectives?: string[];
         mcc_presentations?: string[];
         anki_deck_name?: string;
-        status_flags?: Record<string, boolean>;
+        status_flags?: Record<string, unknown>;
+        tags?: string[];
       };
     };
 
@@ -396,6 +422,15 @@ export async function POST(req: NextRequest) {
     const placement = classifySchulichSession(s.session_date, s.title);
     const modMins = extractElentraModuleMinutes(s.title);
 
+    const cleanTags = s.tags !== undefined ? sanitizeCustomTags(s.tags) : undefined;
+    const mergedStatusFlags =
+      s.status_flags || cleanTags !== undefined
+        ? {
+            ...(s.status_flags || {}),
+            ...(cleanTags !== undefined ? { custom_tags: cleanTags } : {}),
+          }
+        : undefined;
+
     const payload = {
       ...(s.id ? { id: s.id } : {}),
       block_id: s.block_id ?? body.block_id ?? null,
@@ -413,7 +448,7 @@ export async function POST(req: NextRequest) {
       objectives: s.objectives || [],
       mcc_presentations: s.mcc_presentations || [],
       anki_deck_name: s.anki_deck_name || '',
-      ...(s.status_flags ? { status_flags: s.status_flags } : {}),
+      ...(mergedStatusFlags ? { status_flags: mergedStatusFlags } : {}),
       updated_at: new Date().toISOString(),
     };
 
@@ -429,7 +464,13 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: error.message }, { status: 500 });
     }
 
-    return NextResponse.json({ success: true, session: data });
+    return NextResponse.json({
+      success: true,
+      session: {
+        ...data,
+        tags: sanitizeCustomTags((data?.status_flags as { custom_tags?: unknown } | null)?.custom_tags),
+      },
+    });
   } catch (err: unknown) {
     return NextResponse.json(
       { success: false, error: err instanceof Error ? err.message : 'Failed to save session' },
@@ -452,7 +493,9 @@ export async function PATCH(req: NextRequest) {
       block_id?: string | null;
       week_number?: number | null;
       session_date?: string | null;
-      status_flags?: Record<string, boolean>;
+      status_flags?: Record<string, unknown>;
+      tags?: string[];
+      syncGoogleTask?: boolean;
       panopto_url?: string;
       panopto_delivery_id?: string;
       elentra_url?: string;
@@ -467,17 +510,20 @@ export async function PATCH(req: NextRequest) {
 
     const { data: existing } = await sb
       .from('school_sessions')
-      .select('status_flags')
+      .select('status_flags, title, elentra_uid, category')
       .eq('id', body.id)
       .maybeSingle();
 
     const patch: Record<string, unknown> = {
       updated_at: new Date().toISOString(),
     };
-    if (body.status_flags) {
+    if (body.status_flags || body.tags !== undefined) {
+      const nextTags =
+        body.tags !== undefined ? sanitizeCustomTags(body.tags) : undefined;
       patch.status_flags = {
         ...(existing?.status_flags || {}),
-        ...body.status_flags,
+        ...(body.status_flags || {}),
+        ...(nextTags !== undefined ? { custom_tags: nextTags } : {}),
       };
     }
     if (body.title !== undefined && body.title.trim()) patch.title = body.title.trim();
@@ -503,7 +549,81 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ success: false, error: error.message }, { status: 500 });
     }
 
-    return NextResponse.json({ success: true, session: data });
+    // Auto-complete linked Google Task + Google Calendar [Task] timeblock + Kevin-OS Homepage tasks + school_items!
+    let taskSync: {
+      synced: boolean;
+      googleTaskPatched: boolean;
+      calendarPatched: boolean;
+    } | null = null;
+
+    if (
+      body.syncGoogleTask !== false &&
+      body.status_flags &&
+      typeof body.status_flags.completed === 'boolean' &&
+      data?.title
+    ) {
+      const isDone = Boolean(body.status_flags.completed);
+      try {
+        // 1. Update school_items directly by elentra_uid (preserving existing scheduled_date/time!)
+        if (data.elentra_uid) {
+          const { data: existingItem } = await sb
+            .from('school_items')
+            .select('uid')
+            .eq('uid', data.elentra_uid)
+            .maybeSingle();
+          if (existingItem?.uid) {
+            await sb
+              .from('school_items')
+              .update({ is_completed: isDone, updated_at: new Date().toISOString() })
+              .eq('uid', data.elentra_uid);
+          } else {
+            await sb.from('school_items').insert({
+              uid: data.elentra_uid,
+              title: data.title,
+              category:
+                data.category === 'module'
+                  ? 'module'
+                  : data.category === 'assignment' || data.category === 'dssg' || data.category === 'isgl'
+                  ? 'assignment'
+                  : 'class',
+              is_completed: isDone,
+              is_scheduled: false,
+              updated_at: new Date().toISOString(),
+            });
+          }
+        }
+
+        // 2. Invoke /api/tasks/complete to check off the Google Task, Google Calendar [Task] timeblock, & Kevin-OS Homepage tasks!
+        const completeReq = new NextRequest('http://localhost:3000/api/tasks/complete', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            title: data.title,
+            calendar_name: 'School',
+            completed: isDone,
+            skipSessionMirror: true,
+          }),
+        });
+        const tcRes = await completeTaskPost(completeReq);
+        const tcJson = await tcRes.json().catch(() => null);
+        taskSync = {
+          synced: Boolean(tcRes.ok && tcJson?.success),
+          googleTaskPatched: Boolean(tcJson?.patched),
+          calendarPatched: Boolean(tcJson?.calendarPatched),
+        };
+      } catch {
+        taskSync = { synced: false, googleTaskPatched: false, calendarPatched: false };
+      }
+    }
+
+    return NextResponse.json({
+      success: true,
+      session: {
+        ...data,
+        tags: sanitizeCustomTags((data?.status_flags as { custom_tags?: unknown } | null)?.custom_tags),
+      },
+      taskSync,
+    });
   } catch (err: unknown) {
     return NextResponse.json(
       { success: false, error: err instanceof Error ? err.message : 'Failed to update session' },

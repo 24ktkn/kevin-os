@@ -115,6 +115,7 @@ export interface SessionStatusFlags {
   anki_audited: boolean;
   oc_ready: boolean;
   completed: boolean;
+  custom_tags?: string[];
 }
 
 export interface SchoolSession {
@@ -147,6 +148,7 @@ export interface SchoolSession {
   week_monday?: string;
   week_range_label?: string;
   material_count?: number;
+  tags?: string[];
 }
 
 export interface SlideAsset {
