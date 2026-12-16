@@ -31,7 +31,7 @@ import {
   toggleGroceryItem,
 } from '@/lib/kevin-os-tools';
 import { loadStudyTimerData } from '@/lib/study-timer-store';
-import { addDaysToDateStr, getTodayDateStr } from '@/lib/date-utils';
+import { addDaysToDateStr, getTodayDateStr, titlesMatch } from '@/lib/date-utils';
 import { CalendarName } from '@/types/task';
 import { KnowledgeSearchHit } from '@/types/school';
 
@@ -40,11 +40,29 @@ export const maxDuration = 60;
 
 export type AssistantMode = 'os' | 'vault';
 
+export interface UndoPayload {
+  kind:
+    | 'delete_scheduled_item'
+    | 'restore_task_completion'
+    | 'restore_rescheduled_task'
+    | 'restore_deleted_task'
+    | 'restore_habit'
+    | 'restore_journal'
+    | 'restore_grocery'
+    | 'delete_portfolio_entry'
+    | 'delete_email_action'
+    | 'delete_anki_proposal'
+    | 'delete_week_modules';
+  data: Record<string, unknown>;
+}
+
 interface ExecutedActionRecord {
+  id: string;
   tool: string;
   summary: string;
   ok: boolean;
   detail?: string;
+  undoToken?: UndoPayload;
 }
 
 interface UnifiedCitation {
@@ -56,6 +74,11 @@ interface UnifiedCitation {
   imageUrl?: string;
   panoptoUrl?: string;
   sessionId?: string | null;
+}
+
+interface ImageAttachmentInput {
+  base64: string;
+  mimeType: string;
 }
 
 const STOP_WORDS = new Set([
@@ -108,11 +131,223 @@ function extractRelevantExcerpt(text: string, terms: string[], maxLen = 1600): s
   return `${prefix}${trimmed.slice(start, end)}${suffix}`;
 }
 
+function buildMultimodalInput(
+  textPrompt: string,
+  image?: ImageAttachmentInput | null
+): string | Array<Record<string, unknown>> {
+  if (!image || !image.base64) return textPrompt;
+  const cleanB64 = image.base64.replace(/^data:[^;]+;base64,/, '').trim();
+  if (!cleanB64) return textPrompt;
+  return [
+    { type: 'text', text: textPrompt },
+    {
+      type: 'image',
+      data: cleanB64,
+      mime_type: image.mimeType || 'image/jpeg',
+    },
+  ];
+}
+
+async function executeUndoPayload(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  sb: any,
+  undo: UndoPayload
+): Promise<{ ok: boolean; message: string }> {
+  const d = undo.data || {};
+  try {
+    switch (undo.kind) {
+      case 'delete_scheduled_item': {
+        const res = await deleteTask({
+          title: d.title ? String(d.title) : undefined,
+          calendarEventId: d.calendarEventId ? String(d.calendarEventId) : undefined,
+          googleTaskId: d.taskId ? String(d.taskId) : undefined,
+          calendarName: d.calendarName as CalendarName | undefined,
+        });
+        return {
+          ok: Boolean(res?.success !== false),
+          message: `Undid scheduling "${String(d.title || 'item')}" (removed from Calendar, Google Tasks & Kevin-OS).`,
+        };
+      }
+
+      case 'restore_task_completion': {
+        const prevCompleted = Boolean(d.previousCompleted);
+        const res = await completeTask({
+          title: String(d.title || ''),
+          completed: prevCompleted,
+          calendarName: d.calendarName as CalendarName | undefined,
+        });
+        return {
+          ok: Boolean(res?.success !== false),
+          message: `Restored "${String(d.title || 'task')}" to ${prevCompleted ? 'completed' : 'incomplete'}.`,
+        };
+      }
+
+      case 'restore_rescheduled_task': {
+        const res = await rescheduleTask({
+          taskId: d.taskId ? String(d.taskId) : undefined,
+          calendarEventId: d.calendarEventId ? String(d.calendarEventId) : undefined,
+          googleTaskId: d.googleTaskId ? String(d.googleTaskId) : undefined,
+          title: String(d.title || ''),
+          newDate: String(d.previousDate || getTodayDateStr()),
+          newTime: d.previousTime ? String(d.previousTime) : undefined,
+          durationMins: d.previousDurationMins ? Number(d.previousDurationMins) : undefined,
+          autoFindEmptySlot: false,
+          calendarName: d.calendarName as CalendarName | undefined,
+        });
+        return {
+          ok: Boolean(res?.success !== false),
+          message: `Moved "${String(d.title || 'task')}" back to ${String(d.previousDate || '')}${
+            d.previousTime ? ` at ${String(d.previousTime)}` : ''
+          }.`,
+        };
+      }
+
+      case 'restore_deleted_task': {
+        const res = await scheduleItem({
+          title: String(d.title || 'Restored Task'),
+          date: d.date ? String(d.date) : getTodayDateStr(),
+          time: d.time ? String(d.time) : undefined,
+          durationMins: d.durationMins ? Number(d.durationMins) : 60,
+          calendar: (d.calendarName as CalendarName) || 'School',
+          autoFindEmptySlot: false,
+          isStandaloneEvent: Boolean(d.isStandaloneEvent),
+          skipCalendar: Boolean(d.skipCalendar),
+          description: d.notes ? String(d.notes) : '',
+          location: d.location ? String(d.location) : '',
+        });
+        return {
+          ok: Boolean(res?.success !== false),
+          message: `Restored deleted item "${String(d.title || 'item')}" back onto your schedule.`,
+        };
+      }
+
+      case 'restore_habit': {
+        const habit = String(d.habit || '') as 'Wake Up On Time' | 'Gym Workout' | 'Journaling' | 'Anki';
+        const prevCompleted = Boolean(d.previousCompleted);
+        const res = await logHabit({
+          habit,
+          completed: prevCompleted,
+          date: d.date ? String(d.date) : undefined,
+        });
+        return {
+          ok: Boolean(res?.success !== false),
+          message: `Reverted habit "${habit}" (${String(d.date || 'today')}) to ${
+            prevCompleted ? 'completed' : 'not completed'
+          }.`,
+        };
+      }
+
+      case 'restore_journal': {
+        const date = d.date ? String(d.date) : undefined;
+        const prevEntry = typeof d.previousEntry === 'string' ? d.previousEntry : '';
+        const res = await saveJournalEntry({
+          date,
+          entry: prevEntry,
+          mode: 'replace',
+        });
+        return {
+          ok: Boolean(res?.success !== false),
+          message: `Restored previous journal text for ${date || 'today'}.`,
+        };
+      }
+
+      case 'restore_grocery': {
+        const prevChecked = Boolean(d.previousChecked);
+        const res = await toggleGroceryItem({
+          itemName: String(d.itemName || ''),
+          isChecked: prevChecked,
+        });
+        return {
+          ok: Boolean(res?.success !== false),
+          message: `Reverted "${String(d.itemName || 'item')}" to ${prevChecked ? 'checked' : 'unchecked'}.`,
+        };
+      }
+
+      case 'delete_portfolio_entry': {
+        const entryId = String(d.entryId || '');
+        if (!sb || !entryId) return { ok: false, message: 'Missing portfolio entry ID.' };
+        const { error } = await sb.from('portfolio_entries').delete().eq('id', entryId);
+        if (error) return { ok: false, message: error.message };
+        return {
+          ok: true,
+          message: `Removed portfolio entry "${String(d.title || 'entry')}".`,
+        };
+      }
+
+      case 'delete_email_action': {
+        const actionId = String(d.actionId || '');
+        if (!sb || !actionId) return { ok: false, message: 'Missing email draft action ID.' };
+        const { error } = await sb.from('email_actions').delete().eq('id', actionId);
+        if (error) return { ok: false, message: error.message };
+        return {
+          ok: true,
+          message: `Removed staged email draft "${String(d.subject || 'draft')}".`,
+        };
+      }
+
+      case 'delete_anki_proposal': {
+        const proposalId = String(d.proposalId || '');
+        if (!sb || !proposalId) return { ok: false, message: 'Missing Anki proposal ID.' };
+        const { error } = await sb.from('anki_staged_proposals').delete().eq('id', proposalId);
+        if (error) return { ok: false, message: error.message };
+        return {
+          ok: true,
+          message: `Removed staged Anki card from Approval Inbox.`,
+        };
+      }
+
+      case 'delete_week_modules': {
+        const slots = Array.isArray(d.slots)
+          ? (d.slots as Array<{
+              uid?: string;
+              title?: string;
+              calendarEventId?: string | null;
+              googleTaskId?: string | null;
+            }>)
+          : [];
+        for (const s of slots) {
+          await deleteTask({
+            title: s.title,
+            calendarEventId: s.calendarEventId || undefined,
+            googleTaskId: s.googleTaskId || undefined,
+            calendarName: 'School',
+          }).catch(() => {});
+          if (sb && s.uid) {
+            await sb
+              .from('school_items')
+              .update({
+                is_scheduled: false,
+                scheduled_date: null,
+                scheduled_time: null,
+                updated_at: new Date().toISOString(),
+              })
+              .eq('uid', s.uid)
+              .catch(() => {});
+          }
+        }
+        return {
+          ok: true,
+          message: `Undid ${slots.length} auto-scheduled online module timeblock(s).`,
+        };
+      }
+
+      default:
+        return { ok: false, message: 'Unsupported undo action.' };
+    }
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : 'Undo failed.',
+    };
+  }
+}
+
 async function retrieveStrictSchoolSources(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   sb: any,
   query: string,
-  historyText: string
+  historyText: string,
+  image?: ImageAttachmentInput | null
 ): Promise<{
   excerpts: Array<{
     tag: string;
@@ -127,18 +362,41 @@ async function retrieveStrictSchoolSources(
 }> {
   if (!sb) return { excerpts: [], citations: [], searchedCatalogCount: 0 };
 
-  const combinedQuery = historyText ? `${query} ${historyText.slice(-300)}` : query;
-  const terms = extractSearchTerms(query);
+  // If Kevin attached a photo of a slide/question in Vault-Only mode, extract searchable medical terms first
+  let effectiveQuery = query;
+  if (image?.base64) {
+    try {
+      const ocrRes = await runGeminiInteraction({
+        tier: 'in_app',
+        input: buildMultimodalInput(
+          'Transcribe the key medical terms, titles, and question text visible in this image in 1-2 short plain-text lines for keyword search. Do not answer the question.',
+          image
+        ),
+        temperature: 0.05,
+      });
+      if (ocrRes.text) {
+        effectiveQuery = `${query} ${ocrRes.text}`.trim();
+      }
+    } catch {
+      // fall back to text query
+    }
+  }
+
+  const combinedQuery = historyText ? `${effectiveQuery} ${historyText.slice(-300)}` : effectiveQuery;
+  const terms = extractSearchTerms(effectiveQuery);
   const broadTerms = terms.length > 0 ? terms : extractSearchTerms(combinedQuery);
 
   const [chunkHits, notebooksRes, materialsRes, weakSpotsRes] = await Promise.all([
-    // 1. Hybrid vector + keyword search on Clerkship Knowledge Vault chunks
     (async (): Promise<KnowledgeSearchHit[]> => {
       try {
-        const emb = await embedMultimodalContent({ text: combinedQuery }).catch(() => null);
+        const emb = await embedMultimodalContent({
+          text: combinedQuery,
+          imageBase64: image?.base64,
+          imageMimeType: image?.mimeType,
+        }).catch(() => null);
         if (emb) {
           const rpc = await sb.rpc('search_school_knowledge', {
-            query_text: query,
+            query_text: effectiveQuery.slice(0, 300),
             query_embedding: emb,
             match_count: 14,
             only_completed: false,
@@ -148,7 +406,6 @@ async function retrieveStrictSchoolSources(
             return rpc.data as KnowledgeSearchHit[];
           }
         }
-        // Multi-term keyword fallback across chunks
         if (broadTerms.length > 0) {
           const orClauses = broadTerms
             .slice(0, 4)
@@ -174,7 +431,6 @@ async function retrieveStrictSchoolSources(
       }
     })(),
 
-    // 2. Direct scan of Master Google Doc / synced notebooks + RED discussed-in-class highlights
     sb
       .from('school_notebooks')
       .select('id, session_id, title, user_notes_markdown, ai_generated_json, is_completed')
@@ -182,7 +438,6 @@ async function retrieveStrictSchoolSources(
       .then((r: { data: unknown[] | null }) => r.data || [])
       .catch(() => []),
 
-    // 3. Direct scan of uploaded Schulich materials (slides, PDFs, Word docs, transcripts, Nicole's Notes, etc.)
     sb
       .from('school_materials')
       .select('id, session_id, file_name, file_type, category, page_count, extracted_text')
@@ -190,7 +445,6 @@ async function retrieveStrictSchoolSources(
       .then((r: { data: unknown[] | null }) => r.data || [])
       .catch(() => []),
 
-    // 4. Kevin's saved Weak Spots & Errata
     getWeakSpotsAndErrata().catch(() => null),
   ]);
 
@@ -212,7 +466,6 @@ async function retrieveStrictSchoolSources(
     citations.push(c);
   };
 
-  // A. Add top Vault chunk hits (filter out very weak noise if semantic score is tiny and no keywords match)
   const filteredChunks = chunkHits.filter((h) => {
     const combined = Number(h.combined_score || 0);
     const kwScore = scoreTextMatch(String(h.content || ''), String(h.title || ''), broadTerms);
@@ -244,7 +497,6 @@ async function retrieveStrictSchoolSources(
     });
   }
 
-  // B. Rank Master Google Doc / Notebooks (including RED discussed-in-class highlights!)
   const rankedNotebooks = (
     notebooksRes as Array<{
       id: string;
@@ -263,7 +515,6 @@ async function retrieveStrictSchoolSources(
         .filter(Boolean)
         .join('\n');
       const score = scoreTextMatch(fullText, String(nb.title || ''), broadTerms);
-      // Extra boost if a RED highlight directly matches query terms!
       const redBonus = reds.length > 0 ? scoreTextMatch(reds.join(' '), '', broadTerms) * 2 : 0;
       return { nb, md, reds, score: score + redBonus };
     })
@@ -294,7 +545,6 @@ async function retrieveStrictSchoolSources(
     });
   }
 
-  // C. Rank direct uploaded materials (PDFs, PPTX, DOCX, Nicole's Notes, transcripts)
   const rankedMaterials = (
     materialsRes as Array<{
       id: string;
@@ -332,7 +582,6 @@ async function retrieveStrictSchoolSources(
     });
   }
 
-  // D. Check matching weak spots / errata
   if (weakSpotsRes && Array.isArray(weakSpotsRes.weakSpots)) {
     const matchedWeak = (
       weakSpotsRes.weakSpots as Array<{ id?: string; concept?: string; notes?: string; block?: string }>
@@ -360,7 +609,12 @@ async function retrieveStrictSchoolSources(
   };
 }
 
-function mightWantOsAction(message: string): boolean {
+function mightWantOsAction(message: string, hasImage: boolean): boolean {
+  if (hasImage) {
+    return /\b(schedule|book|add|create|put|set up|remind|task|due|assignment|deadline|calendar|log|grocery|anki|card|flashcard|journal|portfolio|email|draft)\b/i.test(
+      message
+    );
+  }
   return /\b(schedule|book|add|create|put|set up|remind|complete|check off|mark\b.*\b(done|complete|finished|incomplete)|finish|uncheck|reschedule|move|push|shift|log\b|record|journal|diary|grocery|groceries|costco|draft\b|reply|portfolio|carms|anki\b.*\b(card|flashcard|stage|make|create|add)|stage\b|auto-?schedule|delete\b|remove\b|sync\b.*(gdoc|google doc|vault))\b/i.test(
     message
   );
@@ -383,19 +637,70 @@ interface PlannedOsAction {
   params: Record<string, unknown>;
 }
 
+async function snapshotMatchingTaskRow(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  sb: any,
+  title: string
+): Promise<{
+  id: string;
+  title: string;
+  type: string;
+  due_date: string;
+  due_time: string;
+  duration_mins: number;
+  calendar_name: string;
+  calendar_event_id: string | null;
+  google_task_id: string | null;
+  notes: string;
+  location: string;
+  is_completed: boolean;
+} | null> {
+  if (!sb || !title) return null;
+  try {
+    const { data } = await sb
+      .from('tasks')
+      .select(
+        'id, title, type, due_date, due_time, duration_mins, calendar_name, calendar_event_id, google_task_id, notes, location, is_completed'
+      )
+      .order('updated_at', { ascending: false })
+      .limit(300);
+    const rows = (data || []) as Array<{
+      id: string;
+      title: string;
+      type: string;
+      due_date: string;
+      due_time: string;
+      duration_mins: number;
+      calendar_name: string;
+      calendar_event_id: string | null;
+      google_task_id: string | null;
+      notes: string;
+      location: string;
+      is_completed: boolean;
+    }>;
+    return rows.find((r) => r.title && titlesMatch(r.title, title)) || null;
+  } catch {
+    return null;
+  }
+}
+
 async function planAndExecuteOsActions(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   sb: any,
   message: string,
   todayStr: string,
   historyStr: string,
-  quickContextSummary: string
+  quickContextSummary: string,
+  image?: ImageAttachmentInput | null
 ): Promise<ExecutedActionRecord[]> {
-  if (!mightWantOsAction(message)) return [];
+  if (!mightWantOsAction(message, Boolean(image?.base64))) return [];
 
-  const plannerPrompt = `You are the Action Planner for Kevin-OS. Decide if Kevin's latest message is explicitly asking you to PERFORM an action/write inside Kevin-OS (as opposed to only asking a question or requesting analysis/advice).
+  const plannerPrompt = `You are the Action Planner for Kevin-OS. Decide if Kevin's latest message${
+    image?.base64 ? ' (and attached image)' : ''
+  } is explicitly asking you to PERFORM an action/write inside Kevin-OS (as opposed to only asking a question or requesting analysis/advice).
 Today's date: ${todayStr} (America/New_York).
 Protected sleep rule: NEVER schedule anything between 11:00 PM (23:00) and 7:00 AM (07:00).
+If an image of an assignment, syllabus, or schedule is attached, read the exact title, due date, duration/effort, and details from the image!
 
 AVAILABLE ACTIONS (return JSON: { "actions": [ ... ] }; return { "actions": [] } if Kevin is only asking a question or chatting):
 1. "schedule_item": { "title": string, "date": "YYYY-MM-DD", "time": "h:mm AM/PM" (optional — omit to auto-pick open slot), "durationMins": number (default 60), "calendar": "School"|"Kevin Nguyen"|"Family"|"Volunteering", "autoFindEmptySlot": boolean, "isStandaloneEvent": boolean, "description": string }
@@ -422,7 +727,7 @@ Respond ONLY with valid JSON: { "actions": PlannedAction[] }`;
   try {
     const planRes = await runGeminiInteraction({
       tier: 'in_app',
-      input: plannerPrompt,
+      input: buildMultimodalInput(plannerPrompt, image),
       temperature: 0.05,
       jsonMode: true,
     });
@@ -431,8 +736,10 @@ Respond ONLY with valid JSON: { "actions": PlannedAction[] }`;
     if (planned.length === 0) return [];
 
     const results: ExecutedActionRecord[] = [];
-    for (const act of planned) {
+    for (let i = 0; i < planned.length; i += 1) {
+      const act = planned[i];
       const p = act.params || {};
+      const actId = `act-${Date.now()}-${i}`;
       try {
         if (act.tool === 'schedule_item') {
           const title = String(p.title || '').trim();
@@ -447,30 +754,61 @@ Respond ONLY with valid JSON: { "actions": PlannedAction[] }`;
             isStandaloneEvent: Boolean(p.isStandaloneEvent),
             description: p.description ? String(p.description) : undefined,
           });
+          const ok = Boolean(res?.success !== false);
           results.push({
+            id: actId,
             tool: 'schedule_item',
-            ok: Boolean(res?.success !== false),
+            ok,
             summary: `Scheduled "${title}" on ${res.scheduledDate} at ${res.scheduledTime} (${res.durationMins}m · ${res.calendar})`,
             detail: res.slotReasoning || undefined,
+            ...(ok
+              ? {
+                  undoToken: {
+                    kind: 'delete_scheduled_item',
+                    data: {
+                      title,
+                      calendarEventId: res.calendarEventId || null,
+                      taskId: res.taskId || null,
+                      calendarName: res.calendar,
+                    },
+                  },
+                }
+              : {}),
           });
         } else if (act.tool === 'complete_task') {
           const title = String(p.title || '').trim();
           if (!title) continue;
           const completed = p.completed !== false;
+          const prevSnap = await snapshotMatchingTaskRow(sb, title);
           const res = await completeTask({
             title,
             completed,
             calendarName: p.calendarName as CalendarName | undefined,
           });
+          const ok = Boolean(res?.success !== false);
           results.push({
+            id: actId,
             tool: 'complete_task',
-            ok: Boolean(res?.success !== false),
+            ok,
             summary: `${completed ? 'Completed' : 'Reopened'} "${title}" across Kevin-OS, Google Tasks & Calendar`,
+            ...(ok
+              ? {
+                  undoToken: {
+                    kind: 'restore_task_completion',
+                    data: {
+                      title,
+                      previousCompleted: prevSnap ? prevSnap.is_completed : !completed,
+                      calendarName: p.calendarName || prevSnap?.calendar_name || undefined,
+                    },
+                  },
+                }
+              : {}),
           });
         } else if (act.tool === 'reschedule_task') {
           const title = String(p.title || '').trim();
           const newDate = String(p.newDate || todayStr);
           if (!title) continue;
+          const prevSnap = await snapshotMatchingTaskRow(sb, title);
           const res = await rescheduleTask({
             title,
             newDate,
@@ -479,22 +817,62 @@ Respond ONLY with valid JSON: { "actions": PlannedAction[] }`;
             autoFindEmptySlot: p.autoFindEmptySlot === true || !p.newTime,
             calendarName: p.calendarName as CalendarName | undefined,
           });
+          const ok = Boolean(res?.success !== false);
           results.push({
+            id: actId,
             tool: 'reschedule_task',
-            ok: Boolean(res?.success !== false),
+            ok,
             summary: `Rescheduled "${title}" to ${newDate}${p.newTime ? ` at ${String(p.newTime)}` : ' (open slot)'}`,
+            ...(ok && prevSnap
+              ? {
+                  undoToken: {
+                    kind: 'restore_rescheduled_task',
+                    data: {
+                      taskId: prevSnap.id,
+                      calendarEventId: prevSnap.calendar_event_id,
+                      googleTaskId: prevSnap.google_task_id,
+                      title: prevSnap.title || title,
+                      previousDate: prevSnap.due_date || todayStr,
+                      previousTime: prevSnap.due_time || undefined,
+                      previousDurationMins: prevSnap.duration_mins || 60,
+                      calendarName: prevSnap.calendar_name || p.calendarName || 'School',
+                    },
+                  },
+                }
+              : {}),
           });
         } else if (act.tool === 'delete_task') {
           const title = String(p.title || '').trim();
           if (!title) continue;
+          const prevSnap = await snapshotMatchingTaskRow(sb, title);
           const res = await deleteTask({
             title,
             calendarName: p.calendarName as CalendarName | undefined,
           });
+          const ok = Boolean(res?.success !== false);
           results.push({
+            id: actId,
             tool: 'delete_task',
-            ok: Boolean(res?.success !== false),
+            ok,
             summary: `Removed "${title}" from Kevin-OS, Google Tasks & Calendar`,
+            ...(ok && prevSnap
+              ? {
+                  undoToken: {
+                    kind: 'restore_deleted_task',
+                    data: {
+                      title: prevSnap.title.replace(/^(?:(?:✅|🎓|📚|📝|⏰|☑️)\uFE0F?\s*)*\[Task\]\s*/i, '').trim() || title,
+                      date: prevSnap.due_date || todayStr,
+                      time: prevSnap.due_time || undefined,
+                      durationMins: prevSnap.duration_mins || 60,
+                      calendarName: prevSnap.calendar_name || p.calendarName || 'School',
+                      notes: prevSnap.notes || '',
+                      location: prevSnap.location || '',
+                      isStandaloneEvent: prevSnap.type === 'Event' && !/\[Task\]/i.test(prevSnap.title),
+                      skipCalendar: !prevSnap.calendar_event_id && !prevSnap.due_time,
+                    },
+                  },
+                }
+              : {}),
           });
         } else if (act.tool === 'log_habit') {
           const rawHabit = String(p.habit || '');
@@ -504,40 +882,84 @@ Respond ONLY with valid JSON: { "actions": PlannedAction[] }`;
           );
           if (!matchedHabit) continue;
           const completed = p.completed !== false;
+          const targetDate = p.date ? String(p.date) : todayStr;
           const res = await logHabit({
             habit: matchedHabit,
             completed,
-            date: p.date ? String(p.date) : todayStr,
+            date: targetDate,
           });
+          const ok = Boolean(res?.success !== false);
           results.push({
+            id: actId,
             tool: 'log_habit',
-            ok: Boolean(res?.success !== false),
-            summary: `${completed ? 'Logged' : 'Unchecked'} habit "${matchedHabit}" (${p.date ? String(p.date) : todayStr})`,
+            ok,
+            summary: `${completed ? 'Logged' : 'Unchecked'} habit "${matchedHabit}" (${targetDate})`,
+            ...(ok
+              ? {
+                  undoToken: {
+                    kind: 'restore_habit',
+                    data: {
+                      habit: matchedHabit,
+                      date: targetDate,
+                      previousCompleted: !completed,
+                    },
+                  },
+                }
+              : {}),
           });
         } else if (act.tool === 'save_journal') {
           const entry = String(p.entry || '').trim();
           if (!entry) continue;
+          const targetDate = p.date ? String(p.date) : todayStr;
+          const existingJournal = await getJournalData({ date: targetDate }).catch(() => null);
+          const previousEntry = typeof existingJournal?.entry === 'string' ? existingJournal.entry : '';
           const res = await saveJournalEntry({
             entry,
-            date: p.date ? String(p.date) : undefined,
+            date: targetDate,
             mode: p.mode === 'replace' ? 'replace' : 'append',
           });
+          const ok = Boolean(res?.success !== false);
           results.push({
+            id: actId,
             tool: 'save_journal',
-            ok: Boolean(res?.success !== false),
-            summary: `Saved journal note (${p.date ? String(p.date) : todayStr})`,
+            ok,
+            summary: `Saved journal note (${targetDate})`,
+            ...(ok
+              ? {
+                  undoToken: {
+                    kind: 'restore_journal',
+                    data: {
+                      date: targetDate,
+                      previousEntry,
+                    },
+                  },
+                }
+              : {}),
           });
         } else if (act.tool === 'toggle_grocery') {
           const itemName = String(p.itemName || '').trim();
           if (!itemName) continue;
           const isChecked = p.isChecked !== false;
           const res = await toggleGroceryItem({ itemName, isChecked });
+          const ok = Boolean(res?.success !== false);
           results.push({
+            id: actId,
             tool: 'toggle_grocery',
-            ok: Boolean(res?.success !== false),
-            summary: res?.success === false
-              ? String(res.error || `Could not find grocery item "${itemName}"`)
+            ok,
+            summary: !ok
+              ? String(res?.error || `Could not find grocery item "${itemName}"`)
               : `${isChecked ? 'Checked off' : 'Unchecked'} "${itemName}" on grocery list`,
+            ...(ok
+              ? {
+                  undoToken: {
+                    kind: 'restore_grocery',
+                    data: {
+                      itemName,
+                      previousChecked: !isChecked,
+                    },
+                  },
+                }
+              : {}),
           });
         } else if (act.tool === 'add_portfolio_entry') {
           const title = String(p.title || '').trim();
@@ -550,71 +972,137 @@ Respond ONLY with valid JSON: { "actions": PlannedAction[] }`;
             hours: p.hours ? Number(p.hours) : undefined,
             description: p.description ? String(p.description) : '',
           });
+          const ok = Boolean(res?.success !== false);
+          const createdId = res?.entry?.id || res?.id || null;
           results.push({
+            id: actId,
             tool: 'add_portfolio_entry',
-            ok: Boolean(res?.success !== false),
+            ok,
             summary: `Added CaRMS portfolio entry "${title}"`,
+            ...(ok && createdId
+              ? {
+                  undoToken: {
+                    kind: 'delete_portfolio_entry',
+                    data: { entryId: createdId, title },
+                  },
+                }
+              : {}),
           });
         } else if (act.tool === 'draft_email') {
           const bodyText = String(p.bodyText || '').trim();
           if (!bodyText) continue;
+          const subject = p.subject ? String(p.subject) : '(No Subject)';
           const res = await draftEmail({
             to: Array.isArray(p.to) ? p.to.map(String) : undefined,
-            subject: p.subject ? String(p.subject) : '(No Subject)',
+            subject,
             bodyText,
             account: p.account ? String(p.account) : undefined,
             rationale: 'Drafted by Kevin-OS Gemini Assistant',
           });
+          const ok = Boolean(res && !('error' in res && res.error));
+          const actionId = res?.action?.id || null;
           results.push({
+            id: actId,
             tool: 'draft_email',
-            ok: Boolean(res && !('error' in res && res.error)),
-            summary: `Created email draft "${p.subject ? String(p.subject) : '(No Subject)'}" (not sent — ready for review)`,
+            ok,
+            summary: `Created email draft "${subject}" (not sent — ready for review)`,
+            ...(ok && actionId
+              ? {
+                  undoToken: {
+                    kind: 'delete_email_action',
+                    data: { actionId, subject },
+                  },
+                }
+              : {}),
           });
         } else if (act.tool === 'stage_anki_card' && sb) {
           const front = String(p.front || '').trim();
           if (!front) continue;
           const deckName = String(p.deckName || 'Schulich').trim();
           const extra = String(p.extra || '').trim();
-          await sb.from('anki_staged_proposals').insert({
-            proposal_type: 'new_cards',
-            title: `Assistant Pearl Card → ${deckName}`,
-            source_label: 'Kevin-OS Global Assistant',
-            deck_name: deckName,
-            reasoning: 'Staged directly from Kevin-OS Gemini Assistant.',
-            payload: {
-              cards: [
-                {
-                  deckName,
-                  modelName: /\{\{c\d+::/.test(front) ? 'Cloze' : 'Basic',
-                  front,
-                  back: '',
-                  extra,
-                  tags: ['source::assistant', 'new'],
-                },
-              ],
-            },
-            status: 'pending',
-          });
+          const { data: insertedProp } = await sb
+            .from('anki_staged_proposals')
+            .insert({
+              proposal_type: 'new_cards',
+              title: `Assistant Pearl Card → ${deckName}`,
+              source_label: 'Kevin-OS Global Assistant',
+              deck_name: deckName,
+              reasoning: 'Staged directly from Kevin-OS Gemini Assistant.',
+              payload: {
+                cards: [
+                  {
+                    deckName,
+                    modelName: /\{\{c\d+::/.test(front) ? 'Cloze' : 'Basic',
+                    front,
+                    back: '',
+                    extra,
+                    tags: ['source::assistant', 'new'],
+                  },
+                ],
+              },
+              status: 'pending',
+            })
+            .select('id')
+            .single();
           results.push({
+            id: actId,
             tool: 'stage_anki_card',
             ok: true,
             summary: `Staged Anki flashcard into "${deckName}" Approval Inbox`,
+            ...(insertedProp?.id
+              ? {
+                  undoToken: {
+                    kind: 'delete_anki_proposal',
+                    data: { proposalId: insertedProp.id },
+                  },
+                }
+              : {}),
           });
         } else if (act.tool === 'schedule_week_modules') {
+          const dryRun = Boolean(p.dryRun);
           const res = await scheduleWeekModules({
             startDate: p.startDate ? String(p.startDate) : todayStr,
             endDate: p.endDate ? String(p.endDate) : addDaysToDateStr(todayStr, 6),
-            dryRun: Boolean(p.dryRun),
+            dryRun,
           });
+          const ok = Boolean(res?.success !== false);
+          const committedSlots = Array.isArray(res?.plannedSlots)
+            ? res.plannedSlots
+                .filter((s: { committed?: boolean }) => s.committed)
+                .map(
+                  (s: {
+                    uid?: string;
+                    title?: string;
+                    rawSummary?: string;
+                    calendarEventId?: string | null;
+                    googleTaskId?: string | null;
+                  }) => ({
+                    uid: s.uid,
+                    title: s.rawSummary || s.title,
+                    calendarEventId: s.calendarEventId,
+                    googleTaskId: s.googleTaskId,
+                  })
+                )
+            : [];
           results.push({
+            id: actId,
             tool: 'schedule_week_modules',
-            ok: Boolean(res?.success !== false),
-            summary: `${p.dryRun ? 'Previewed' : 'Auto-scheduled'} ${res?.scheduledCount ?? 0} online module(s)`,
+            ok,
+            summary: `${dryRun ? 'Previewed' : 'Auto-scheduled'} ${res?.scheduledCount ?? 0} online module(s)`,
+            ...(!dryRun && committedSlots.length > 0
+              ? {
+                  undoToken: {
+                    kind: 'delete_week_modules',
+                    data: { slots: committedSlots },
+                  },
+                }
+              : {}),
           });
         } else if (act.tool === 'sync_master_gdoc') {
           const sem = p.semesterKey === 'fall-2026' ? 'fall-2026' : 'winter-2027';
           const res = await syncSemesterGdocToVault({ semesterKey: sem });
           results.push({
+            id: actId,
             tool: 'sync_master_gdoc',
             ok: Boolean(res?.success !== false),
             summary: `Synced Master Google Doc (${sem}) into Clerkship Vault`,
@@ -622,6 +1110,7 @@ Respond ONLY with valid JSON: { "actions": PlannedAction[] }`;
         }
       } catch (toolErr: unknown) {
         results.push({
+          id: actId,
           tool: act.tool,
           ok: false,
           summary: `Action "${act.tool}" failed`,
@@ -638,7 +1127,7 @@ Respond ONLY with valid JSON: { "actions": PlannedAction[] }`;
 /**
  * POST /api/ai/assistant
  * Dual-mode Kevin-OS Global Gemini Assistant powering the persistent ⌘J drawer:
- *  - mode: 'os'    -> All-Access OS Assistant (general Q&A + live data across every Kevin-OS module + real OS actions)
+ *  - mode: 'os'    -> All-Access OS Assistant (general Q&A + live data + reversible OS actions + photo-to-action)
  *  - mode: 'vault' -> Strict School Vault Only (answers EXCLUSIVELY from Kevin's Master Google Doc, uploaded slides/docs, & Clerkship Vault)
  */
 export async function POST(req: NextRequest) {
@@ -649,12 +1138,36 @@ export async function POST(req: NextRequest) {
       mode?: AssistantMode;
       pathname?: string;
       pageContext?: string;
+      imageBase64?: string;
+      imageMimeType?: string;
       history?: Array<{ role: 'user' | 'assistant'; text: string }>;
-      quickAction?: 'stage_anki_pearl' | 'schedule_study_block' | 'sync_master_gdoc';
+      quickAction?: 'stage_anki_pearl' | 'schedule_study_block' | 'sync_master_gdoc' | 'undo_action';
       actionPayload?: Record<string, unknown>;
     };
 
-    // Direct 1-click quick actions from UI buttons
+    // Direct 1-click UNDO for any previously executed OS Assistant action!
+    if (body.quickAction === 'undo_action') {
+      const single = body.actionPayload?.undoToken as UndoPayload | undefined;
+      const batch = Array.isArray(body.actionPayload?.undoTokens)
+        ? (body.actionPayload?.undoTokens as UndoPayload[])
+        : single
+        ? [single]
+        : [];
+      if (batch.length === 0) {
+        return NextResponse.json({ success: false, error: 'Nothing to undo.' }, { status: 400 });
+      }
+      const undoResults: Array<{ ok: boolean; message: string }> = [];
+      for (const token of batch) {
+        undoResults.push(await executeUndoPayload(sb, token));
+      }
+      const allOk = undoResults.every((r) => r.ok);
+      return NextResponse.json({
+        success: allOk,
+        results: undoResults,
+        message: undoResults.map((r) => r.message).join(' '),
+      });
+    }
+
     if (body.quickAction === 'sync_master_gdoc') {
       const sem = body.actionPayload?.semesterKey === 'fall-2026' ? 'fall-2026' : 'winter-2027';
       const syncRes = await syncSemesterGdocToVault({ semesterKey: sem });
@@ -716,9 +1229,17 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: true, scheduled: res });
     }
 
-    const message = (body.message || '').trim();
+    const image: ImageAttachmentInput | null =
+      body.imageBase64 && body.imageBase64.trim()
+        ? {
+            base64: body.imageBase64.trim(),
+            mimeType: body.imageMimeType || 'image/jpeg',
+          }
+        : null;
+
+    const message = (body.message || '').trim() || (image ? 'Analyze this attached image.' : '');
     if (!message) {
-      return NextResponse.json({ success: false, error: 'Message is required.' }, { status: 400 });
+      return NextResponse.json({ success: false, error: 'Message or image is required.' }, { status: 400 });
     }
 
     const mode: AssistantMode = body.mode === 'vault' ? 'vault' : 'os';
@@ -734,13 +1255,14 @@ export async function POST(req: NextRequest) {
       .join('\n\n');
 
     // =========================================================================
-    // MODE A: STRICT SCHOOL VAULT ONLY (Master GDoc + Uploaded Slides/Docs + Clerkship Vault)
+    // MODE A: STRICT SCHOOL VAULT ONLY
     // =========================================================================
     if (mode === 'vault') {
       const { excerpts, citations, searchedCatalogCount } = await retrieveStrictSchoolSources(
         sb,
         message,
-        recentChatText
+        recentChatText,
+        image
       );
 
       if (excerpts.length === 0) {
@@ -774,16 +1296,18 @@ CRITICAL ZERO-HALLUCINATION RULES — FOLLOW WITHOUT EXCEPTION:
 5. Cite every factual point inline with its source tag & title, e.g. \`[S1: Cardiac Electrical Physiology · Slide 12]\` or \`[S2: Master GDoc]\`.
 6. Keep formatting clean, concise, and high-yield (headings + bullets + **bold key terms**).`;
 
+      const textPrompt = [
+        `RETRIEVED SCHOOL SOURCES (${excerpts.length} excerpts from Kevin's Master Google Doc, uploaded files & Clerkship Vault):\n\n${sourceBlock}`,
+        historyStr ? `RECENT STUDY THREAD:\n${historyStr}` : '',
+        `KEVIN'S STUDY QUESTION:\n${message}`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
       const aiRes = await runGeminiInteraction({
         tier: 'in_app',
         systemInstruction: vaultSystemInstruction,
-        input: [
-          `RETRIEVED SCHOOL SOURCES (${excerpts.length} excerpts from Kevin's Master Google Doc, uploaded files & Clerkship Vault):\n\n${sourceBlock}`,
-          historyStr ? `RECENT STUDY THREAD:\n${historyStr}` : '',
-          `KEVIN'S STUDY QUESTION:\n${message}`,
-        ]
-          .filter(Boolean)
-          .join('\n\n'),
+        input: buildMultimodalInput(textPrompt, image),
         temperature: 0.1,
       });
 
@@ -801,7 +1325,7 @@ CRITICAL ZERO-HALLUCINATION RULES — FOLLOW WITHOUT EXCEPTION:
     }
 
     // =========================================================================
-    // MODE B: ALL-ACCESS OS ASSISTANT (General Q&A + All Live Data + Real OS Actions)
+    // MODE B: ALL-ACCESS OS ASSISTANT (General Q&A + Live Data + Reversible Actions + Photos)
     // =========================================================================
     const combinedIntent = `${message} ${recentChatText}`.toLowerCase();
 
@@ -828,11 +1352,12 @@ CRITICAL ZERO-HALLUCINATION RULES — FOLLOW WITHOUT EXCEPTION:
 
     const wantsSchedule =
       isBroadOverview ||
+      Boolean(image?.base64) ||
       pathname === '/' ||
       pathname.startsWith('/tasks') ||
       pathname.startsWith('/ai') ||
       pathname.startsWith('/school') ||
-      /\b(schedule|calendar|task|tasks|today|tomorrow|yesterday|week|plan|due|deadline|timeblock|event|class|classes|module|modules|free|busy|slot|upcoming|overdue|agenda|elentra|exam|progress\s*test|pt\s*\d|reschedule|complete|check off|delete|remove)\b/i.test(
+      /\b(schedule|calendar|task|tasks|today|tomorrow|yesterday|week|plan|due|deadline|timeblock|event|class|classes|module|modules|free|busy|slot|upcoming|overdue|agenda|elentra|exam|progress\s*test|pt\s*\d|reschedule|complete|check off|delete|remove|assignment)\b/i.test(
         combinedIntent
       );
 
@@ -996,7 +1521,6 @@ CRITICAL ZERO-HALLUCINATION RULES — FOLLOW WITHOUT EXCEPTION:
         : Promise.resolve([] as KnowledgeSearchHit[]),
     ]);
 
-    // Execute live Kevin-OS actions when requested (schedule, complete, reschedule, habits, journal, groceries, draft email, Anki card, etc.)
     const actionPlannerContext = [
       scheduleCtx ? `SCHEDULE/TASKS: ${JSON.stringify(scheduleCtx).slice(0, 1500)}` : '',
       mealsCtx ? `GROCERIES: ${JSON.stringify(mealsCtx).slice(0, 800)}` : '',
@@ -1010,7 +1534,8 @@ CRITICAL ZERO-HALLUCINATION RULES — FOLLOW WITHOUT EXCEPTION:
       message,
       todayStr,
       historyStr,
-      actionPlannerContext
+      actionPlannerContext,
+      image
     );
 
     const contextBlocks: string[] = [];
@@ -1022,7 +1547,11 @@ CRITICAL ZERO-HALLUCINATION RULES — FOLLOW WITHOUT EXCEPTION:
     if (executedActions.length > 0) {
       domainsAccessed.push('Live OS Action');
       contextBlocks.push(
-        `ACTIONS JUST EXECUTED INSIDE KEVIN-OS:\n${JSON.stringify(executedActions, null, 2)}`
+        `ACTIONS JUST EXECUTED INSIDE KEVIN-OS:\n${JSON.stringify(
+          executedActions.map((a) => ({ tool: a.tool, ok: a.ok, summary: a.summary, detail: a.detail })),
+          null,
+          2
+        )}`
       );
     }
 
@@ -1128,11 +1657,11 @@ CRITICAL ZERO-HALLUCINATION RULES — FOLLOW WITHOUT EXCEPTION:
     }
 
     const systemInstruction = `You are the built-in All-Access OS Assistant inside Kevin-OS (Kevin Nguyen's complete personal operating system for Schulich Medicine & Dentistry, health/sleep biometrics, workouts, tasks/calendar, study timer, habits, meal prep, daily journal, CaRMS portfolio, email, and Anki).
-- Current Mode: ⚡ OS ASSISTANT (general questions + full live Kevin-OS data + direct Kevin-OS actions).
+- Current Mode: ⚡ OS ASSISTANT (general questions + full live Kevin-OS data + direct reversible Kevin-OS actions + image analysis).
 - Today's date: ${todayStr} (America/New_York) · Current page: ${pathname}
-- You have direct access to ALL of Kevin's live Kevin-OS data provided below AND you can execute live actions inside Kevin-OS (if "ACTIONS JUST EXECUTED INSIDE KEVIN-OS" appears below, clearly confirm what was done — or explain cleanly if an action failed).
+- You have direct access to ALL of Kevin's live Kevin-OS data provided below AND you can execute live actions inside Kevin-OS (if "ACTIONS JUST EXECUTED INSIDE KEVIN-OS" appears below, clearly confirm what was done — Kevin has a 1-click Undo button right under each action card!).
 - Always answer directly from Kevin's real numbers, dates, monthly rollups, logs, tasks, workouts, emails, and notes — NEVER fabricate metrics.
-- You may also answer general knowledge / everyday / medical questions freely in this mode (if Kevin wants strictly Schulich-source-only study answers, he can switch to "School Vault Only" mode).
+- You may also answer general knowledge / everyday / medical questions freely in this mode.
 - Protected sleep rule: NEVER recommend scheduling between 11:00 PM and 7:00 AM.
 - Keep replies concise, crisp, and scannable (clean headings + bullets + **bold key numbers/terms**).`;
 
@@ -1145,7 +1674,7 @@ CRITICAL ZERO-HALLUCINATION RULES — FOLLOW WITHOUT EXCEPTION:
     const aiRes = await runGeminiInteraction({
       tier: 'in_app',
       systemInstruction,
-      input: promptParts.join('\n\n'),
+      input: buildMultimodalInput(promptParts.join('\n\n'), image),
       temperature: 0.25,
     });
 

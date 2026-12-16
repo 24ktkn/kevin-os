@@ -7,10 +7,13 @@ import {
   ArrowRight,
   BookOpen,
   Bot,
+  Camera,
   CheckCircle2,
   ExternalLink,
+  Loader2,
   Lock,
   RefreshCw,
+  RotateCcw,
   Send,
   Sparkles,
   Trash2,
@@ -33,17 +36,28 @@ interface VaultCitation {
   sessionId?: string | null;
 }
 
+interface UndoToken {
+  kind: string;
+  data: Record<string, unknown>;
+}
+
 interface ExecutedAction {
+  id: string;
   tool: string;
   summary: string;
   ok: boolean;
   detail?: string;
+  undoToken?: UndoToken;
+  undone?: boolean;
+  undoing?: boolean;
+  undoNote?: string;
 }
 
 interface AssistantMsg {
   role: 'user' | 'assistant';
   text: string;
   mode: AssistantMode;
+  imagePreview?: string;
   model?: string;
   domains?: string[];
   citations?: VaultCitation[];
@@ -75,6 +89,44 @@ const VAULT_STARTER_CHIPS = [
   'What does my Master Google Doc say about fever & hyperthermia management?',
 ];
 
+async function compressImageFile(file: File): Promise<{ dataUrl: string; mimeType: string }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read image file.'));
+    reader.onload = () => {
+      const src = String(reader.result || '');
+      const img = new Image();
+      img.onerror = () => resolve({ dataUrl: src, mimeType: file.type || 'image/jpeg' });
+      img.onload = () => {
+        const maxDim = 1280;
+        let { width, height } = img;
+        if (width > maxDim || height > maxDim) {
+          if (width >= height) {
+            height = Math.round((height * maxDim) / width);
+            width = maxDim;
+          } else {
+            width = Math.round((width * maxDim) / height);
+            height = maxDim;
+          }
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve({ dataUrl: src, mimeType: file.type || 'image/jpeg' });
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        const compressed = canvas.toDataURL('image/jpeg', 0.82);
+        resolve({ dataUrl: compressed, mimeType: 'image/jpeg' });
+      };
+      img.src = src;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 export default function GlobalGeminiAssistant({
   isOpen,
   onClose,
@@ -90,16 +142,17 @@ export default function GlobalGeminiAssistant({
     vault: [],
   });
   const [input, setInput] = useState('');
+  const [attachedImage, setAttachedImage] = useState<{ dataUrl: string; mimeType: string } | null>(null);
   const [sending, setSending] = useState(false);
   const [syncingGdoc, setSyncingGdoc] = useState(false);
   const [syncBanner, setSyncBanner] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const messages = threads[mode];
   const isVault = mode === 'vault';
 
-  // Restore last-used mode preference
   useEffect(() => {
     if (initialMode) {
       setMode(initialMode);
@@ -124,20 +177,42 @@ export default function GlobalGeminiAssistant({
     setTimeout(() => inputRef.current?.focus(), 30);
   };
 
+  const handleAttachFile = async (file: File | null | undefined) => {
+    if (!file || !file.type.startsWith('image/')) return;
+    try {
+      const compressed = await compressImageFile(file);
+      setAttachedImage(compressed);
+      setTimeout(() => inputRef.current?.focus(), 30);
+    } catch {
+      setSyncBanner('⚠️ Could not process image attachment.');
+    }
+  };
+
   const sendMessage = async (textOverride?: string, modeOverride?: AssistantMode) => {
     const targetMode = modeOverride || mode;
     const content = (textOverride || input).trim();
-    if (!content || sending) return;
+    const imgSnap = textOverride ? null : attachedImage;
+    if ((!content && !imgSnap) || sending) return;
 
     if (modeOverride && modeOverride !== mode) {
       switchMode(modeOverride);
     }
 
+    const displayText =
+      content || (targetMode === 'vault' ? 'Check this photo against my Schulich notes & Vault' : 'Schedule / analyze this photo');
+
     setInput('');
+    if (!textOverride) setAttachedImage(null);
+
     const currentThread = threads[targetMode];
     const nextThread: AssistantMsg[] = [
       ...currentThread,
-      { role: 'user', text: content, mode: targetMode },
+      {
+        role: 'user',
+        text: displayText,
+        mode: targetMode,
+        imagePreview: imgSnap?.dataUrl,
+      },
     ];
     setThreads((prev) => ({ ...prev, [targetMode]: nextThread }));
     setSending(true);
@@ -147,9 +222,12 @@ export default function GlobalGeminiAssistant({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          message: content,
+          message: displayText,
           mode: targetMode,
           pathname,
+          ...(imgSnap
+            ? { imageBase64: imgSnap.dataUrl, imageMimeType: imgSnap.mimeType }
+            : {}),
           history: currentThread.map((m) => ({ role: m.role, text: m.text })),
         }),
       });
@@ -168,7 +246,7 @@ export default function GlobalGeminiAssistant({
             executedActions: Array.isArray(data.executedActions) ? data.executedActions : [],
             notFoundInVault: Boolean(data.notFoundInVault),
             sourceCount: typeof data.sourceCount === 'number' ? data.sourceCount : undefined,
-            originalQuery: content,
+            originalQuery: displayText,
           },
         ],
       }));
@@ -186,6 +264,146 @@ export default function GlobalGeminiAssistant({
       }));
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleUndoSingleAction = async (msgIdx: number, actionId: string) => {
+    const targetMsg = threads[mode][msgIdx];
+    const targetAct = targetMsg?.executedActions?.find((a) => a.id === actionId);
+    if (!targetAct?.undoToken || targetAct.undone || targetAct.undoing) return;
+
+    const activeMode = mode;
+    setThreads((prev) => ({
+      ...prev,
+      [activeMode]: prev[activeMode].map((msg, i) =>
+        i !== msgIdx
+          ? msg
+          : {
+              ...msg,
+              executedActions: msg.executedActions?.map((a) =>
+                a.id === actionId ? { ...a, undoing: true } : a
+              ),
+            }
+      ),
+    }));
+
+    try {
+      const res = await fetch('/api/ai/assistant', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          quickAction: 'undo_action',
+          actionPayload: { undoToken: targetAct.undoToken },
+        }),
+      });
+      const data = await res.json();
+      setThreads((prev) => ({
+        ...prev,
+        [activeMode]: prev[activeMode].map((msg, i) =>
+          i !== msgIdx
+            ? msg
+            : {
+                ...msg,
+                executedActions: msg.executedActions?.map((a) =>
+                  a.id === actionId
+                    ? {
+                        ...a,
+                        undoing: false,
+                        undone: Boolean(data.success),
+                        undoNote: data.message || data.error || (data.success ? 'Undone.' : 'Undo failed.'),
+                      }
+                    : a
+                ),
+              }
+        ),
+      }));
+    } catch {
+      setThreads((prev) => ({
+        ...prev,
+        [activeMode]: prev[activeMode].map((msg, i) =>
+          i !== msgIdx
+            ? msg
+            : {
+                ...msg,
+                executedActions: msg.executedActions?.map((a) =>
+                  a.id === actionId ? { ...a, undoing: false, undoNote: 'Network error undoing action.' } : a
+                ),
+              }
+        ),
+      }));
+    }
+  };
+
+  const handleUndoAllInMessage = async (msgIdx: number) => {
+    const targetMsg = threads[mode][msgIdx];
+    const undoable = (targetMsg?.executedActions || []).filter(
+      (a) => a.ok && a.undoToken && !a.undone && !a.undoing
+    );
+    if (undoable.length === 0) return;
+
+    const activeMode = mode;
+    const ids = new Set(undoable.map((a) => a.id));
+
+    setThreads((prev) => ({
+      ...prev,
+      [activeMode]: prev[activeMode].map((msg, i) =>
+        i !== msgIdx
+          ? msg
+          : {
+              ...msg,
+              executedActions: msg.executedActions?.map((a) =>
+                ids.has(a.id) ? { ...a, undoing: true } : a
+              ),
+            }
+      ),
+    }));
+
+    try {
+      const res = await fetch('/api/ai/assistant', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          quickAction: 'undo_action',
+          actionPayload: { undoTokens: undoable.map((a) => a.undoToken) },
+        }),
+      });
+      const data = await res.json();
+      const perItem = Array.isArray(data.results) ? data.results : [];
+      setThreads((prev) => ({
+        ...prev,
+        [activeMode]: prev[activeMode].map((msg, i) =>
+          i !== msgIdx
+            ? msg
+            : {
+                ...msg,
+                executedActions: msg.executedActions?.map((a) => {
+                  const uIdx = undoable.findIndex((u) => u.id === a.id);
+                  if (uIdx === -1) return a;
+                  const r = perItem[uIdx];
+                  return {
+                    ...a,
+                    undoing: false,
+                    undone: r ? Boolean(r.ok) : Boolean(data.success),
+                    undoNote: r?.message || data.message || 'Undone.',
+                  };
+                }),
+              }
+        ),
+      }));
+    } catch {
+      setThreads((prev) => ({
+        ...prev,
+        [activeMode]: prev[activeMode].map((msg, i) =>
+          i !== msgIdx
+            ? msg
+            : {
+                ...msg,
+                executedActions: msg.executedActions?.map((a) =>
+                  ids.has(a.id) ? { ...a, undoing: false, undoNote: 'Network error undoing.' } : a
+                ),
+              }
+        ),
+      }));
     }
   };
 
@@ -281,7 +499,7 @@ export default function GlobalGeminiAssistant({
                 <p className="text-[10px] text-zinc-400 truncate">
                   {isVault
                     ? 'Strictly Master GDoc, Slides & Clerkship Vault · Zero outside facts'
-                    : `General Q&A + Live Actions · Health, Tasks, Calendar, Email · ${pathname}`}
+                    : `General Q&A + Reversible Actions + Photo Capture · ${pathname}`}
                 </p>
               </div>
             </div>
@@ -360,7 +578,7 @@ export default function GlobalGeminiAssistant({
             <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-cyan-500/8 border border-cyan-500/25 text-[10px] text-cyan-200/90">
               <Zap className="h-3 w-3 text-cyan-400 shrink-0" />
               <span className="truncate">
-                Can answer general questions &amp; take live actions (schedule, complete tasks, habits, journal, drafts)
+                General Q&amp;A · Snap a photo (📷) to schedule · 1-click Undo on every action
               </span>
             </div>
           )}
@@ -402,7 +620,7 @@ export default function GlobalGeminiAssistant({
                 <p className="text-[11px] text-zinc-400 max-w-xs mx-auto leading-relaxed">
                   {isVault
                     ? 'Answers are sourced exclusively from your Master Google Doc, 🔴 Discussed in Class highlights, uploaded lecture slides/PDFs, and Clerkship Vault.'
-                    : 'Ask general questions, query your live Health, Sleep, Workouts, Calendar, Study Timer & Email, or tell me to schedule, check off tasks, log habits, or draft emails.'}
+                    : 'Ask general questions, snap a photo (📷) of an assignment to auto-schedule it, or tell me to update tasks, habits, journal, groceries & drafts — with 1-click Undo.'}
                 </p>
               </div>
 
@@ -425,150 +643,237 @@ export default function GlobalGeminiAssistant({
               </div>
             </div>
           ) : (
-            messages.map((m, idx) => (
-              <div key={idx} className="space-y-2">
-                <div
-                  className={`p-3 rounded-2xl text-xs leading-relaxed whitespace-pre-wrap ${
-                    m.role === 'user'
-                      ? m.mode === 'vault'
-                        ? 'bg-emerald-500/15 border border-emerald-500/35 text-emerald-50 ml-6'
-                        : 'bg-cyan-500/15 border border-cyan-500/35 text-cyan-50 ml-6'
-                      : m.mode === 'vault'
-                      ? 'bg-[#0F1917] border border-emerald-500/25 text-zinc-100 mr-2'
-                      : 'bg-[#141622] border border-zinc-800 text-zinc-200 mr-2'
-                  }`}
-                >
-                  {m.role === 'assistant' && (
-                    <div className="flex items-center justify-between gap-2 mb-1.5 pb-1.5 border-b border-white/5">
-                      <span
-                        className={`inline-flex items-center gap-1 text-[9.5px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded-md border ${
-                          m.mode === 'vault'
-                            ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
-                            : 'bg-cyan-500/15 border-cyan-500/30 text-cyan-300'
-                        }`}
-                      >
-                        {m.mode === 'vault' ? (
-                          <>
-                            <Lock className="h-2.5 w-2.5" />
-                            <span>
-                              Vault-Only
-                              {typeof m.sourceCount === 'number' ? ` · ${m.sourceCount} sources` : ''}
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <Zap className="h-2.5 w-2.5" />
-                            <span>OS Assistant</span>
-                          </>
-                        )}
-                      </span>
-                      {m.model && (
-                        <span className="text-[9px] font-mono text-zinc-500">{m.model}</span>
-                      )}
-                    </div>
-                  )}
+            messages.map((m, idx) => {
+              const undoableCount = (m.executedActions || []).filter(
+                (a) => a.ok && a.undoToken && !a.undone
+              ).length;
+              return (
+                <div key={idx} className="space-y-2">
+                  <div
+                    className={`p-3 rounded-2xl text-xs leading-relaxed whitespace-pre-wrap ${
+                      m.role === 'user'
+                        ? m.mode === 'vault'
+                          ? 'bg-emerald-500/15 border border-emerald-500/35 text-emerald-50 ml-6'
+                          : 'bg-cyan-500/15 border border-cyan-500/35 text-cyan-50 ml-6'
+                        : m.mode === 'vault'
+                        ? 'bg-[#0F1917] border border-emerald-500/25 text-zinc-100 mr-2'
+                        : 'bg-[#141622] border border-zinc-800 text-zinc-200 mr-2'
+                    }`}
+                  >
+                    {m.role === 'user' && m.imagePreview && (
+                      <img
+                        src={m.imagePreview}
+                        alt="Attached photo"
+                        className="mb-2 max-h-40 rounded-xl border border-white/15 object-cover"
+                      />
+                    )}
 
-                  {m.text}
-
-                  {/* Executed Live OS Actions */}
-                  {m.executedActions && m.executedActions.length > 0 && (
-                    <div className="mt-2.5 pt-2 border-t border-white/10 space-y-1.5">
-                      {m.executedActions.map((act, aIdx) => (
-                        <div
-                          key={aIdx}
-                          className={`flex items-start gap-1.5 px-2.5 py-1.5 rounded-xl border text-[10.5px] ${
-                            act.ok
-                              ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-200'
-                              : 'bg-rose-500/12 border-rose-500/35 text-rose-200'
+                    {m.role === 'assistant' && (
+                      <div className="flex items-center justify-between gap-2 mb-1.5 pb-1.5 border-b border-white/5">
+                        <span
+                          className={`inline-flex items-center gap-1 text-[9.5px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded-md border ${
+                            m.mode === 'vault'
+                              ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                              : 'bg-cyan-500/15 border-cyan-500/30 text-cyan-300'
                           }`}
                         >
-                          {act.ok ? (
-                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                          {m.mode === 'vault' ? (
+                            <>
+                              <Lock className="h-2.5 w-2.5" />
+                              <span>
+                                Vault-Only
+                                {typeof m.sourceCount === 'number' ? ` · ${m.sourceCount} sources` : ''}
+                              </span>
+                            </>
                           ) : (
-                            <AlertCircle className="h-3.5 w-3.5 text-rose-400 shrink-0 mt-0.5" />
+                            <>
+                              <Zap className="h-2.5 w-2.5" />
+                              <span>OS Assistant</span>
+                            </>
                           )}
-                          <div className="min-w-0">
-                            <div className="font-semibold">{act.summary}</div>
-                            {act.detail && (
-                              <div className="text-[10px] opacity-80 mt-0.5">{act.detail}</div>
+                        </span>
+                        {m.model && (
+                          <span className="text-[9px] font-mono text-zinc-500">{m.model}</span>
+                        )}
+                      </div>
+                    )}
+
+                    {m.text}
+
+                    {/* Executed Live OS Actions with 1-click Undo */}
+                    {m.executedActions && m.executedActions.length > 0 && (
+                      <div className="mt-2.5 pt-2 border-t border-white/10 space-y-1.5">
+                        {undoableCount > 1 && (
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() => void handleUndoAllInMessage(idx)}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-[10px] font-semibold text-amber-200 transition cursor-pointer"
+                            >
+                              <RotateCcw className="h-2.5 w-2.5" />
+                              <span>Undo All ({undoableCount})</span>
+                            </button>
+                          </div>
+                        )}
+                        {m.executedActions.map((act) => (
+                          <div
+                            key={act.id}
+                            className={`flex items-start justify-between gap-2 px-2.5 py-1.5 rounded-xl border text-[10.5px] ${
+                              act.undone
+                                ? 'bg-zinc-900/90 border-zinc-700/80 text-zinc-400'
+                                : act.ok
+                                ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-200'
+                                : 'bg-rose-500/12 border-rose-500/35 text-rose-200'
+                            }`}
+                          >
+                            <div className="flex items-start gap-1.5 min-w-0">
+                              {act.undone ? (
+                                <RotateCcw className="h-3.5 w-3.5 text-zinc-400 shrink-0 mt-0.5" />
+                              ) : act.ok ? (
+                                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                              ) : (
+                                <AlertCircle className="h-3.5 w-3.5 text-rose-400 shrink-0 mt-0.5" />
+                              )}
+                              <div className="min-w-0">
+                                <div className={`font-semibold ${act.undone ? 'line-through opacity-75' : ''}`}>
+                                  {act.summary}
+                                </div>
+                                {act.detail && !act.undone && (
+                                  <div className="text-[10px] opacity-80 mt-0.5">{act.detail}</div>
+                                )}
+                                {act.undoNote && (
+                                  <div className="text-[10px] text-amber-200/90 mt-0.5">
+                                    {act.undoNote}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+
+                            {act.ok && act.undoToken && !act.undone && (
+                              <button
+                                type="button"
+                                disabled={Boolean(act.undoing)}
+                                onClick={() => void handleUndoSingleAction(idx, act.id)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-950/90 hover:bg-amber-500/20 border border-zinc-700 hover:border-amber-400/50 text-[10px] font-bold text-zinc-200 hover:text-amber-200 shrink-0 transition cursor-pointer disabled:opacity-50"
+                                title="Undo this action"
+                              >
+                                {act.undoing ? (
+                                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                ) : (
+                                  <RotateCcw className="h-2.5 w-2.5" />
+                                )}
+                                <span>{act.undoing ? 'Undoing…' : 'Undo'}</span>
+                              </button>
+                            )}
+                            {act.undone && (
+                              <span className="text-[9.5px] font-bold uppercase px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400 shrink-0">
+                                Undone
+                              </span>
                             )}
                           </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
+                        ))}
+                      </div>
+                    )}
 
-                  {/* Quick fallback button if Vault had 0 matches */}
-                  {m.notFoundInVault && m.originalQuery && (
-                    <div className="mt-2.5 pt-2 border-t border-emerald-500/20">
-                      <button
-                        type="button"
-                        onClick={() => void sendMessage(m.originalQuery, 'os')}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[10.5px] font-semibold text-cyan-200 transition cursor-pointer"
-                      >
-                        <Zap className="h-3 w-3" />
-                        <span>Ask in ⚡ OS Assistant (general knowledge) instead</span>
-                        <ArrowRight className="h-3 w-3" />
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Domain tags */}
-                  {m.role === 'assistant' && m.domains && m.domains.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1 mt-2 pt-1.5 border-t border-white/5">
-                      {m.domains.map((d) => (
-                        <span
-                          key={d}
-                          className={`text-[9px] px-1.5 py-0.2 rounded-full border font-medium ${
-                            m.mode === 'vault'
-                              ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-300'
-                              : 'bg-cyan-500/12 border-cyan-500/30 text-cyan-300'
-                          }`}
+                    {/* Quick fallback button if Vault had 0 matches */}
+                    {m.notFoundInVault && m.originalQuery && (
+                      <div className="mt-2.5 pt-2 border-t border-emerald-500/20">
+                        <button
+                          type="button"
+                          onClick={() => void sendMessage(m.originalQuery, 'os')}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[10.5px] font-semibold text-cyan-200 transition cursor-pointer"
                         >
-                          {d}
-                        </span>
+                          <Zap className="h-3 w-3" />
+                          <span>Ask in ⚡ OS Assistant (general knowledge) instead</span>
+                          <ArrowRight className="h-3 w-3" />
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Domain tags */}
+                    {m.role === 'assistant' && m.domains && m.domains.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1 mt-2 pt-1.5 border-t border-white/5">
+                        {m.domains.map((d) => (
+                          <span
+                            key={d}
+                            className={`text-[9px] px-1.5 py-0.2 rounded-full border font-medium ${
+                              m.mode === 'vault'
+                                ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-300'
+                                : 'bg-cyan-500/12 border-cyan-500/30 text-cyan-300'
+                            }`}
+                          >
+                            {d}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Clickable Source Citations */}
+                  {m.citations && m.citations.length > 0 && (
+                    <div className="pl-1 flex flex-wrap gap-1.5">
+                      {m.citations.map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            router.push(
+                              c.sourceType === 'master_gdoc' || c.sessionId
+                                ? '/school?tab=workspace'
+                                : '/school?tab=vault'
+                            );
+                          }}
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[10px] transition cursor-pointer ${
+                            m.mode === 'vault'
+                              ? 'bg-[#0B1715] hover:bg-emerald-950/80 border-emerald-500/30 text-emerald-300'
+                              : 'bg-[#101320] hover:bg-zinc-800 border-cyan-500/25 text-cyan-300'
+                          }`}
+                          title={`${c.title} (${c.subtitle})`}
+                        >
+                          <BookOpen className="h-2.5 w-2.5 shrink-0" />
+                          <span className="truncate max-w-[185px]">
+                            {c.sourceType === 'master_gdoc' ? 'GDoc: ' : ''}
+                            {c.title}
+                            {c.slideNumber ? ` · p.${c.slideNumber}` : ''}
+                          </span>
+                          {c.panoptoUrl && <ExternalLink className="h-2.5 w-2.5 text-purple-300 shrink-0" />}
+                        </button>
                       ))}
                     </div>
                   )}
                 </div>
-
-                {/* Clickable Source Citations */}
-                {m.citations && m.citations.length > 0 && (
-                  <div className="pl-1 flex flex-wrap gap-1.5">
-                    {m.citations.map((c) => (
-                      <button
-                        key={c.id}
-                        type="button"
-                        onClick={() => {
-                          onClose();
-                          router.push(
-                            c.sourceType === 'master_gdoc' || c.sessionId
-                              ? '/school?tab=workspace'
-                              : '/school?tab=vault'
-                          );
-                        }}
-                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[10px] transition cursor-pointer ${
-                          m.mode === 'vault'
-                            ? 'bg-[#0B1715] hover:bg-emerald-950/80 border-emerald-500/30 text-emerald-300'
-                            : 'bg-[#101320] hover:bg-zinc-800 border-cyan-500/25 text-cyan-300'
-                        }`}
-                        title={`${c.title} (${c.subtitle})`}
-                      >
-                        <BookOpen className="h-2.5 w-2.5 shrink-0" />
-                        <span className="truncate max-w-[185px]">
-                          {c.sourceType === 'master_gdoc' ? 'GDoc: ' : ''}
-                          {c.title}
-                          {c.slideNumber ? ` · p.${c.slideNumber}` : ''}
-                        </span>
-                        {c.panoptoUrl && <ExternalLink className="h-2.5 w-2.5 text-purple-300 shrink-0" />}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ))
+              );
+            })
           )}
         </div>
+
+        {/* Attached Photo Preview Strip */}
+        {attachedImage && (
+          <div className="px-3 pt-2 pb-1 bg-[#0B0C12] border-t border-zinc-800/80 flex items-center gap-2.5">
+            <img
+              src={attachedImage.dataUrl}
+              alt="Ready to send"
+              className="h-12 w-12 rounded-lg object-cover border border-cyan-500/40 shrink-0"
+            />
+            <div className="flex-1 min-w-0 text-[11px] text-zinc-300">
+              <div className="font-semibold text-white truncate">Photo attached</div>
+              <div className="text-[10px] text-zinc-400 truncate">
+                {isVault
+                  ? 'Will match against your Master GDoc & Vault'
+                  : 'e.g., "Schedule this assignment" or "Make an Anki card"'}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAttachedImage(null)}
+              className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 cursor-pointer"
+              title="Remove photo"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Input */}
         <form
@@ -576,21 +881,53 @@ export default function GlobalGeminiAssistant({
             e.preventDefault();
             void sendMessage();
           }}
-          className={`p-3 border-t flex gap-2 transition-colors duration-200 ${
+          className={`p-3 border-t flex items-center gap-2 transition-colors duration-200 ${
             isVault
               ? 'bg-[#091412] border-emerald-500/30'
               : 'bg-[#0B0C12] border-zinc-800'
           }`}
         >
           <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              void handleAttachFile(f);
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={sending}
+            className={`p-2 rounded-xl border transition cursor-pointer shrink-0 ${
+              attachedImage
+                ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200'
+                : 'bg-[#131521] border-zinc-800 text-zinc-400 hover:text-white hover:border-zinc-700'
+            }`}
+            title="Attach or take a photo (assignment, syllabus, slide) — or paste with Ctrl+V"
+          >
+            <Camera className="h-4 w-4" />
+          </button>
+          <input
             ref={inputRef}
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
+            onPaste={(e) => {
+              const items = Array.from(e.clipboardData?.items || []);
+              const imgItem = items.find((it) => it.type.startsWith('image/'));
+              if (imgItem) {
+                e.preventDefault();
+                void handleAttachFile(imgItem.getAsFile());
+              }
+            }}
             placeholder={
               isVault
                 ? '🔒 Ask strictly from your Master Google Doc & Vault...'
-                : '⚡ Ask anything or tell me to do something in Kevin-OS...'
+                : '⚡ Ask, paste/snap a photo, or tell me to do something...'
             }
             className={`flex-1 bg-[#131521] border rounded-xl px-3 py-2 text-xs text-white focus:outline-none transition ${
               isVault
@@ -600,7 +937,7 @@ export default function GlobalGeminiAssistant({
           />
           <button
             type="submit"
-            disabled={sending || !input.trim()}
+            disabled={sending || (!input.trim() && !attachedImage)}
             className={`px-3.5 py-2 rounded-xl disabled:opacity-50 text-white cursor-pointer transition ${
               isVault
                 ? 'bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400'
