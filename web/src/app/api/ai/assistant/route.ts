@@ -2,9 +2,14 @@ import { NextRequest, NextResponse } from 'next/server';
 import { supabase, supabaseAdmin } from '@/lib/supabase';
 import {
   embedMultimodalContent,
+  parseGeminiJson,
   runGeminiInteraction,
 } from '@/lib/gemini-client';
 import {
+  addPortfolioEntry,
+  completeTask,
+  deleteTask,
+  draftEmail,
   getAnkiOverview,
   getEmailInbox,
   getHabitsData,
@@ -17,36 +22,652 @@ import {
   getWeakSpotsAndErrata,
   getWorkoutsData,
   getWorkoutTemplatesAndProgression,
+  logHabit,
+  rescheduleTask,
+  saveJournalEntry,
   scheduleItem,
+  scheduleWeekModules,
+  syncSemesterGdocToVault,
+  toggleGroceryItem,
 } from '@/lib/kevin-os-tools';
 import { loadStudyTimerData } from '@/lib/study-timer-store';
 import { addDaysToDateStr, getTodayDateStr } from '@/lib/date-utils';
+import { CalendarName } from '@/types/task';
 import { KnowledgeSearchHit } from '@/types/school';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
+export type AssistantMode = 'os' | 'vault';
+
+interface ExecutedActionRecord {
+  tool: string;
+  summary: string;
+  ok: boolean;
+  detail?: string;
+}
+
+interface UnifiedCitation {
+  id: string;
+  title: string;
+  subtitle: string;
+  sourceType: string;
+  slideNumber?: number | null;
+  imageUrl?: string;
+  panoptoUrl?: string;
+  sessionId?: string | null;
+}
+
+const STOP_WORDS = new Set([
+  'what', 'when', 'where', 'which', 'who', 'why', 'how', 'does', 'did', 'are', 'was', 'were',
+  'the', 'and', 'for', 'with', 'from', 'about', 'into', 'onto', 'that', 'this', 'these', 'those',
+  'your', 'mine', 'my', 'our', 'can', 'could', 'would', 'should', 'tell', 'explain', 'summarize',
+  'summary', 'give', 'list', 'compare', 'difference', 'between', 'notes', 'slides', 'lecture',
+  'module', 'master', 'google', 'doc', 'vault', 'school', 'say', 'says', 'mention', 'mentioned',
+  'have', 'has', 'had', 'been', 'being', 'will', 'just', 'like', 'some', 'any', 'all', 'only',
+]);
+
+function extractSearchTerms(query: string): string[] {
+  const cleaned = query
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .split(/\s+/)
+    .map((w) => w.trim())
+    .filter((w) => w.length >= 3 && !STOP_WORDS.has(w));
+  return Array.from(new Set(cleaned)).slice(0, 8);
+}
+
+function scoreTextMatch(text: string, title: string, terms: string[]): number {
+  if (terms.length === 0) return 0;
+  const hayText = text.toLowerCase();
+  const hayTitle = title.toLowerCase();
+  let score = 0;
+  for (const t of terms) {
+    if (hayTitle.includes(t)) score += 3;
+    if (hayText.includes(t)) score += 1;
+  }
+  return score;
+}
+
+function extractRelevantExcerpt(text: string, terms: string[], maxLen = 1600): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  const lower = trimmed.toLowerCase();
+  let bestIdx = -1;
+  for (const t of terms) {
+    const idx = lower.indexOf(t);
+    if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
+      bestIdx = idx;
+    }
+  }
+  if (bestIdx === -1) return trimmed.slice(0, maxLen);
+  const start = Math.max(0, bestIdx - 280);
+  const end = Math.min(trimmed.length, start + maxLen);
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < trimmed.length ? '…' : '';
+  return `${prefix}${trimmed.slice(start, end)}${suffix}`;
+}
+
+async function retrieveStrictSchoolSources(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  sb: any,
+  query: string,
+  historyText: string
+): Promise<{
+  excerpts: Array<{
+    tag: string;
+    title: string;
+    sourceType: string;
+    slideNumber?: number | null;
+    isRedPriority?: boolean;
+    content: string;
+  }>;
+  citations: UnifiedCitation[];
+  searchedCatalogCount: number;
+}> {
+  if (!sb) return { excerpts: [], citations: [], searchedCatalogCount: 0 };
+
+  const combinedQuery = historyText ? `${query} ${historyText.slice(-300)}` : query;
+  const terms = extractSearchTerms(query);
+  const broadTerms = terms.length > 0 ? terms : extractSearchTerms(combinedQuery);
+
+  const [chunkHits, notebooksRes, materialsRes, weakSpotsRes] = await Promise.all([
+    // 1. Hybrid vector + keyword search on Clerkship Knowledge Vault chunks
+    (async (): Promise<KnowledgeSearchHit[]> => {
+      try {
+        const emb = await embedMultimodalContent({ text: combinedQuery }).catch(() => null);
+        if (emb) {
+          const rpc = await sb.rpc('search_school_knowledge', {
+            query_text: query,
+            query_embedding: emb,
+            match_count: 14,
+            only_completed: false,
+            source_filter: null,
+          });
+          if (!rpc.error && Array.isArray(rpc.data) && rpc.data.length > 0) {
+            return rpc.data as KnowledgeSearchHit[];
+          }
+        }
+        // Multi-term keyword fallback across chunks
+        if (broadTerms.length > 0) {
+          const orClauses = broadTerms
+            .slice(0, 4)
+            .flatMap((t) => [`title.ilike.%${t}%`, `content.ilike.%${t}%`])
+            .join(',');
+          const { data: fb } = await sb
+            .from('school_knowledge_chunks')
+            .select(
+              'id, block_id, session_id, source_type, source_id, title, subtitle, content, slide_number, image_url, panopto_url, mcc_tags, is_completed_source'
+            )
+            .or(orClauses)
+            .limit(12);
+          return (fb || []).map((r: Record<string, unknown>) => ({
+            ...(r as unknown as Omit<KnowledgeSearchHit, 'keyword_score' | 'semantic_score' | 'combined_score'>),
+            keyword_score: 0.6,
+            semantic_score: 0,
+            combined_score: 0.6,
+          }));
+        }
+        return [];
+      } catch {
+        return [];
+      }
+    })(),
+
+    // 2. Direct scan of Master Google Doc / synced notebooks + RED discussed-in-class highlights
+    sb
+      .from('school_notebooks')
+      .select('id, session_id, title, user_notes_markdown, ai_generated_json, is_completed')
+      .limit(400)
+      .then((r: { data: unknown[] | null }) => r.data || [])
+      .catch(() => []),
+
+    // 3. Direct scan of uploaded Schulich materials (slides, PDFs, Word docs, transcripts, Nicole's Notes, etc.)
+    sb
+      .from('school_materials')
+      .select('id, session_id, file_name, file_type, category, page_count, extracted_text')
+      .limit(500)
+      .then((r: { data: unknown[] | null }) => r.data || [])
+      .catch(() => []),
+
+    // 4. Kevin's saved Weak Spots & Errata
+    getWeakSpotsAndErrata().catch(() => null),
+  ]);
+
+  const excerpts: Array<{
+    tag: string;
+    title: string;
+    sourceType: string;
+    slideNumber?: number | null;
+    isRedPriority?: boolean;
+    content: string;
+  }> = [];
+  const citations: UnifiedCitation[] = [];
+  const seenCitationKeys = new Set<string>();
+
+  const pushCitation = (c: UnifiedCitation) => {
+    const key = `${c.sourceType}:${c.title}:${c.slideNumber || ''}`.toLowerCase();
+    if (seenCitationKeys.has(key)) return;
+    seenCitationKeys.add(key);
+    citations.push(c);
+  };
+
+  // A. Add top Vault chunk hits (filter out very weak noise if semantic score is tiny and no keywords match)
+  const filteredChunks = chunkHits.filter((h) => {
+    const combined = Number(h.combined_score || 0);
+    const kwScore = scoreTextMatch(String(h.content || ''), String(h.title || ''), broadTerms);
+    return combined >= 0.25 || kwScore >= 1;
+  });
+
+  for (const h of filteredChunks.slice(0, 10)) {
+    const content = String(h.content || '').trim();
+    if (!content) continue;
+    const isRed = /\[DISCUSSED IN CLASS|RED HIGHLIGHT|🔴/i.test(content);
+    const idx = excerpts.length + 1;
+    excerpts.push({
+      tag: `S${idx}`,
+      title: h.title || 'Clerkship Vault Source',
+      sourceType: h.source_type || 'vault',
+      slideNumber: h.slide_number,
+      isRedPriority: isRed,
+      content: content.slice(0, 1500),
+    });
+    pushCitation({
+      id: h.id || `chunk-${idx}`,
+      title: h.title || 'Clerkship Vault',
+      subtitle: h.subtitle || h.source_type || 'Vault',
+      sourceType: h.source_type || 'vault',
+      slideNumber: h.slide_number,
+      imageUrl: h.image_url,
+      panoptoUrl: h.panopto_url,
+      sessionId: h.session_id,
+    });
+  }
+
+  // B. Rank Master Google Doc / Notebooks (including RED discussed-in-class highlights!)
+  const rankedNotebooks = (
+    notebooksRes as Array<{
+      id: string;
+      session_id?: string | null;
+      title?: string;
+      user_notes_markdown?: string;
+      ai_generated_json?: { red_highlights?: string[] } | null;
+    }>
+  )
+    .map((nb) => {
+      const md = String(nb.user_notes_markdown || '').trim();
+      const reds = Array.isArray(nb.ai_generated_json?.red_highlights)
+        ? nb.ai_generated_json!.red_highlights.filter(Boolean)
+        : [];
+      const fullText = [reds.length > 0 ? `RED HIGHLIGHTS: ${reds.join(' | ')}` : '', md]
+        .filter(Boolean)
+        .join('\n');
+      const score = scoreTextMatch(fullText, String(nb.title || ''), broadTerms);
+      // Extra boost if a RED highlight directly matches query terms!
+      const redBonus = reds.length > 0 ? scoreTextMatch(reds.join(' '), '', broadTerms) * 2 : 0;
+      return { nb, md, reds, score: score + redBonus };
+    })
+    .filter((x) => x.score > 0 && (x.md.length > 0 || x.reds.length > 0))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 5);
+
+  for (const { nb, md, reds } of rankedNotebooks) {
+    const idx = excerpts.length + 1;
+    const redBlock =
+      reds.length > 0
+        ? `🔴 DISCUSSED IN CLASS (RED HIGHLIGHTS — PRIORITY #1):\n${reds.map((r) => `- ${r}`).join('\n')}\n\n`
+        : '';
+    const bodyExcerpt = md ? extractRelevantExcerpt(md, broadTerms, 1500) : '';
+    excerpts.push({
+      tag: `S${idx}`,
+      title: nb.title || 'Master Google Doc Notes',
+      sourceType: 'master_gdoc',
+      isRedPriority: reds.length > 0,
+      content: `${redBlock}${bodyExcerpt}`.trim(),
+    });
+    pushCitation({
+      id: `nb-${nb.id}`,
+      title: nb.title || 'Master Google Doc',
+      subtitle: reds.length > 0 ? `Master GDoc · ${reds.length} RED highlights` : 'Master GDoc Notes',
+      sourceType: 'master_gdoc',
+      sessionId: nb.session_id || null,
+    });
+  }
+
+  // C. Rank direct uploaded materials (PDFs, PPTX, DOCX, Nicole's Notes, transcripts)
+  const rankedMaterials = (
+    materialsRes as Array<{
+      id: string;
+      session_id?: string | null;
+      file_name?: string;
+      file_type?: string;
+      category?: string;
+      page_count?: number;
+      extracted_text?: string;
+    }>
+  )
+    .map((m) => {
+      const text = String(m.extracted_text || '').trim();
+      const score = scoreTextMatch(text, String(m.file_name || ''), broadTerms);
+      return { m, text, score };
+    })
+    .filter((x) => x.score > 0 && x.text.length > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 5);
+
+  for (const { m, text } of rankedMaterials) {
+    const idx = excerpts.length + 1;
+    excerpts.push({
+      tag: `S${idx}`,
+      title: m.file_name || 'Uploaded School Material',
+      sourceType: m.category || m.file_type || 'material',
+      content: extractRelevantExcerpt(text, broadTerms, 1500),
+    });
+    pushCitation({
+      id: `mat-${m.id}`,
+      title: m.file_name || 'Uploaded Material',
+      subtitle: `${(m.category || m.file_type || 'file').toUpperCase()}${m.page_count ? ` · ${m.page_count}p` : ''}`,
+      sourceType: m.category || m.file_type || 'material',
+      sessionId: m.session_id || null,
+    });
+  }
+
+  // D. Check matching weak spots / errata
+  if (weakSpotsRes && Array.isArray(weakSpotsRes.weakSpots)) {
+    const matchedWeak = (
+      weakSpotsRes.weakSpots as Array<{ id?: string; concept?: string; notes?: string; block?: string }>
+    )
+      .filter((w) => scoreTextMatch(`${w.concept || ''} ${w.notes || ''}`, w.concept || '', broadTerms) > 0)
+      .slice(0, 3);
+    if (matchedWeak.length > 0) {
+      const idx = excerpts.length + 1;
+      excerpts.push({
+        tag: `S${idx}`,
+        title: 'My Saved Weak Spots & Errata',
+        sourceType: 'weak_spots',
+        content: matchedWeak
+          .map((w) => `- ${w.concept || 'Weak spot'}${w.block ? ` (${w.block})` : ''}: ${w.notes || ''}`)
+          .join('\n'),
+      });
+    }
+  }
+
+  return {
+    excerpts,
+    citations: citations.slice(0, 8),
+    searchedCatalogCount:
+      (notebooksRes as unknown[]).length + (materialsRes as unknown[]).length + chunkHits.length,
+  };
+}
+
+function mightWantOsAction(message: string): boolean {
+  return /\b(schedule|book|add|create|put|set up|remind|complete|check off|mark\b.*\b(done|complete|finished|incomplete)|finish|uncheck|reschedule|move|push|shift|log\b|record|journal|diary|grocery|groceries|costco|draft\b|reply|portfolio|carms|anki\b.*\b(card|flashcard|stage|make|create|add)|stage\b|auto-?schedule|delete\b|remove\b|sync\b.*(gdoc|google doc|vault))\b/i.test(
+    message
+  );
+}
+
+interface PlannedOsAction {
+  tool:
+    | 'schedule_item'
+    | 'complete_task'
+    | 'reschedule_task'
+    | 'delete_task'
+    | 'log_habit'
+    | 'save_journal'
+    | 'toggle_grocery'
+    | 'add_portfolio_entry'
+    | 'draft_email'
+    | 'stage_anki_card'
+    | 'schedule_week_modules'
+    | 'sync_master_gdoc';
+  params: Record<string, unknown>;
+}
+
+async function planAndExecuteOsActions(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  sb: any,
+  message: string,
+  todayStr: string,
+  historyStr: string,
+  quickContextSummary: string
+): Promise<ExecutedActionRecord[]> {
+  if (!mightWantOsAction(message)) return [];
+
+  const plannerPrompt = `You are the Action Planner for Kevin-OS. Decide if Kevin's latest message is explicitly asking you to PERFORM an action/write inside Kevin-OS (as opposed to only asking a question or requesting analysis/advice).
+Today's date: ${todayStr} (America/New_York).
+Protected sleep rule: NEVER schedule anything between 11:00 PM (23:00) and 7:00 AM (07:00).
+
+AVAILABLE ACTIONS (return JSON: { "actions": [ ... ] }; return { "actions": [] } if Kevin is only asking a question or chatting):
+1. "schedule_item": { "title": string, "date": "YYYY-MM-DD", "time": "h:mm AM/PM" (optional — omit to auto-pick open slot), "durationMins": number (default 60), "calendar": "School"|"Kevin Nguyen"|"Family"|"Volunteering", "autoFindEmptySlot": boolean, "isStandaloneEvent": boolean, "description": string }
+2. "complete_task": { "title": string, "completed": boolean, "calendarName": "School"|"Kevin Nguyen"|"Family"|"Volunteering" }
+3. "reschedule_task": { "title": string, "newDate": "YYYY-MM-DD", "newTime": "h:mm AM/PM" (optional), "durationMins": number (optional), "autoFindEmptySlot": boolean, "calendarName": "School"|"Kevin Nguyen"|"Family"|"Volunteering" }
+4. "delete_task": { "title": string, "calendarName": "School"|"Kevin Nguyen"|"Family"|"Volunteering" } — ONLY if user explicitly asks to delete/remove a specific task/event.
+5. "log_habit": { "habit": "Wake Up On Time"|"Gym Workout"|"Journaling"|"Anki", "completed": boolean, "date": "YYYY-MM-DD" }
+6. "save_journal": { "entry": string, "date": "YYYY-MM-DD", "mode": "append"|"replace" }
+7. "toggle_grocery": { "itemName": string, "isChecked": boolean }
+8. "add_portfolio_entry": { "title": string, "category": string, "organization": string, "role": string, "hours": number, "description": string }
+9. "draft_email": { "to": string[], "subject": string, "bodyText": string, "account": string (optional) } — ALWAYS creates a draft for Kevin to review (never sends).
+10. "stage_anki_card": { "front": string, "extra": string, "deckName": string }
+11. "schedule_week_modules": { "startDate": "YYYY-MM-DD", "endDate": "YYYY-MM-DD", "dryRun": boolean } — set dryRun=false only when user explicitly asks to auto-schedule/commit them now.
+12. "sync_master_gdoc": { "semesterKey": "winter-2027"|"fall-2026" }
+
+CONTEXT SNIPPET:
+${quickContextSummary.slice(0, 3000)}
+
+${historyStr ? `RECENT CHAT:\n${historyStr.slice(-1200)}\n\n` : ''}KEVIN'S LATEST MESSAGE:
+${message}
+
+Respond ONLY with valid JSON: { "actions": PlannedAction[] }`;
+
+  try {
+    const planRes = await runGeminiInteraction({
+      tier: 'in_app',
+      input: plannerPrompt,
+      temperature: 0.05,
+      jsonMode: true,
+    });
+    const parsed = parseGeminiJson<{ actions?: PlannedOsAction[] }>(planRes.text);
+    const planned = Array.isArray(parsed?.actions) ? parsed.actions.slice(0, 4) : [];
+    if (planned.length === 0) return [];
+
+    const results: ExecutedActionRecord[] = [];
+    for (const act of planned) {
+      const p = act.params || {};
+      try {
+        if (act.tool === 'schedule_item') {
+          const title = String(p.title || '').trim();
+          if (!title) continue;
+          const res = await scheduleItem({
+            title,
+            date: p.date ? String(p.date) : todayStr,
+            time: p.time ? String(p.time) : undefined,
+            durationMins: p.durationMins ? Number(p.durationMins) : 60,
+            calendar: (p.calendar as CalendarName) || 'School',
+            autoFindEmptySlot: p.autoFindEmptySlot !== false && !p.time,
+            isStandaloneEvent: Boolean(p.isStandaloneEvent),
+            description: p.description ? String(p.description) : undefined,
+          });
+          results.push({
+            tool: 'schedule_item',
+            ok: Boolean(res?.success !== false),
+            summary: `Scheduled "${title}" on ${res.scheduledDate} at ${res.scheduledTime} (${res.durationMins}m · ${res.calendar})`,
+            detail: res.slotReasoning || undefined,
+          });
+        } else if (act.tool === 'complete_task') {
+          const title = String(p.title || '').trim();
+          if (!title) continue;
+          const completed = p.completed !== false;
+          const res = await completeTask({
+            title,
+            completed,
+            calendarName: p.calendarName as CalendarName | undefined,
+          });
+          results.push({
+            tool: 'complete_task',
+            ok: Boolean(res?.success !== false),
+            summary: `${completed ? 'Completed' : 'Reopened'} "${title}" across Kevin-OS, Google Tasks & Calendar`,
+          });
+        } else if (act.tool === 'reschedule_task') {
+          const title = String(p.title || '').trim();
+          const newDate = String(p.newDate || todayStr);
+          if (!title) continue;
+          const res = await rescheduleTask({
+            title,
+            newDate,
+            newTime: p.newTime ? String(p.newTime) : undefined,
+            durationMins: p.durationMins ? Number(p.durationMins) : undefined,
+            autoFindEmptySlot: p.autoFindEmptySlot === true || !p.newTime,
+            calendarName: p.calendarName as CalendarName | undefined,
+          });
+          results.push({
+            tool: 'reschedule_task',
+            ok: Boolean(res?.success !== false),
+            summary: `Rescheduled "${title}" to ${newDate}${p.newTime ? ` at ${String(p.newTime)}` : ' (open slot)'}`,
+          });
+        } else if (act.tool === 'delete_task') {
+          const title = String(p.title || '').trim();
+          if (!title) continue;
+          const res = await deleteTask({
+            title,
+            calendarName: p.calendarName as CalendarName | undefined,
+          });
+          results.push({
+            tool: 'delete_task',
+            ok: Boolean(res?.success !== false),
+            summary: `Removed "${title}" from Kevin-OS, Google Tasks & Calendar`,
+          });
+        } else if (act.tool === 'log_habit') {
+          const rawHabit = String(p.habit || '');
+          const validHabits = ['Wake Up On Time', 'Gym Workout', 'Journaling', 'Anki'] as const;
+          const matchedHabit = validHabits.find(
+            (h) => h.toLowerCase() === rawHabit.toLowerCase()
+          );
+          if (!matchedHabit) continue;
+          const completed = p.completed !== false;
+          const res = await logHabit({
+            habit: matchedHabit,
+            completed,
+            date: p.date ? String(p.date) : todayStr,
+          });
+          results.push({
+            tool: 'log_habit',
+            ok: Boolean(res?.success !== false),
+            summary: `${completed ? 'Logged' : 'Unchecked'} habit "${matchedHabit}" (${p.date ? String(p.date) : todayStr})`,
+          });
+        } else if (act.tool === 'save_journal') {
+          const entry = String(p.entry || '').trim();
+          if (!entry) continue;
+          const res = await saveJournalEntry({
+            entry,
+            date: p.date ? String(p.date) : undefined,
+            mode: p.mode === 'replace' ? 'replace' : 'append',
+          });
+          results.push({
+            tool: 'save_journal',
+            ok: Boolean(res?.success !== false),
+            summary: `Saved journal note (${p.date ? String(p.date) : todayStr})`,
+          });
+        } else if (act.tool === 'toggle_grocery') {
+          const itemName = String(p.itemName || '').trim();
+          if (!itemName) continue;
+          const isChecked = p.isChecked !== false;
+          const res = await toggleGroceryItem({ itemName, isChecked });
+          results.push({
+            tool: 'toggle_grocery',
+            ok: Boolean(res?.success !== false),
+            summary: res?.success === false
+              ? String(res.error || `Could not find grocery item "${itemName}"`)
+              : `${isChecked ? 'Checked off' : 'Unchecked'} "${itemName}" on grocery list`,
+          });
+        } else if (act.tool === 'add_portfolio_entry') {
+          const title = String(p.title || '').trim();
+          if (!title) continue;
+          const res = await addPortfolioEntry({
+            title,
+            category: p.category ? String(p.category) : 'Leadership',
+            organization: p.organization ? String(p.organization) : '',
+            role: p.role ? String(p.role) : '',
+            hours: p.hours ? Number(p.hours) : undefined,
+            description: p.description ? String(p.description) : '',
+          });
+          results.push({
+            tool: 'add_portfolio_entry',
+            ok: Boolean(res?.success !== false),
+            summary: `Added CaRMS portfolio entry "${title}"`,
+          });
+        } else if (act.tool === 'draft_email') {
+          const bodyText = String(p.bodyText || '').trim();
+          if (!bodyText) continue;
+          const res = await draftEmail({
+            to: Array.isArray(p.to) ? p.to.map(String) : undefined,
+            subject: p.subject ? String(p.subject) : '(No Subject)',
+            bodyText,
+            account: p.account ? String(p.account) : undefined,
+            rationale: 'Drafted by Kevin-OS Gemini Assistant',
+          });
+          results.push({
+            tool: 'draft_email',
+            ok: Boolean(res && !('error' in res && res.error)),
+            summary: `Created email draft "${p.subject ? String(p.subject) : '(No Subject)'}" (not sent — ready for review)`,
+          });
+        } else if (act.tool === 'stage_anki_card' && sb) {
+          const front = String(p.front || '').trim();
+          if (!front) continue;
+          const deckName = String(p.deckName || 'Schulich').trim();
+          const extra = String(p.extra || '').trim();
+          await sb.from('anki_staged_proposals').insert({
+            proposal_type: 'new_cards',
+            title: `Assistant Pearl Card → ${deckName}`,
+            source_label: 'Kevin-OS Global Assistant',
+            deck_name: deckName,
+            reasoning: 'Staged directly from Kevin-OS Gemini Assistant.',
+            payload: {
+              cards: [
+                {
+                  deckName,
+                  modelName: /\{\{c\d+::/.test(front) ? 'Cloze' : 'Basic',
+                  front,
+                  back: '',
+                  extra,
+                  tags: ['source::assistant', 'new'],
+                },
+              ],
+            },
+            status: 'pending',
+          });
+          results.push({
+            tool: 'stage_anki_card',
+            ok: true,
+            summary: `Staged Anki flashcard into "${deckName}" Approval Inbox`,
+          });
+        } else if (act.tool === 'schedule_week_modules') {
+          const res = await scheduleWeekModules({
+            startDate: p.startDate ? String(p.startDate) : todayStr,
+            endDate: p.endDate ? String(p.endDate) : addDaysToDateStr(todayStr, 6),
+            dryRun: Boolean(p.dryRun),
+          });
+          results.push({
+            tool: 'schedule_week_modules',
+            ok: Boolean(res?.success !== false),
+            summary: `${p.dryRun ? 'Previewed' : 'Auto-scheduled'} ${res?.scheduledCount ?? 0} online module(s)`,
+          });
+        } else if (act.tool === 'sync_master_gdoc') {
+          const sem = p.semesterKey === 'fall-2026' ? 'fall-2026' : 'winter-2027';
+          const res = await syncSemesterGdocToVault({ semesterKey: sem });
+          results.push({
+            tool: 'sync_master_gdoc',
+            ok: Boolean(res?.success !== false),
+            summary: `Synced Master Google Doc (${sem}) into Clerkship Vault`,
+          });
+        }
+      } catch (toolErr: unknown) {
+        results.push({
+          tool: act.tool,
+          ok: false,
+          summary: `Action "${act.tool}" failed`,
+          detail: toolErr instanceof Error ? toolErr.message : String(toolErr),
+        });
+      }
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
 /**
  * POST /api/ai/assistant
- * All-Access Kevin-OS Global Gemini Assistant powering the persistent ⌘J drawer across
- * Kevin-OS Web, iPhone PWA, and the Electron Desktop App.
- * Dynamically grounds answers across EVERY module in Kevin-OS:
- * Health & Sleep · Workouts · Tasks & Google Calendar · Study Timer · Habits ·
- * Meals & Groceries · Daily Journal · CaRMS Portfolio · Email Hub · Anki · Clerkship Vault.
+ * Dual-mode Kevin-OS Global Gemini Assistant powering the persistent ⌘J drawer:
+ *  - mode: 'os'    -> All-Access OS Assistant (general Q&A + live data across every Kevin-OS module + real OS actions)
+ *  - mode: 'vault' -> Strict School Vault Only (answers EXCLUSIVELY from Kevin's Master Google Doc, uploaded slides/docs, & Clerkship Vault)
  */
 export async function POST(req: NextRequest) {
   try {
     const sb = supabaseAdmin || supabase;
     const body = (await req.json().catch(() => ({}))) as {
       message?: string;
+      mode?: AssistantMode;
       pathname?: string;
       pageContext?: string;
       history?: Array<{ role: 'user' | 'assistant'; text: string }>;
-      quickAction?: 'stage_anki_pearl' | 'schedule_study_block';
+      quickAction?: 'stage_anki_pearl' | 'schedule_study_block' | 'sync_master_gdoc';
       actionPayload?: Record<string, unknown>;
     };
 
-    // Optional direct 1-click actions invoked from Assistant reply cards
+    // Direct 1-click quick actions from UI buttons
+    if (body.quickAction === 'sync_master_gdoc') {
+      const sem = body.actionPayload?.semesterKey === 'fall-2026' ? 'fall-2026' : 'winter-2027';
+      const syncRes = await syncSemesterGdocToVault({ semesterKey: sem });
+      return NextResponse.json({
+        success: Boolean(syncRes?.success !== false),
+        synced: syncRes,
+        message:
+          syncRes?.success === false
+            ? syncRes?.error || 'Could not sync Master Google Doc.'
+            : `Synced Master Google Doc (${sem}) into your Clerkship Vault!`,
+      });
+    }
+
     if (body.quickAction === 'stage_anki_pearl' && sb) {
       const front = String(body.actionPayload?.front || '').trim();
       const extra = String(body.actionPayload?.extra || '').trim();
@@ -100,15 +721,90 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Message is required.' }, { status: 400 });
     }
 
+    const mode: AssistantMode = body.mode === 'vault' ? 'vault' : 'os';
     const pathname = String(body.pathname || '/');
     const todayStr = getTodayDateStr();
-    const recentChatText = (body.history || [])
+    const recentHistory = (body.history || []).slice(-8);
+    const recentChatText = recentHistory
       .slice(-4)
       .map((h) => h.text)
       .join(' ');
+    const historyStr = recentHistory
+      .map((h) => `${h.role === 'user' ? 'Kevin' : 'Assistant'}: ${h.text}`)
+      .join('\n\n');
+
+    // =========================================================================
+    // MODE A: STRICT SCHOOL VAULT ONLY (Master GDoc + Uploaded Slides/Docs + Clerkship Vault)
+    // =========================================================================
+    if (mode === 'vault') {
+      const { excerpts, citations, searchedCatalogCount } = await retrieveStrictSchoolSources(
+        sb,
+        message,
+        recentChatText
+      );
+
+      if (excerpts.length === 0) {
+        return NextResponse.json({
+          success: true,
+          mode: 'vault',
+          notFoundInVault: true,
+          sourceCount: 0,
+          domainsAccessed: ['Master GDoc & Vault (0 matches)'],
+          vaultCitations: [],
+          executedActions: [],
+          reply: `**Not found in your Master Google Doc or Clerkship Vault.**\n\nI searched across ${searchedCatalogCount} indexed Schulich sources (Master Google Doc notes, uploaded slides/PDFs/Word docs, transcripts, and Clerkship Vault chunks) and found no excerpts matching this question.\n\n- Click **Sync GDoc** above if you recently added notes to your Master Google Doc.\n- Upload the lecture slides/PDF in **Lectures & Files** or **Notebook Workspace** to index them.\n- Or switch to **⚡ OS Assistant** if you want a general medical answer outside your Schulich resources.`,
+        });
+      }
+
+      const sourceBlock = excerpts
+        .map(
+          (ex) =>
+            `[${ex.tag} · ${ex.sourceType.toUpperCase()} · ${ex.title}${
+              ex.slideNumber ? ` · Slide/Page ${ex.slideNumber}` : ''
+            }${ex.isRedPriority ? ' · 🔴 DISCUSSED IN CLASS (RED)' : ''}]\n${ex.content}`
+        )
+        .join('\n\n---\n\n');
+
+      const vaultSystemInstruction = `You are Kevin Nguyen's STRICT Source-Only Schulich Medicine Study Assistant ("School Vault Only" mode inside Kevin-OS).
+CRITICAL ZERO-HALLUCINATION RULES — FOLLOW WITHOUT EXCEPTION:
+1. Answer EXCLUSIVELY using facts, definitions, mechanisms, thresholds, drug names, and details explicitly present in the RETRIEVED SCHOOL SOURCES below (Kevin's Master Google Doc, uploaded slides/PDFs/readings, transcripts, and Clerkship Knowledge Vault).
+2. NEVER add outside medical knowledge, textbook facts, or assumptions from general LLM training.
+3. If the retrieved sources only partially answer the question, report ONLY what is in the sources, and explicitly state: **"Not covered in your current Master Google Doc / Vault resources:"** followed by what was missing.
+4. Prioritize **🔴 DISCUSSED IN CLASS (RED)** highlighted points first — Kevin marks professor-emphasized exam material in red.
+5. Cite every factual point inline with its source tag & title, e.g. \`[S1: Cardiac Electrical Physiology · Slide 12]\` or \`[S2: Master GDoc]\`.
+6. Keep formatting clean, concise, and high-yield (headings + bullets + **bold key terms**).`;
+
+      const aiRes = await runGeminiInteraction({
+        tier: 'in_app',
+        systemInstruction: vaultSystemInstruction,
+        input: [
+          `RETRIEVED SCHOOL SOURCES (${excerpts.length} excerpts from Kevin's Master Google Doc, uploaded files & Clerkship Vault):\n\n${sourceBlock}`,
+          historyStr ? `RECENT STUDY THREAD:\n${historyStr}` : '',
+          `KEVIN'S STUDY QUESTION:\n${message}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+        temperature: 0.1,
+      });
+
+      return NextResponse.json({
+        success: true,
+        mode: 'vault',
+        notFoundInVault: false,
+        sourceCount: excerpts.length,
+        reply: aiRes.text,
+        modelUsed: aiRes.modelUsed,
+        domainsAccessed: [`School Vault Only (${excerpts.length} sources)`],
+        vaultCitations: citations,
+        executedActions: [],
+      });
+    }
+
+    // =========================================================================
+    // MODE B: ALL-ACCESS OS ASSISTANT (General Q&A + All Live Data + Real OS Actions)
+    // =========================================================================
     const combinedIntent = `${message} ${recentChatText}`.toLowerCase();
 
-    // Smart multi-domain routing (always includes lightweight broad context for general check-ins!)
     const isBroadOverview =
       /overview|summary|how am i doing|check[- ]?in|brief|status|dashboard|everything|all my|recap|this week|today\b/i.test(
         message
@@ -136,7 +832,7 @@ export async function POST(req: NextRequest) {
       pathname.startsWith('/tasks') ||
       pathname.startsWith('/ai') ||
       pathname.startsWith('/school') ||
-      /\b(schedule|calendar|task|tasks|today|tomorrow|yesterday|week|plan|due|deadline|timeblock|event|class|classes|module|modules|free|busy|slot|upcoming|overdue|agenda|elentra|exam|progress\s*test|pt\s*\d)\b/i.test(
+      /\b(schedule|calendar|task|tasks|today|tomorrow|yesterday|week|plan|due|deadline|timeblock|event|class|classes|module|modules|free|busy|slot|upcoming|overdue|agenda|elentra|exam|progress\s*test|pt\s*\d|reschedule|complete|check off|delete|remove)\b/i.test(
         combinedIntent
       );
 
@@ -153,7 +849,7 @@ export async function POST(req: NextRequest) {
       isBroadOverview ||
       pathname.startsWith('/habits') ||
       pathname.startsWith('/review') ||
-      /\b(habit|habits|streak|streaks|consistenc|wake\s*up|routine)\b/i.test(combinedIntent);
+      /\b(habit|habits|streak|streaks|consistenc|wake\s*up|routine|log\b)\b/i.test(combinedIntent);
 
     const wantsMeals =
       pathname.startsWith('/meals') ||
@@ -196,7 +892,6 @@ export async function POST(req: NextRequest) {
 
     const domainsAccessed: string[] = [];
 
-    // Fetch ALL relevant Kevin-OS domains concurrently!
     const [
       healthCtx,
       workoutsCtx,
@@ -286,26 +981,14 @@ export async function POST(req: NextRequest) {
               const rpc = await sb.rpc('search_school_knowledge', {
                 query_text: message,
                 query_embedding: emb,
-                match_count: 6,
+                match_count: 5,
                 only_completed: false,
                 source_filter: null,
               });
               if (!rpc.error && Array.isArray(rpc.data)) {
                 return rpc.data as KnowledgeSearchHit[];
               }
-              const { data: fb } = await sb
-                .from('school_knowledge_chunks')
-                .select(
-                  'id, block_id, session_id, source_type, source_id, title, subtitle, content, slide_number, image_url, panopto_url, mcc_tags, is_completed_source'
-                )
-                .or(`title.ilike.%${message.slice(0, 40)}%,content.ilike.%${message.slice(0, 40)}%`)
-                .limit(5);
-              return (fb || []).map((r) => ({
-                ...(r as Omit<KnowledgeSearchHit, 'keyword_score' | 'semantic_score' | 'combined_score'>),
-                keyword_score: 0.5,
-                semantic_score: 0,
-                combined_score: 0.5,
-              }));
+              return [];
             } catch {
               return [];
             }
@@ -313,10 +996,34 @@ export async function POST(req: NextRequest) {
         : Promise.resolve([] as KnowledgeSearchHit[]),
     ]);
 
+    // Execute live Kevin-OS actions when requested (schedule, complete, reschedule, habits, journal, groceries, draft email, Anki card, etc.)
+    const actionPlannerContext = [
+      scheduleCtx ? `SCHEDULE/TASKS: ${JSON.stringify(scheduleCtx).slice(0, 1500)}` : '',
+      mealsCtx ? `GROCERIES: ${JSON.stringify(mealsCtx).slice(0, 800)}` : '',
+      habitsCtx ? `HABITS: ${JSON.stringify(habitsCtx).slice(0, 500)}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const executedActions = await planAndExecuteOsActions(
+      sb,
+      message,
+      todayStr,
+      historyStr,
+      actionPlannerContext
+    );
+
     const contextBlocks: string[] = [];
 
     if (body.pageContext) {
       contextBlocks.push(`CURRENT SCREEN CONTEXT:\n${body.pageContext.slice(0, 3000)}`);
+    }
+
+    if (executedActions.length > 0) {
+      domainsAccessed.push('Live OS Action');
+      contextBlocks.push(
+        `ACTIONS JUST EXECUTED INSIDE KEVIN-OS:\n${JSON.stringify(executedActions, null, 2)}`
+      );
     }
 
     if (healthCtx) {
@@ -420,18 +1127,14 @@ export async function POST(req: NextRequest) {
       contextBlocks.push(`RETRIEVED CLERKSHIP KNOWLEDGE VAULT MATCHES:\n${vaultText}`);
     }
 
-    const systemInstruction = `You are the built-in All-Access Global Gemini Assistant inside Kevin-OS (Kevin Nguyen's complete personal operating system for Schulich Medicine & Dentistry, health/sleep biometrics, workouts, tasks/calendar, study timer, habits, meal prep, daily journal, CaRMS portfolio, email, and Anki).
+    const systemInstruction = `You are the built-in All-Access OS Assistant inside Kevin-OS (Kevin Nguyen's complete personal operating system for Schulich Medicine & Dentistry, health/sleep biometrics, workouts, tasks/calendar, study timer, habits, meal prep, daily journal, CaRMS portfolio, email, and Anki).
+- Current Mode: ⚡ OS ASSISTANT (general questions + full live Kevin-OS data + direct Kevin-OS actions).
 - Today's date: ${todayStr} (America/New_York) · Current page: ${pathname}
-- You have direct read access to ALL of Kevin's live Kevin-OS data provided below. Always answer directly from his actual numbers, dates, monthly rollups, logs, tasks, workouts, emails, and notes—NEVER fabricate metrics or claim you don't have access when the data is provided below.
-- When analyzing monthly/date-range health or sleep stats (e.g. November & December sleep averages), report exact averages, day counts tracked, and notable trends from the provided monthlyRollups and dailyMetrics (and if a month has 0 tracked days, state that clearly).
+- You have direct access to ALL of Kevin's live Kevin-OS data provided below AND you can execute live actions inside Kevin-OS (if "ACTIONS JUST EXECUTED INSIDE KEVIN-OS" appears below, clearly confirm what was done — or explain cleanly if an action failed).
+- Always answer directly from Kevin's real numbers, dates, monthly rollups, logs, tasks, workouts, emails, and notes — NEVER fabricate metrics.
+- You may also answer general knowledge / everyday / medical questions freely in this mode (if Kevin wants strictly Schulich-source-only study answers, he can switch to "School Vault Only" mode).
 - Protected sleep rule: NEVER recommend scheduling between 11:00 PM and 7:00 AM.
-- When answering medical school questions, ground strictly in Kevin's retrieved Clerkship Knowledge Vault slides/notes first (citing the lecture & slide number) and flag any general medical knowledge outside his slides with †.
-- Keep replies concise, crisp, scannable (clean headings + bullets + **bold key numbers/terms**).`;
-
-    const historyStr = (body.history || [])
-      .slice(-10)
-      .map((h) => `${h.role === 'user' ? 'Kevin' : 'Assistant'}: ${h.text}`)
-      .join('\n\n');
+- Keep replies concise, crisp, and scannable (clean headings + bullets + **bold key numbers/terms**).`;
 
     const promptParts = [
       ...contextBlocks,
@@ -448,9 +1151,11 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       success: true,
+      mode: 'os',
       reply: aiRes.text,
       modelUsed: aiRes.modelUsed,
       domainsAccessed: Array.from(new Set(domainsAccessed)),
+      executedActions,
       vaultCitations: vaultHits.slice(0, 4).map((h) => ({
         id: h.id,
         title: h.title,
