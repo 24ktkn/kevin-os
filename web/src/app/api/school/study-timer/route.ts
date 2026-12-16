@@ -472,12 +472,34 @@ export async function PATCH(req: NextRequest) {
     }
 
     if (kind === 'session') {
-      const patch: Partial<{ project_id: string; notes: string }> = {};
+      const patch: Partial<{
+        project_id: string;
+        notes: string;
+        duration_seconds: number;
+        started_at: string;
+      }> = {};
       if (typeof body.project_id === 'string' && body.project_id.trim()) {
         patch.project_id = body.project_id.trim();
       }
       if (typeof body.notes === 'string') {
         patch.notes = body.notes.trim().slice(0, 600);
+      }
+      let durationUpdated = false;
+      if (body.duration_seconds !== undefined) {
+        const nextDur = Math.round(Number(body.duration_seconds));
+        if (Number.isFinite(nextDur) && nextDur >= 60) {
+          patch.duration_seconds = nextDur;
+          durationUpdated = true;
+          // Keep retroactive started_at aligned with ended_at - duration_seconds for live sessions
+          const existingData = await loadStudyTimerData();
+          const existingSess = existingData.sessions.find((s) => s.id === id);
+          if (existingSess && existingSess.mode !== 'manual') {
+            const endMs = Date.parse(existingSess.ended_at);
+            if (Number.isFinite(endMs)) {
+              patch.started_at = new Date(endMs - nextDur * 1000).toISOString();
+            }
+          }
+        }
       }
 
       const updated = await updateStudySession(id, patch);
@@ -486,7 +508,7 @@ export async function PATCH(req: NextRequest) {
       }
 
       const fresh = await loadStudyTimerData();
-      // Keep Google Calendar event title/notes in sync if this session already posted to calendar
+      // Keep Google Calendar event title/notes/duration in sync if this session already posted to calendar
       if (updated.calendar_synced && updated.calendar_event_id) {
         const calendarApi = getGoogleCalendarClient();
         const proj = fresh.projects.find((p) => p.id === updated.project_id);
@@ -508,6 +530,7 @@ export async function PATCH(req: NextRequest) {
                 summary: bodyPatch.summary,
                 description: bodyPatch.description,
                 colorId: bodyPatch.colorId,
+                ...(durationUpdated ? { start: bodyPatch.start, end: bodyPatch.end } : {}),
               },
             })
             .catch(() => {});

@@ -563,8 +563,9 @@ export default function StudyTimerTab() {
   // Sync draft updates when Kevin switches project, edits note, or toggles options mid-session
   const patchDraft = useCallback((updater: (prev: ActiveStudyDraft) => ActiveStudyDraft) => {
     setDraft((prev) => {
-      if (!prev) return prev;
-      const next = updater(prev);
+      const latest = loadActiveStudyDraftLocal() || prev;
+      if (!latest) return latest;
+      const next = updater(latest);
       saveActiveStudyDraftLocal(next);
       return next;
     });
@@ -630,12 +631,13 @@ export default function StudyTimerTab() {
   }, [currentProject, idleMode, pomoConfig, timerPresetMins, notes, syncToCalendar, chimeEnabled, showToast]);
 
   const handlePause = useCallback(() => {
-    if (!draft || !draft.runningSinceMs) return;
+    const latest = loadActiveStudyDraftLocal() || draft;
+    if (!latest || !latest.runningSinceMs) return;
     const now = Date.now();
-    const added = Math.max(0, (now - draft.runningSinceMs) / 1000);
+    const added = Math.max(0, (now - latest.runningSinceMs) / 1000);
     const next: ActiveStudyDraft = {
-      ...draft,
-      accumulatedSeconds: draft.accumulatedSeconds + added,
+      ...latest,
+      accumulatedSeconds: latest.accumulatedSeconds + added,
       runningSinceMs: null,
       pausedSinceMs: now,
     };
@@ -645,15 +647,16 @@ export default function StudyTimerTab() {
   }, [draft]);
 
   const handleResume = useCallback(() => {
-    if (!draft || draft.runningSinceMs) return;
+    const latest = loadActiveStudyDraftLocal() || draft;
+    if (!latest || latest.runningSinceMs) return;
     unlockWorkoutAudio();
     playSetCompleteTick();
     const now = Date.now();
-    const addedPause = draft.pausedSinceMs ? Math.max(0, (now - draft.pausedSinceMs) / 1000) : 0;
+    const addedPause = latest.pausedSinceMs ? Math.max(0, (now - latest.pausedSinceMs) / 1000) : 0;
     const next: ActiveStudyDraft = {
-      ...draft,
+      ...latest,
       runningSinceMs: now,
-      pausedAccumulatedSeconds: draft.pausedAccumulatedSeconds + addedPause,
+      pausedAccumulatedSeconds: latest.pausedAccumulatedSeconds + addedPause,
       pausedSinceMs: null,
     };
     setNowMs(now);
@@ -675,13 +678,14 @@ export default function StudyTimerTab() {
   };
 
   const handleFinishAndLog = async () => {
-    if (!draft || savingSession) return;
+    const activeDraft = loadActiveStudyDraftLocal() || draft;
+    if (!activeDraft || savingSession) return;
     const now = Date.now();
-    const finalElapsed = computeDraftTotalFocusSeconds(draft, now);
-    const finalPaused = computeDraftPausedSeconds(draft, now);
+    const finalElapsed = computeDraftTotalFocusSeconds(activeDraft, now);
+    const finalPaused = computeDraftPausedSeconds(activeDraft, now);
 
     // If every Pomodoro focus round was already auto-logged and 0s left unlogged, just close the sitting cleanly
-    if (draft.mode === 'pomodoro' && draft.pomo && finalElapsed < 1) {
+    if (activeDraft.mode === 'pomodoro' && activeDraft.pomo && finalElapsed < 1) {
       setDraft(null);
       saveActiveStudyDraftLocal(null);
       setNotes('');
@@ -692,7 +696,7 @@ export default function StudyTimerTab() {
     const safeFinalElapsed = Math.max(1, finalElapsed);
     if (safeFinalElapsed < 15) {
       const ok = window.confirm(
-        `Only ${safeFinalElapsed}s of focus elapsed. Log this short session to ${draft.projectName} anyway?`
+        `Only ${safeFinalElapsed}s of focus elapsed. Log this short session to ${activeDraft.projectName} anyway?`
       );
       if (!ok) return;
     }
@@ -701,15 +705,15 @@ export default function StudyTimerTab() {
     try {
       const endIso = new Date(now).toISOString();
       const startIso = new Date(now - Math.max(60, safeFinalElapsed) * 1000).toISOString();
-      const targetProj = projectById.get(draft.projectId);
+      const targetProj = projectById.get(activeDraft.projectId);
       const targetCal = targetProj?.calendar_name || 'School';
 
       let finalNotes = notes.trim();
-      if (draft.mode === 'pomodoro' && draft.pomo) {
+      if (activeDraft.mode === 'pomodoro' && activeDraft.pomo) {
         const currentFocusActive =
-          draft.pomo.phase === 'focus' && computeDraftElapsedSeconds(draft, now) >= 30 ? 1 : 0;
-        const roundsLogged = Math.max(1, draft.pomo.unloggedRounds + currentFocusActive);
-        const tag = `Pomodoro · ${roundsLogged} round${roundsLogged === 1 ? '' : 's'} (${draft.pomo.config.focusMins}/${draft.pomo.config.shortBreakMins})`;
+          activeDraft.pomo.phase === 'focus' && computeDraftElapsedSeconds(activeDraft, now) >= 30 ? 1 : 0;
+        const roundsLogged = Math.max(1, activeDraft.pomo.unloggedRounds + currentFocusActive);
+        const tag = `Pomodoro · ${roundsLogged} round${roundsLogged === 1 ? '' : 's'} (${activeDraft.pomo.config.focusMins}/${activeDraft.pomo.config.shortBreakMins})`;
         finalNotes = finalNotes ? `${finalNotes} · ${tag}` : tag;
       }
 
@@ -718,15 +722,15 @@ export default function StudyTimerTab() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'log_session',
-          project_id: draft.projectId,
-          mode: draft.mode,
+          project_id: activeDraft.projectId,
+          mode: activeDraft.mode,
           duration_seconds: safeFinalElapsed,
           paused_seconds: finalPaused,
           target_seconds:
-            draft.mode === 'timer'
-              ? draft.targetSeconds
-              : draft.mode === 'pomodoro' && draft.pomo
-              ? draft.pomo.config.focusMins * 60
+            activeDraft.mode === 'timer'
+              ? activeDraft.targetSeconds
+              : activeDraft.mode === 'pomodoro' && activeDraft.pomo
+              ? activeDraft.pomo.config.focusMins * 60
               : null,
           started_at: startIso,
           ended_at: endIso,
@@ -748,20 +752,21 @@ export default function StudyTimerTab() {
 
       const loggedStr = formatTotalDuration(safeFinalElapsed, true);
       const totalStr = formatTotalDuration(data.runningTotalSeconds || safeFinalElapsed, true);
+      const pausedSuffix = finalPaused >= 30 ? ` (${formatTotalDuration(finalPaused)} paused excluded)` : '';
       if (syncToCalendar && data.calendarSynced) {
         showToast(
           'success',
-          `Logged ${loggedStr} to ${draft.projectEmoji} ${draft.projectName} (total: ${totalStr}) & added timeblock to Google Calendar (${targetCal})!`
+          `Logged ${loggedStr}${pausedSuffix} to ${activeDraft.projectEmoji} ${activeDraft.projectName} (total: ${totalStr}) & added timeblock to Google Calendar (${targetCal})!`
         );
       } else if (syncToCalendar && data.calendarError) {
         showToast(
           'warn',
-          `Logged ${loggedStr} to ${draft.projectName} (total: ${totalStr}), but Calendar sync hit an error: ${data.calendarError}`
+          `Logged ${loggedStr}${pausedSuffix} to ${activeDraft.projectName} (total: ${totalStr}), but Calendar sync hit an error: ${data.calendarError}`
         );
       } else {
         showToast(
           'success',
-          `Logged ${loggedStr} to ${draft.projectEmoji} ${draft.projectName} (total: ${totalStr}).`
+          `Logged ${loggedStr}${pausedSuffix} to ${activeDraft.projectEmoji} ${activeDraft.projectName} (total: ${totalStr}).`
         );
       }
     } catch (err) {
@@ -1024,6 +1029,47 @@ export default function StudyTimerTab() {
     }
   };
 
+  const handleEditSessionDuration = async (sess: StudyTimerSession) => {
+    const currentMins = Math.max(1, Math.round(sess.duration_seconds / 60));
+    const raw = window.prompt(
+      `Edit active study duration in minutes (current: ${currentMins}m = ${formatTotalDuration(
+        sess.duration_seconds
+      )}${sess.paused_seconds >= 30 ? `; ${formatTotalDuration(sess.paused_seconds)} paused already excluded` : ''}):`,
+      String(currentMins)
+    );
+    if (raw === null) return;
+    const parsedMins = Math.round(Number(raw.trim()));
+    if (!Number.isFinite(parsedMins) || parsedMins < 1 || parsedMins > 1440) {
+      showToast('warn', 'Enter a valid number of minutes between 1 and 1440.');
+      return;
+    }
+    try {
+      const res = await fetch('/api/school/study-timer', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'session',
+          id: sess.id,
+          duration_seconds: parsedMins * 60,
+        }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        applyServerPayload(data);
+        showToast(
+          'success',
+          `Updated session to ${formatTotalDuration(parsedMins * 60)}${
+            sess.calendar_synced ? ' & updated Google Calendar block.' : '.'
+          }`
+        );
+      } else {
+        showToast('error', data.error || 'Could not update session duration.');
+      }
+    } catch {
+      showToast('error', 'Could not update session duration.');
+    }
+  };
+
   const handleDeleteSession = async (sess: StudyTimerSession) => {
     const deleteCal = sess.calendar_synced && sess.calendar_event_id
       ? window.confirm(
@@ -1073,8 +1119,12 @@ export default function StudyTimerTab() {
   }, [projects, breakdownScope, draft, elapsedSeconds]);
 
   const maxDailySeconds = useMemo(
-    () => Math.max(1800, ...daily14.map((d) => d.totalSeconds)),
-    [daily14]
+    () =>
+      Math.max(
+        1800,
+        ...daily14.map((d) => d.totalSeconds + (d.date === summary.todayStr ? elapsedSeconds : 0))
+      ),
+    [daily14, summary.todayStr, elapsedSeconds]
   );
 
   const filteredSessions = useMemo(() => {
@@ -2085,7 +2135,10 @@ export default function StudyTimerTab() {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div className="lg:col-span-6 p-5 rounded-3xl bg-[#101017] border border-zinc-800/90 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold text-white">Time Distribution</h3>
+            <div>
+              <h3 className="text-sm font-semibold text-white">Time Distribution</h3>
+              <p className="text-[10px] text-zinc-500">Active focus time only · pauses excluded</p>
+            </div>
             <div className="inline-flex p-0.5 rounded-xl bg-[#0A0A0F] border border-zinc-800 text-[11px]">
               {(['today', 'week', 'all'] as const).map((scope) => (
                 <button
@@ -2150,9 +2203,18 @@ export default function StudyTimerTab() {
 
         <div className="lg:col-span-6 p-5 rounded-3xl bg-[#101017] border border-zinc-800/90 space-y-4">
           <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-white">Last 14 Days</h3>
+            <div>
+              <h3 className="text-sm font-semibold text-white">Last 14 Days</h3>
+              <p className="text-[10px] text-zinc-500">Active focus time only · pauses excluded</p>
+            </div>
             <span className="text-[11px] text-zinc-500 font-mono">
-              Peak: {formatTotalDuration(Math.max(0, ...daily14.map((d) => d.totalSeconds)))}
+              Peak:{' '}
+              {formatTotalDuration(
+                Math.max(
+                  0,
+                  ...daily14.map((d) => d.totalSeconds + (d.date === summary.todayStr ? elapsedSeconds : 0))
+                )
+              )}
             </span>
           </div>
 
@@ -2282,6 +2344,14 @@ export default function StudyTimerTab() {
                         <span className="text-[11px] text-zinc-400">
                           {formatShortDateEt(s.ended_at)} · {formatShortTimeEt(s.started_at)} – {formatShortTimeEt(s.ended_at)}
                         </span>
+                        {s.paused_seconds >= 30 && (
+                          <span
+                            className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-400"
+                            title="Already excluded from active study duration, Time Distribution, Last 14 Days, and Google Calendar"
+                          >
+                            ⏸ {formatTotalDuration(s.paused_seconds)} paused excluded
+                          </span>
+                        )}
                       </div>
                       {s.notes && (
                         <p className="mt-0.5 text-xs text-zinc-400 truncate max-w-2xl">{s.notes}</p>
@@ -2300,6 +2370,15 @@ export default function StudyTimerTab() {
                     >
                       {formatTotalDuration(s.duration_seconds, true)}
                     </span>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleEditSessionDuration(s)}
+                      className="p-1.5 rounded-lg text-zinc-500 hover:text-cyan-300 hover:bg-cyan-500/10 transition cursor-pointer"
+                      title="Edit active study duration (also updates Google Calendar block)"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
 
                     {s.calendar_synced ? (
                       <span
