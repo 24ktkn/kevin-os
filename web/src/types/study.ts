@@ -107,6 +107,7 @@ export interface ActiveStudyDraft {
   syncToCalendar: boolean;
   chimeEnabled: boolean;
   chimePlayed: boolean;
+  updatedAtMs?: number;
   pomo?: ActivePomodoroState;
 }
 

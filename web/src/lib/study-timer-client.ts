@@ -9,6 +9,7 @@ import {
 } from '@/types/study';
 
 export const ACTIVE_STUDY_STORAGE_KEY = 'kevin_os_active_study_timer_v1';
+export const ACTIVE_STUDY_UPDATED_AT_KEY = 'kevin_os_active_study_updated_at_v1';
 export const ACTIVE_STUDY_EVENT = 'kevin-os-active-study-timer-changed';
 export const STUDY_SESSION_LOGGED_EVENT = 'kevin-os-study-session-logged';
 export const POMODORO_CONFIG_STORAGE_KEY = 'kevin_os_pomodoro_config_v1';
@@ -135,17 +136,116 @@ export function loadActiveStudyDraftLocal(): ActiveStudyDraft | null {
   }
 }
 
-export function saveActiveStudyDraftLocal(draft: ActiveStudyDraft | null): void {
+export function getActiveStudyUpdatedAtLocal(): number {
+  if (typeof window === 'undefined') return 0;
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_STUDY_UPDATED_AT_KEY);
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function pushActiveStudyDraftRemote(
+  draft: ActiveStudyDraft | null,
+  updatedAtMs: number
+): void {
   if (typeof window === 'undefined') return;
   try {
-    if (!draft) {
+    void fetch('/api/school/study-timer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      keepalive: true,
+      body: JSON.stringify({
+        action: 'sync_active_draft',
+        draft,
+        updatedAtMs,
+      }),
+    }).catch(() => {});
+  } catch {
+    // non-fatal when offline
+  }
+}
+
+export function applyRemoteActiveStudyState(
+  remoteDraft: ActiveStudyDraft | null | undefined,
+  remoteUpdatedAtMs: number
+): { changed: boolean; draft: ActiveStudyDraft | null } {
+  const localTs = getActiveStudyUpdatedAtLocal();
+  const localDraft = loadActiveStudyDraftLocal();
+
+  if (remoteUpdatedAtMs > localTs) {
+    saveActiveStudyDraftLocal(remoteDraft ?? null, {
+      skipRemote: true,
+      updatedAtMs: remoteUpdatedAtMs,
+    });
+    return { changed: true, draft: remoteDraft ?? null };
+  }
+
+  // If remote has never been initialized (or is older) and local has an active draft, push local up so other devices see it
+  if (localDraft && localTs > remoteUpdatedAtMs) {
+    pushActiveStudyDraftRemote(localDraft, localTs || Date.now());
+  }
+
+  return { changed: false, draft: localDraft };
+}
+
+export async function pullActiveStudyDraftRemote(): Promise<{
+  ok: boolean;
+  changed: boolean;
+  draft: ActiveStudyDraft | null;
+  syncedAtMs: number;
+}> {
+  if (typeof window === 'undefined') {
+    return { ok: false, changed: false, draft: null, syncedAtMs: 0 };
+  }
+  try {
+    const res = await fetch('/api/school/study-timer?draftOnly=1', { cache: 'no-store' });
+    const data = await res.json();
+    if (!data?.success) {
+      return { ok: false, changed: false, draft: loadActiveStudyDraftLocal(), syncedAtMs: 0 };
+    }
+    const remoteDraft =
+      data.activeDraft && typeof data.activeDraft === 'object' && data.activeDraft.projectId
+        ? (data.activeDraft as ActiveStudyDraft)
+        : null;
+    const remoteTs = Number(data.activeDraftUpdatedAtMs) || 0;
+    const applied = applyRemoteActiveStudyState(remoteDraft, remoteTs);
+    return {
+      ok: true,
+      changed: applied.changed,
+      draft: applied.draft,
+      syncedAtMs: Date.now(),
+    };
+  } catch {
+    return { ok: false, changed: false, draft: loadActiveStudyDraftLocal(), syncedAtMs: 0 };
+  }
+}
+
+export function saveActiveStudyDraftLocal(
+  draft: ActiveStudyDraft | null,
+  opts?: { skipRemote?: boolean; updatedAtMs?: number }
+): void {
+  if (typeof window === 'undefined') return;
+  const ts =
+    opts?.updatedAtMs && Number.isFinite(opts.updatedAtMs)
+      ? Math.floor(opts.updatedAtMs)
+      : Date.now();
+  const stampedDraft = draft ? { ...draft, updatedAtMs: ts } : null;
+  try {
+    if (!stampedDraft) {
       window.localStorage.removeItem(ACTIVE_STUDY_STORAGE_KEY);
     } else {
-      window.localStorage.setItem(ACTIVE_STUDY_STORAGE_KEY, JSON.stringify(draft));
+      window.localStorage.setItem(ACTIVE_STUDY_STORAGE_KEY, JSON.stringify(stampedDraft));
     }
+    window.localStorage.setItem(ACTIVE_STUDY_UPDATED_AT_KEY, String(ts));
     window.dispatchEvent(new CustomEvent(ACTIVE_STUDY_EVENT));
   } catch {
     // ignore storage quota failures
+  }
+  if (!opts?.skipRemote) {
+    pushActiveStudyDraftRemote(stampedDraft, ts);
   }
 }
 
@@ -480,6 +580,7 @@ export async function advanceStudyDraftPomodoro(
             notes: combinedNote,
             sync_to_calendar: fromDraft.syncToCalendar,
             calendar_name: targetCal,
+            keep_active_draft: true,
           }),
         });
         const data = await res.json();

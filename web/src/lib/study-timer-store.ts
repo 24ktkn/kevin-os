@@ -9,11 +9,17 @@ import {
 } from '@/types/study';
 
 export const SYSTEM_STUDY_TIMER_UID = '__system_study_timer_store__';
+export const SYSTEM_STUDY_ACTIVE_DRAFT_UID = '__system_study_active_draft__';
 
 export interface StudyTimerStorePayload {
   seeded: boolean;
   projects: StudyProject[];
   sessions: StudyTimerSession[];
+}
+
+export interface RemoteActiveStudyState {
+  draft: Record<string, unknown> | null;
+  updatedAtMs: number;
 }
 
 function isMissingTableError(err: { code?: string; message?: string } | null | undefined): boolean {
@@ -432,4 +438,57 @@ export async function deleteStudySession(id: string): Promise<StudyTimerSession 
   store.sessions = store.sessions.filter((s) => s.id !== id);
   await writeFallbackStore(store);
   return target;
+}
+
+export async function loadActiveStudyDraftRemote(): Promise<RemoteActiveStudyState> {
+  const sb = getSb();
+  if (!sb) return { draft: null, updatedAtMs: 0 };
+
+  const { data } = await sb
+    .from('school_items')
+    .select('target_calendar')
+    .eq('uid', SYSTEM_STUDY_ACTIVE_DRAFT_UID)
+    .maybeSingle();
+
+  if (!data?.target_calendar) {
+    return { draft: null, updatedAtMs: 0 };
+  }
+
+  try {
+    const parsed = JSON.parse(data.target_calendar) as Partial<RemoteActiveStudyState>;
+    const updatedAtMs = Number(parsed?.updatedAtMs) || 0;
+    const draft =
+      parsed?.draft && typeof parsed.draft === 'object' && 'projectId' in parsed.draft
+        ? (parsed.draft as Record<string, unknown>)
+        : null;
+    return { draft, updatedAtMs };
+  } catch {
+    return { draft: null, updatedAtMs: 0 };
+  }
+}
+
+export async function saveActiveStudyDraftRemote(
+  draft: Record<string, unknown> | null,
+  updatedAtMs: number
+): Promise<RemoteActiveStudyState> {
+  const sb = getSb();
+  const safeTs = Number.isFinite(updatedAtMs) && updatedAtMs > 0 ? Math.floor(updatedAtMs) : Date.now();
+  if (!sb) return { draft, updatedAtMs: safeTs };
+
+  const existing = await loadActiveStudyDraftRemote();
+  if (existing.updatedAtMs > safeTs) {
+    return existing;
+  }
+
+  const next: RemoteActiveStudyState = { draft, updatedAtMs: safeTs };
+  await sb.from('school_items').upsert({
+    uid: SYSTEM_STUDY_ACTIVE_DRAFT_UID,
+    title: 'System Active Study Timer Draft',
+    category: 'system',
+    is_completed: false,
+    is_scheduled: false,
+    target_calendar: JSON.stringify(next),
+    updated_at: new Date(safeTs).toISOString(),
+  });
+  return next;
 }

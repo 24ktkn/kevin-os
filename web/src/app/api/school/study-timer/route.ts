@@ -7,7 +7,9 @@ import {
   deleteStudyProject,
   deleteStudySession,
   insertStudySession,
+  loadActiveStudyDraftRemote,
   loadStudyTimerData,
+  saveActiveStudyDraftRemote,
   updateStudyProject,
   updateStudySession,
 } from '@/lib/study-timer-store';
@@ -220,9 +222,22 @@ async function insertRetroactiveCalendarEvent(params: {
   }
 }
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   try {
-    const { storageMode, projects, sessions } = await loadStudyTimerData();
+    const draftOnly = req.nextUrl.searchParams.get('draftOnly') === '1';
+    if (draftOnly) {
+      const remote = await loadActiveStudyDraftRemote();
+      return NextResponse.json({
+        success: true,
+        activeDraft: remote.draft,
+        activeDraftUpdatedAtMs: remote.updatedAtMs,
+      });
+    }
+
+    const [{ storageMode, projects, sessions }, remote] = await Promise.all([
+      loadStudyTimerData(),
+      loadActiveStudyDraftRemote(),
+    ]);
     const computed = enrichProjectsAndStats(projects, sessions);
     return NextResponse.json({
       success: true,
@@ -232,6 +247,8 @@ export async function GET() {
       sessions,
       summary: computed.summary,
       daily14: computed.daily14,
+      activeDraft: remote.draft,
+      activeDraftUpdatedAtMs: remote.updatedAtMs,
     });
   } catch (err: unknown) {
     return NextResponse.json(
@@ -245,6 +262,20 @@ export async function POST(req: NextRequest) {
   try {
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
     const action = String(body.action || '');
+
+    if (action === 'sync_active_draft') {
+      const rawDraft =
+        body.draft && typeof body.draft === 'object' && 'projectId' in (body.draft as Record<string, unknown>)
+          ? (body.draft as Record<string, unknown>)
+          : null;
+      const updatedAtMs = Number(body.updatedAtMs) || Date.now();
+      const savedRemote = await saveActiveStudyDraftRemote(rawDraft, updatedAtMs);
+      return NextResponse.json({
+        success: true,
+        activeDraft: savedRemote.draft,
+        activeDraftUpdatedAtMs: savedRemote.updatedAtMs,
+      });
+    }
 
     if (action === 'create_project') {
       const name = String(body.name || '').trim();
@@ -363,6 +394,10 @@ export async function POST(req: NextRequest) {
       }
 
       const saved = await insertStudySession(draftSession);
+      // Clear shared cross-device active draft unless this was a manual log or an intermediate auto-logged Pomodoro round
+      if (mode !== 'manual' && body.keep_active_draft !== true) {
+        await saveActiveStudyDraftRemote(null, Date.now()).catch(() => {});
+      }
       const fresh = await loadStudyTimerData();
       const computed = enrichProjectsAndStats(fresh.projects, fresh.sessions);
 

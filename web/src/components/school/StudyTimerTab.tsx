@@ -22,6 +22,7 @@ import {
   RotateCcw,
   SkipForward,
   SlidersHorizontal,
+  Smartphone,
   Sparkles,
   Square,
   Timer,
@@ -33,6 +34,7 @@ import {
 import {
   ACTIVE_STUDY_EVENT,
   STUDY_SESSION_LOGGED_EVENT,
+  applyRemoteActiveStudyState,
   computeDraftElapsedSeconds,
   computeDraftPausedSeconds,
   computeDraftTotalFocusSeconds,
@@ -42,11 +44,13 @@ import {
   formatTotalDuration,
   loadActiveStudyDraftLocal,
   loadPomodoroConfigLocal,
+  pullActiveStudyDraftRemote,
   saveActiveStudyDraftLocal,
   savePomodoroConfigLocal,
   saveStudyProjectsCacheLocal,
 } from '@/lib/study-timer-client';
 import { openFloatingDesktopTimer, setFloatingPipProjects } from '@/lib/floating-timer-pip';
+import DeskClockMode from '@/components/school/DeskClockMode';
 import { getTodayDateStr } from '@/lib/date-utils';
 import { playRestCompleteChime, playSetCompleteTick, unlockWorkoutAudio } from '@/lib/workout-audio';
 import {
@@ -159,6 +163,7 @@ export default function StudyTimerTab() {
   const [historyProjectFilter, setHistoryProjectFilter] = useState<string>('all');
   const [syncingSessionId, setSyncingSessionId] = useState<string | null>(null);
   const [deletingSessionId, setDeletingSessionId] = useState<string | null>(null);
+  const [deskModeOpen, setDeskModeOpen] = useState(false);
 
   // Create / Edit Project Modal
   const [projectModalOpen, setProjectModalOpen] = useState(false);
@@ -200,9 +205,21 @@ export default function StudyTimerTab() {
       summary?: SummaryStats;
       daily14?: Daily14Entry[];
       calendarConfigured?: boolean;
+      activeDraft?: ActiveStudyDraft | null;
+      activeDraftUpdatedAtMs?: number;
     }) => {
       if (typeof data.calendarConfigured === 'boolean') {
         setCalendarConfigured(data.calendarConfigured);
+      }
+      if (typeof data.activeDraftUpdatedAtMs === 'number') {
+        const applied = applyRemoteActiveStudyState(
+          data.activeDraft ?? null,
+          data.activeDraftUpdatedAtMs
+        );
+        if (applied.changed) {
+          setDraft(applied.draft);
+          if (applied.draft?.projectId) setSelectedProjectId(applied.draft.projectId);
+        }
       }
       if (Array.isArray(data.projects)) {
         setProjects(data.projects);
@@ -237,9 +254,15 @@ export default function StudyTimerTab() {
     }
   }, [applyServerPayload, showToast]);
 
-  // Initial server load + restore localStorage running draft & saved Pomodoro config
+  // Initial server load + restore localStorage running draft & saved Pomodoro config + ?desk=1 support
   useEffect(() => {
     void loadData();
+    try {
+      const qs = new URLSearchParams(window.location.search);
+      if (qs.get('desk') === '1') setDeskModeOpen(true);
+    } catch {
+      // ignore
+    }
     setPomoConfig(loadPomodoroConfigLocal());
     const existing = loadActiveStudyDraftLocal();
     if (existing) {
@@ -274,10 +297,23 @@ export default function StudyTimerTab() {
     window.addEventListener(ACTIVE_STUDY_EVENT, onExternalSync);
     window.addEventListener('storage', onExternalSync);
     window.addEventListener(STUDY_SESSION_LOGGED_EVENT, onExternalSessionLogged);
+    // Live PC <-> iPhone cross-device active timer poll every 5s while tab is visible
+    const remotePollId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      void pullActiveStudyDraftRemote().then((res) => {
+        if (res.changed) {
+          setDraft(res.draft);
+          if (!res.draft) {
+            void loadData();
+          }
+        }
+      });
+    }, 5000);
     return () => {
       window.removeEventListener(ACTIVE_STUDY_EVENT, onExternalSync);
       window.removeEventListener('storage', onExternalSync);
       window.removeEventListener(STUDY_SESSION_LOGGED_EVENT, onExternalSessionLogged);
+      window.clearInterval(remotePollId);
     };
   }, [loadData, applyServerPayload]);
 
@@ -342,6 +378,7 @@ export default function StudyTimerTab() {
                 notes: combinedNote,
                 sync_to_calendar: fromDraft.syncToCalendar,
                 calendar_name: targetCal,
+                keep_active_draft: true,
               }),
             });
             const data = await res.json();
@@ -780,7 +817,7 @@ export default function StudyTimerTab() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code !== 'Space' || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (projectModalOpen || manualModalOpen) return;
+      if (projectModalOpen || manualModalOpen || deskModeOpen) return;
       const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
       if (tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'button') return;
       e.preventDefault();
@@ -790,7 +827,7 @@ export default function StudyTimerTab() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [draft, projectModalOpen, manualModalOpen, handleStart, handlePause, handleResume]);
+  }, [draft, projectModalOpen, manualModalOpen, deskModeOpen, handleStart, handlePause, handleResume]);
 
   // Project Modal handlers
   const openNewProjectModal = () => {
@@ -1300,7 +1337,19 @@ export default function StudyTimerTab() {
               </button>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  unlockWorkoutAudio();
+                  setDeskModeOpen(true);
+                }}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-xs font-semibold text-emerald-200 transition cursor-pointer"
+                title="Full-screen OLED StandBy Desk Clock — keeps your iPhone screen awake while studying"
+              >
+                <Smartphone className="h-3.5 w-3.5" />
+                <span>Desk Mode</span>
+              </button>
               <button
                 type="button"
                 onClick={async () => {
@@ -2715,6 +2764,22 @@ export default function StudyTimerTab() {
           </form>
         </div>
       )}
+
+      {/* Full-Screen StandBy OLED Always-On Desk Clock Mode (keeps iPhone screen awake!) */}
+      <DeskClockMode
+        open={deskModeOpen}
+        onClose={() => {
+          setDeskModeOpen(false);
+          void loadData();
+        }}
+        projects={activeProjects}
+        selectedProjectId={currentProject?.id || ''}
+        onSelectProjectId={(id) => {
+          const found = projectById.get(id);
+          if (found) handleSelectProject(found);
+        }}
+        todayLoggedSeconds={summary.todaySeconds}
+      />
     </div>
   );
 }

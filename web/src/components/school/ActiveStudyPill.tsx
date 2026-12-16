@@ -20,6 +20,7 @@ import {
   Play,
   RotateCcw,
   SkipForward,
+  Smartphone,
   Timer,
   X,
 } from 'lucide-react';
@@ -35,6 +36,7 @@ import {
   loadPomodoroConfigLocal,
   loadStudyProjectsCacheLocal,
   pauseStudyDraft,
+  pullActiveStudyDraftRemote,
   resumeStudyDraft,
   saveActiveStudyDraftLocal,
   savePomodoroConfigLocal,
@@ -160,15 +162,25 @@ function ActiveStudyPillInner() {
     }
   }, [popoverOpen, refreshProjects]);
 
-  // Sync active timer draft across tabs & components
+  // Sync active timer draft across tabs, components, AND PC <-> iPhone live cross-device sync
   useEffect(() => {
     const sync = () => setDraft(loadActiveStudyDraftLocal());
     sync();
+    void pullActiveStudyDraftRemote().then((res) => {
+      if (res.changed) setDraft(res.draft);
+    });
     window.addEventListener(ACTIVE_STUDY_EVENT, sync);
     window.addEventListener('storage', sync);
+    const remotePollId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      void pullActiveStudyDraftRemote().then((res) => {
+        if (res.changed) setDraft(res.draft);
+      });
+    }, 8000);
     return () => {
       window.removeEventListener(ACTIVE_STUDY_EVENT, sync);
       window.removeEventListener('storage', sync);
+      window.clearInterval(remotePollId);
     };
   }, []);
 
@@ -498,6 +510,15 @@ function ActiveStudyPillInner() {
                 <span>Quick Study Timer</span>
               </div>
               <div className="flex items-center gap-1">
+                <Link
+                  href="/study?desk=1"
+                  onClick={() => setPopoverOpen(false)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-[10px] font-semibold text-emerald-200 transition"
+                  title="Open full-screen OLED Always-On Desk Mode (keeps iPhone screen awake)"
+                >
+                  <Smartphone className="h-3 w-3" />
+                  <span>Desk</span>
+                </Link>
                 <button
                   type="button"
                   onClick={handleFloatOnDesktop}
