@@ -65,8 +65,10 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
   const [assistantSeedPrompt, setAssistantSeedPrompt] = useState<string | undefined>(undefined);
   const [moreSheetOpen, setMoreSheetOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [isCompactLandscape, setIsCompactLandscape] = useState(false);
+  const [landscapeExpanded, setLandscapeExpanded] = useState(false);
 
-  // Restore saved desktop sidebar collapse preference
+  // Restore saved desktop sidebar collapse preference + adapt to iPhone landscape orientation
   useEffect(() => {
     try {
       if (window.localStorage.getItem('kevin_os_sidebar_collapsed_v1') === 'true') {
@@ -75,9 +77,26 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
     } catch {
       // ignore
     }
+
+    const updateLandscape = () => {
+      const compact = window.innerHeight <= 520 && window.innerWidth > window.innerHeight;
+      setIsCompactLandscape(compact);
+      if (!compact) setLandscapeExpanded(false);
+    };
+    updateLandscape();
+    window.addEventListener('resize', updateLandscape);
+    window.addEventListener('orientationchange', updateLandscape);
+    return () => {
+      window.removeEventListener('resize', updateLandscape);
+      window.removeEventListener('orientationchange', updateLandscape);
+    };
   }, []);
 
   const toggleSidebarCollapsed = () => {
+    if (isCompactLandscape) {
+      setLandscapeExpanded((prev) => !prev);
+      return;
+    }
     setSidebarCollapsed((prev) => {
       const next = !prev;
       try {
@@ -118,22 +137,24 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
   const mobilePrimaryItems = NAV_ITEMS.filter((i) => MOBILE_PRIMARY_HREFS.includes(i.href));
   const isMoreRouteActive = !mobilePrimaryItems.some((i) => i.activeMatch(pathname));
 
+  const effectiveSidebarCollapsed = isCompactLandscape ? !landscapeExpanded : sidebarCollapsed;
+
   return (
-    <div className="flex min-h-screen bg-[#0A0A0D] text-white">
-      {/* Desktop Persistent Sidebar (Collapsible to sleek icon rail for full-width study!) */}
+    <div className="flex min-h-[100dvh] bg-[#0A0A0D] text-white pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
+      {/* Desktop Persistent Sidebar (Collapsible to sleek icon rail for full-width study & iPhone landscape!) */}
       <aside
-        className={`hidden md:flex flex-col border-r border-zinc-800/80 bg-[#0F0F14] sticky top-0 h-screen z-50 transition-all duration-200 shrink-0 ${
-          sidebarCollapsed ? 'w-[68px]' : 'w-64'
+        className={`hidden md:flex flex-col border-r border-zinc-800/80 bg-[#0F0F14] sticky top-0 h-[100dvh] z-50 transition-all duration-200 shrink-0 ${
+          effectiveSidebarCollapsed ? 'w-[64px]' : 'w-64'
         }`}
       >
         {/* Brand Header */}
-        <div className={`${sidebarCollapsed ? 'p-2.5' : 'p-4'} border-b border-zinc-800/80 space-y-3`}>
-          <div className={`flex items-center ${sidebarCollapsed ? 'flex-col gap-2' : 'justify-between gap-2'}`}>
+        <div className={`${effectiveSidebarCollapsed ? 'p-2.5' : 'p-4'} border-b border-zinc-800/80 space-y-3`}>
+          <div className={`flex items-center ${effectiveSidebarCollapsed ? 'flex-col gap-2' : 'justify-between gap-2'}`}>
             <div className="flex items-center gap-3 min-w-0">
               <div className="h-9 w-9 rounded-xl bg-gradient-to-tr from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 shrink-0">
                 <Sparkles className="h-5 w-5 text-white" />
               </div>
-              {!sidebarCollapsed && (
+              {!effectiveSidebarCollapsed && (
                 <div className="min-w-0">
                   <h1 className="text-sm font-bold tracking-tight text-white flex items-center gap-1.5">
                     Kevin-OS <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-cyan-500/10 text-cyan-400 border border-cyan-500/20 font-mono">v2.5</span>
@@ -146,9 +167,9 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
               type="button"
               onClick={toggleSidebarCollapsed}
               className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800/80 transition cursor-pointer shrink-0"
-              title={sidebarCollapsed ? 'Expand Kevin-OS sidebar' : 'Collapse Kevin-OS sidebar for wider view'}
+              title={effectiveSidebarCollapsed ? 'Expand Kevin-OS sidebar' : 'Collapse Kevin-OS sidebar for wider view'}
             >
-              {sidebarCollapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+              {effectiveSidebarCollapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
             </button>
           </div>
 
@@ -159,14 +180,14 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
               onClick={() => setPaletteOpen(true)}
               title="Search Vault & OS (⌘K)"
               className={`w-full flex items-center ${
-                sidebarCollapsed ? 'justify-center px-0 py-2' : 'justify-between px-3 py-2'
+                effectiveSidebarCollapsed ? 'justify-center px-0 py-2' : 'justify-between px-3 py-2'
               } rounded-xl bg-[#0A0B10] border border-zinc-800 hover:border-cyan-500/40 text-xs text-zinc-400 hover:text-zinc-200 transition cursor-pointer`}
             >
               <span className="flex items-center gap-2">
                 <Search className="h-3.5 w-3.5 text-cyan-400" />
-                {!sidebarCollapsed && <span>Search Vault &amp; OS</span>}
+                {!effectiveSidebarCollapsed && <span>Search Vault &amp; OS</span>}
               </span>
-              {!sidebarCollapsed && (
+              {!effectiveSidebarCollapsed && (
                 <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-400">
                   ⌘K
                 </kbd>
@@ -178,14 +199,14 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
               onClick={() => setAssistantOpen(true)}
               title="Ask Gemini Assistant (⌘J)"
               className={`w-full flex items-center ${
-                sidebarCollapsed ? 'justify-center px-0 py-2' : 'justify-between px-3 py-2'
+                effectiveSidebarCollapsed ? 'justify-center px-0 py-2' : 'justify-between px-3 py-2'
               } rounded-xl bg-gradient-to-r from-indigo-500/15 to-cyan-500/15 border border-indigo-500/35 hover:border-cyan-400/50 text-xs text-cyan-200 hover:text-white transition cursor-pointer`}
             >
               <span className="flex items-center gap-2 font-medium">
                 <Bot className="h-3.5 w-3.5 text-cyan-300" />
-                {!sidebarCollapsed && <span>Ask Gemini Assistant</span>}
+                {!effectiveSidebarCollapsed && <span>Ask Gemini Assistant</span>}
               </span>
-              {!sidebarCollapsed && (
+              {!effectiveSidebarCollapsed && (
                 <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-950/80 border border-indigo-500/40 text-indigo-200">
                   ⌘J
                 </kbd>
@@ -195,10 +216,10 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
         </div>
 
         {/* Grouped Navigation Links */}
-        <nav className={`flex-1 ${sidebarCollapsed ? 'p-2 space-y-2' : 'p-3 space-y-4'} overflow-y-auto`}>
+        <nav className={`flex-1 ${effectiveSidebarCollapsed ? 'p-2 space-y-2' : 'p-3 space-y-4'} overflow-y-auto`}>
           {(['Core', 'Performance', 'Strategy'] as const).map((groupName) => (
             <div key={groupName} className="space-y-1">
-              {!sidebarCollapsed ? (
+              {!effectiveSidebarCollapsed ? (
                 <div className="px-3 text-[10px] font-bold uppercase tracking-wider text-zinc-500">
                   {groupName}
                 </div>
@@ -212,9 +233,9 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
                   <Link
                     key={item.name}
                     href={item.href}
-                    title={sidebarCollapsed ? item.name : undefined}
+                    title={effectiveSidebarCollapsed ? item.name : undefined}
                     className={`flex items-center ${
-                      sidebarCollapsed ? 'justify-center px-0 py-2.5' : 'gap-3 px-3.5 py-2'
+                      effectiveSidebarCollapsed ? 'justify-center px-0 py-2.5' : 'gap-3 px-3.5 py-2'
                     } rounded-xl text-xs font-medium transition-all duration-150 ${
                       isActive
                         ? 'bg-gradient-to-r from-zinc-800 to-zinc-800/80 text-white shadow-sm border border-zinc-700/80 font-semibold'
@@ -222,7 +243,7 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
                     }`}
                   >
                     <Icon className={`h-4 w-4 shrink-0 ${isActive ? 'text-cyan-400' : 'text-zinc-400'}`} />
-                    {!sidebarCollapsed && <span>{item.name}</span>}
+                    {!effectiveSidebarCollapsed && <span>{item.name}</span>}
                   </Link>
                 );
               })}
@@ -231,7 +252,7 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
         </nav>
 
         {/* User Card */}
-        <div className={`${sidebarCollapsed ? 'p-2.5 flex justify-center' : 'p-4'} border-t border-zinc-800/80 bg-[#121218]/50`}>
+        <div className={`${effectiveSidebarCollapsed ? 'p-2.5 flex justify-center' : 'p-4'} border-t border-zinc-800/80 bg-[#121218]/50`}>
           <div className="flex items-center gap-2.5">
             <div
               className="h-8 w-8 rounded-full bg-gradient-to-tr from-purple-500 to-indigo-600 flex items-center justify-center text-xs font-bold text-white shadow-md shadow-purple-500/20 shrink-0"
@@ -239,7 +260,7 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
             >
               KN
             </div>
-            {!sidebarCollapsed && (
+            {!effectiveSidebarCollapsed && (
               <div className="flex-1 min-w-0">
                 <div className="text-xs font-medium text-white truncate">Kevin Nguyen</div>
                 <div className="text-[10px] text-zinc-400 flex items-center gap-1.5">
@@ -256,7 +277,7 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
       <div className="flex-1 flex flex-col min-w-0 pb-20 md:pb-0">{children}</div>
 
       {/* Upgraded iPhone PWA Bottom Navigation Bar (4 Core Tabs + "More" All-Apps Sheet) */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-50 bg-[#0F0F14]/95 backdrop-blur-xl border-t border-zinc-800/90 px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] flex items-center justify-around">
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-50 bg-[#0F0F14]/95 backdrop-blur-xl border-t border-zinc-800/90 pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))] pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] flex items-center justify-around">
         {mobilePrimaryItems.map((item) => {
           const Icon = item.icon;
           const isActive = item.activeMatch(pathname);
@@ -361,7 +382,7 @@ export default function Navigation({ children }: { children: React.ReactNode }) 
           type="button"
           onClick={() => setAssistantOpen(true)}
           title="Open Kevin-OS Gemini Assistant (⌘J)"
-          className="fixed bottom-20 md:bottom-6 right-4 md:right-6 z-40 h-11 w-11 rounded-2xl bg-gradient-to-tr from-cyan-500 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-white shadow-xl shadow-cyan-950/50 flex items-center justify-center transition cursor-pointer"
+          className="fixed bottom-20 md:bottom-6 right-[max(1rem,env(safe-area-inset-right))] md:right-[max(1.5rem,env(safe-area-inset-right))] z-40 h-11 w-11 rounded-2xl bg-gradient-to-tr from-cyan-500 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-white shadow-xl shadow-cyan-950/50 flex items-center justify-center transition cursor-pointer"
         >
           <Bot className="h-5 w-5" />
         </button>
