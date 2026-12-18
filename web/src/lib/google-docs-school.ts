@@ -2387,12 +2387,14 @@ export async function readSemesterDocWithRedHighlights(params: {
 }
 
 /**
- * Google Docs enforces a hard 1,024,000-character limit across ALL tabs of ONE document.
+ * Google Docs enforces a hard 1,024,000-character limit across ALL tabs of ONE document,
+ * and docs above ~850k chars also slow down significantly in Google Docs & API reads.
  * We auto-split a Block doc seamlessly on a WHOLE-WEEK boundary (never mid-week!) as soon
- * as a write would push a multi-tab Block doc past 820,000 characters, leaving ~200k chars
- * of comfortable editing headroom in every Part doc.
+ * as a write would push a multi-tab Block doc past 750,000 characters, leaving ~270k+ chars
+ * of comfortable, snappy editing headroom in every Part doc.
  */
-export const BLOCK_DOC_SAFE_CHAR_LIMIT = 820_000;
+export const BLOCK_DOC_SAFE_CHAR_LIMIT = 750_000;
+const FAST_SKIP_CHAR_THRESHOLD = 600_000;
 
 export async function measureGoogleDocChars(params: {
   docs: docs_v1.Docs;
@@ -2506,7 +2508,31 @@ export async function ensureBlockDocCapacityForWeek(params: {
     );
   if (!blk) return unchanged;
 
-  // Fast lightweight character measurement across all tabs of this Block Part doc
+  // Zero-latency Supabase fast-path: if total notes stored in Supabase for this doc are well below 600k chars,
+  // skip the extra Google Docs API read completely so normal saves stay instant!
+  const sbFast = supabaseAdmin || supabase;
+  if (sbFast) {
+    try {
+      const { data: nbLens } = await sbFast
+        .from('school_notebooks')
+        .select('user_notes_markdown')
+        .like('md_mirror_path', `%${targetDocumentId}%`)
+        .limit(300);
+      if (Array.isArray(nbLens)) {
+        const approxChars = nbLens.reduce(
+          (sum, row) => sum + String(row?.user_notes_markdown || '').length + 220,
+          0
+        );
+        if (approxChars + incomingChars < FAST_SKIP_CHAR_THRESHOLD) {
+          return unchanged;
+        }
+      }
+    } catch {
+      // fall through to exact Google Docs measurement
+    }
+  }
+
+  // Exact Google Docs character measurement across all tabs once approaching threshold
   let measured: { totalChars: number; tabCount: number; charsByTabId: Record<string, number> };
   try {
     measured = await measureGoogleDocChars({ docs, documentId: targetDocumentId });
