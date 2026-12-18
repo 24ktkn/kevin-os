@@ -483,9 +483,15 @@ export default function NotebookWorkspaceTab({
         const hasEmbedUrl = Boolean(getEmbeddableFileUrl(preferred));
         setResourceViewMode(hasRenderedSlides ? 'slides' : hasEmbedUrl ? 'embed' : 'slides');
 
-        const pulledMd =
-          (gdocRes?.success && typeof gdocRes.markdown === 'string' && gdocRes.markdown) ||
-          String(nbRes?.notebook?.user_notes_markdown || '');
+        const dbMd = String(nbRes?.notebook?.user_notes_markdown || '');
+        const gdocMd =
+          gdocRes?.success && typeof gdocRes.markdown === 'string' ? gdocRes.markdown : '';
+        // If Google Doc holds a condensed mirror (due to Google Docs' 1.02M-char document cap) while Kevin-OS stores
+        // the full verbatim OneNote transcript, always open the full verbatim note inside Notebook Workspace!
+        const isCondensedGdocMirror =
+          gdocMd.includes('[Full verbatim note') ||
+          (dbMd.length > 4000 && gdocMd.length > 0 && dbMd.length > gdocMd.length * 1.6);
+        const pulledMd = isCondensedGdocMirror ? dbMd : gdocMd || dbMd;
         setNotesMarkdown(pulledMd);
         setSavedMarkdownSnapshot(pulledMd);
         setTabUrl(gdocRes?.tabUrl || nbRes?.notebook?.md_mirror_path || '');
@@ -2468,7 +2474,7 @@ export default function NotebookWorkspaceTab({
                         {hit.sessionTitle}
                       </div>
                       <div className="text-[10px] text-zinc-400">
-                        {hit.blockName} · Week {hit.weekNumber} · {hit.matchCount} match{hit.matchCount === 1 ? '' : 'es'}
+                        {hit.blockName} · {hit.weekNumber > 0 ? `Week ${hit.weekNumber}` : 'Review / Reference'} · {hit.matchCount} match{hit.matchCount === 1 ? '' : 'es'}
                       </div>
                     </button>
                     <span

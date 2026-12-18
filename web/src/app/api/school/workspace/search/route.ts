@@ -141,7 +141,7 @@ Return ONLY valid JSON (no markdown fences):
     while (true) {
       const { data } = await sb
         .from('school_sessions')
-        .select('id, title, category, session_date, week_number')
+        .select('id, title, category, session_date, week_number, elentra_uid')
         .range(offset, offset + 499);
       if (!data || data.length === 0) break;
       allSessions.push(...data);
@@ -165,13 +165,15 @@ Return ONLY valid JSON (no markdown fences):
     for (const s of allSessions) {
       const p = classifySchulichSession(s.session_date, s.title);
       if (semesterFilter !== 'all' && p.semesterKey !== semesterFilter) continue;
+      const uidStr = String(s.elentra_uid || '');
+      const isSpecialHub = uidStr.startsWith('dedicated:') || uidStr.startsWith('ptreview:');
       sessionMap.set(s.id, {
         id: s.id,
         title: s.title,
         category: s.category,
-        blockName: p.blockName,
-        blockShortCode: p.blockShortCode,
-        weekNumber: s.week_number || p.semesterWeekNumber,
+        blockName: uidStr.startsWith('dedicated:') ? 'Dedicated Reference' : p.blockName,
+        blockShortCode: uidStr.startsWith('dedicated:') ? 'Ref' : p.blockShortCode,
+        weekNumber: isSpecialHub ? 0 : typeof s.week_number === 'number' ? s.week_number : p.semesterWeekNumber,
         semesterKey: p.semesterKey,
       });
     }
