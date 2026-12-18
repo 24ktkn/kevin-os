@@ -1371,128 +1371,167 @@ export default function NotebooksTab({
           </div>
         )}
 
-        {/* Master Cumulative Semester Google Doc Strip */}
-        <div className="p-3 rounded-xl bg-gradient-to-r from-indigo-500/10 via-cyan-500/10 to-rose-500/10 border border-cyan-500/25 flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="h-8 w-8 rounded-lg bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center shrink-0">
-              <FileText className="h-4 w-4 text-cyan-300" />
-            </div>
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-white flex items-center gap-2 flex-wrap">
-                <span>
-                  {activeMasterDoc
-                    ? activeMasterDoc.title
-                    : `${activeSemesterKey === 'winter-2027' ? 'Winter 2027' : 'Fall 2026'} Master Google Doc`}
-                </span>
-                {activeMasterDoc && (
-                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono">
-                    {Object.values(activeMasterDoc.blocks || {}).reduce(
-                      (acc, b) => acc + 1 + Object.keys(b.weeks || {}).length,
-                      0
-                    )}{' '}
-                    Tabs
+        {/* Master Per-Block Google Docs Strip */}
+        <div className="p-3 rounded-xl bg-gradient-to-r from-indigo-500/10 via-cyan-500/10 to-rose-500/10 border border-cyan-500/25 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="h-8 w-8 rounded-lg bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center shrink-0">
+                <FileText className="h-4 w-4 text-cyan-300" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-white flex items-center gap-2 flex-wrap">
+                  <span>
+                    {activeMasterDoc
+                      ? activeMasterDoc.title
+                      : `${activeSemesterKey === 'winter-2027' ? 'Winter 2027' : 'Fall 2026'} Per-Block Google Docs`}
                   </span>
-                )}
-                {typeof activeMasterDoc?.totalRedHighlights === 'number' &&
-                  activeMasterDoc.totalRedHighlights > 0 && (
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-200 border border-rose-500/40 font-mono inline-flex items-center gap-1">
-                      <Flame className="h-2.5 w-2.5 text-rose-400" />
-                      {activeMasterDoc.totalRedHighlights} Red High-Yield
+                  {activeMasterDoc && (
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono">
+                      {activeMasterDoc.mode === 'per_block'
+                        ? `${Object.keys(activeMasterDoc.blocks || {}).length + (activeMasterDoc.dedicatedDocumentId ? 1 : 0)} Block Docs`
+                        : `${Object.values(activeMasterDoc.blocks || {}).reduce(
+                            (acc, b) => acc + 1 + Object.keys(b.weeks || {}).length,
+                            0
+                          )} Tabs`}
                     </span>
                   )}
+                  {typeof activeMasterDoc?.totalRedHighlights === 'number' &&
+                    activeMasterDoc.totalRedHighlights > 0 && (
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-200 border border-rose-500/40 font-mono inline-flex items-center gap-1">
+                        <Flame className="h-2.5 w-2.5 text-rose-400" />
+                        {activeMasterDoc.totalRedHighlights} Red High-Yield
+                      </span>
+                    )}
+                </div>
+                <p className="text-[11px] text-zinc-400 truncate">
+                  Individual Per-Block Google Docs · Two-Way Sync (Google Docs edits &amp; RED highlights → Kevin-OS Vault) · Direct #heading deep links
+                </p>
               </div>
-              <p className="text-[11px] text-zinc-400 truncate">
-                Block Tabs → Week Subtabs · Custom Labels · 🟢 Complete / 🔴 Incomplete Banners · Red Note Text = Discussed in Class (Priority #1 for Anki & Studio)
-              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {!gdocConnected ? (
+                <button
+                  onClick={() => setGdocConnectModalOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-500/20 text-amber-100 border border-amber-500/40 hover:bg-amber-500/30 transition cursor-pointer"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  <span>Connect Google Docs & Drive</span>
+                </button>
+              ) : !activeMasterDoc ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={existingDocIdInput}
+                    onChange={(e) => setExistingDocIdInput(e.target.value)}
+                    placeholder="Optional existing Doc URL/ID"
+                    className="bg-[#0A0A0D] border border-zinc-700 rounded-lg px-2.5 py-1.5 text-[11px] text-white w-44"
+                  />
+                  <button
+                    onClick={handleInitMasterDoc}
+                    disabled={initingGdoc}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-gradient-to-r from-cyan-500 to-indigo-500 text-white hover:from-cyan-400 hover:to-indigo-400 transition disabled:opacity-50 cursor-pointer"
+                  >
+                    <Sparkles className={`h-3.5 w-3.5 ${initingGdoc ? 'animate-spin' : ''}`} />
+                    <span>
+                      {initingGdoc
+                        ? 'Building Docs...'
+                        : `Create ${activeSemesterKey === 'winter-2027' ? 'Winter 2027' : 'Fall 2026'} Block Docs`}
+                    </span>
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <a
+                    href={activeMasterDoc.docUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-cyan-500/20 text-cyan-200 border border-cyan-500/40 hover:bg-cyan-500/30"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    <span>{activeMasterDoc.mode === 'per_block' ? 'Docs Folder' : 'Open Doc'}</span>
+                  </a>
+                  <button
+                    onClick={handleSyncGdocBackToVault}
+                    disabled={syncingGdoc}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-500/15 text-emerald-200 border border-emerald-500/35 hover:bg-emerald-500/25 disabled:opacity-50 cursor-pointer"
+                    title="Read all edits & red highlights from all Block Google Docs into Kevin-OS Vault"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${syncingGdoc ? 'animate-spin' : ''}`} />
+                    <span>{syncingGdoc ? 'Syncing...' : 'Sync All Docs & Red → Vault'}</span>
+                  </button>
+                  <button
+                    onClick={() =>
+                      void handleExportNotebookLm({
+                        blockName:
+                          blockFilter !== 'all'
+                            ? blockPills.find((b) => b.code === blockFilter)?.name
+                            : undefined,
+                      })
+                    }
+                    disabled={exportingNlm}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-indigo-500/15 text-indigo-200 border border-indigo-500/35 hover:bg-indigo-500/25 disabled:opacity-50 cursor-pointer"
+                    title="Download Markdown with explicit [DISCUSSED IN CLASS — HIGH IMPORTANCE] markers for NotebookLM"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>{exportingNlm ? 'Exporting...' : 'NotebookLM .md'}</span>
+                  </button>
+                  <button
+                    onClick={() =>
+                      void handleAuditAnkiFromRed({
+                        blockName:
+                          blockFilter !== 'all'
+                            ? blockPills.find((b) => b.code === blockFilter)?.name
+                            : undefined,
+                      })
+                    }
+                    disabled={auditingRedAnki}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-rose-500/15 text-rose-200 border border-rose-500/35 hover:bg-rose-500/25 disabled:opacity-50 cursor-pointer"
+                    title="Create Priority #1 Anki cards from your red-highlighted discussed-in-class notes"
+                  >
+                    <Brain className="h-3.5 w-3.5" />
+                    <span>{auditingRedAnki ? 'Staging...' : 'Anki from Red'}</span>
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
-            {!gdocConnected ? (
-              <button
-                onClick={() => setGdocConnectModalOpen(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-500/20 text-amber-100 border border-amber-500/40 hover:bg-amber-500/30 transition cursor-pointer"
-              >
-                <KeyRound className="h-3.5 w-3.5" />
-                <span>Connect Google Docs & Drive</span>
-              </button>
-            ) : !activeMasterDoc ? (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <input
-                  type="text"
-                  value={existingDocIdInput}
-                  onChange={(e) => setExistingDocIdInput(e.target.value)}
-                  placeholder="Optional existing Doc URL/ID"
-                  className="bg-[#0A0A0D] border border-zinc-700 rounded-lg px-2.5 py-1.5 text-[11px] text-white w-44"
-                />
-                <button
-                  onClick={handleInitMasterDoc}
-                  disabled={initingGdoc}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-gradient-to-r from-cyan-500 to-indigo-500 text-white hover:from-cyan-400 hover:to-indigo-400 transition disabled:opacity-50 cursor-pointer"
-                >
-                  <Sparkles className={`h-3.5 w-3.5 ${initingGdoc ? 'animate-spin' : ''}`} />
-                  <span>
-                    {initingGdoc
-                      ? 'Building Tabs...'
-                      : `Create ${activeSemesterKey === 'winter-2027' ? 'Winter 2027' : 'Fall 2026'} Master Doc`}
-                  </span>
-                </button>
-              </div>
-            ) : (
-              <>
+          {/* Direct Per-Block Google Doc Quick Links */}
+          {activeMasterDoc?.mode === 'per_block' && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-cyan-500/15">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mr-1">
+                Block Docs:
+              </span>
+              {activeMasterDoc.dedicatedDocUrl && (
                 <a
-                  href={activeMasterDoc.docUrl}
+                  href={activeMasterDoc.dedicatedDocUrl}
                   target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-cyan-500/20 text-cyan-200 border border-cyan-500/40 hover:bg-cyan-500/30"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-200 border border-amber-500/35 hover:bg-amber-500/25"
                 >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                  <span>Open Doc</span>
+                  <span>📚 Reference (Nicole/Clin/Anat/ISGL)</span>
+                  <ExternalLink className="h-2.5 w-2.5" />
                 </a>
-                <button
-                  onClick={handleSyncGdocBackToVault}
-                  disabled={syncingGdoc}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-500/15 text-emerald-200 border border-emerald-500/35 hover:bg-emerald-500/25 disabled:opacity-50 cursor-pointer"
-                  title="Read all edits & red highlights from Google Docs into Clerkship Vault and sync completed prefixes"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${syncingGdoc ? 'animate-spin' : ''}`} />
-                  <span>{syncingGdoc ? 'Syncing...' : 'Sync Doc & Red → Vault'}</span>
-                </button>
-                <button
-                  onClick={() =>
-                    void handleExportNotebookLm({
-                      blockName:
-                        blockFilter !== 'all'
-                          ? blockPills.find((b) => b.code === blockFilter)?.name
-                          : undefined,
-                    })
-                  }
-                  disabled={exportingNlm}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-indigo-500/15 text-indigo-200 border border-indigo-500/35 hover:bg-indigo-500/25 disabled:opacity-50 cursor-pointer"
-                  title="Download Markdown with explicit [DISCUSSED IN CLASS — HIGH IMPORTANCE] markers for NotebookLM"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>{exportingNlm ? 'Exporting...' : 'NotebookLM .md'}</span>
-                </button>
-                <button
-                  onClick={() =>
-                    void handleAuditAnkiFromRed({
-                      blockName:
-                        blockFilter !== 'all'
-                          ? blockPills.find((b) => b.code === blockFilter)?.name
-                          : undefined,
-                    })
-                  }
-                  disabled={auditingRedAnki}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-rose-500/15 text-rose-200 border border-rose-500/35 hover:bg-rose-500/25 disabled:opacity-50 cursor-pointer"
-                  title="Create Priority #1 Anki cards from your red-highlighted discussed-in-class notes"
-                >
-                  <Brain className="h-3.5 w-3.5" />
-                  <span>{auditingRedAnki ? 'Staging...' : 'Anki from Red'}</span>
-                </button>
-              </>
-            )}
-          </div>
+              )}
+              {Object.values(activeMasterDoc.blocks || {}).map((blk) =>
+                blk.docUrl ? (
+                  <a
+                    key={blk.shortCode}
+                    href={blk.docUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border hover:brightness-125 ${
+                      BLOCK_PILL_COLORS[blk.shortCode] || 'bg-zinc-900 text-zinc-200 border-zinc-700'
+                    }`}
+                  >
+                    <span>{blk.blockName}</span>
+                    <ExternalLink className="h-2.5 w-2.5" />
+                  </a>
+                ) : null
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -1640,9 +1679,23 @@ export default function NotebooksTab({
                                   <span className="mr-1.5">{isDone ? '🟢' : '🔴'}</span>
                                   {sess.title}
                                 </span>
-                                {isDone && (
-                                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5" />
-                                )}
+                                <div className="flex items-center gap-1 shrink-0 mt-0.5">
+                                  {sess.gdoc_url && (
+                                    <a
+                                      href={sess.gdoc_url}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="p-0.5 rounded text-cyan-400/80 hover:text-cyan-200 hover:bg-cyan-500/20"
+                                      title="Open exact note location in Google Docs (new window)"
+                                    >
+                                      <ExternalLink className="h-3 w-3" />
+                                    </a>
+                                  )}
+                                  {isDone && (
+                                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                                  )}
+                                </div>
                               </div>
 
                               <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
@@ -1830,8 +1883,26 @@ export default function NotebooksTab({
                   </div>
                 </div>
 
-                {/* Quick External Links Row (Elentra / Capture Window / Panopto) */}
+                {/* Quick External Links Row (Google Doc / Elentra / Capture Window / Panopto) */}
                 <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {selectedSession.gdoc_url && (
+                    <a
+                      href={selectedSession.gdoc_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-cyan-500/20 text-cyan-100 border border-cyan-400/45 hover:bg-cyan-500/30"
+                      title={
+                        selectedSession.gdoc_url.includes('#heading=')
+                          ? 'Open exact note heading inside Google Docs (new window)'
+                          : 'Open this Week tab in Google Docs (new window)'
+                      }
+                    >
+                      <ExternalLink className="h-3 w-3 text-cyan-300" />
+                      <span>
+                        {selectedSession.gdoc_url.includes('#heading=') ? 'Open Note in Google Doc ↗' : 'Open Week in Google Doc ↗'}
+                      </span>
+                    </a>
+                  )}
                   {typeof window !== 'undefined' && window.kevinDesktop?.openModuleCaptureWindow && (
                     <button
                       onClick={() => void handleOpenCaptureWindow(selectedSession)}
@@ -2169,15 +2240,27 @@ export default function NotebooksTab({
                                 {isPreviewOpen ? 'Hide Preview' : 'Preview'}
                               </button>
                             )}
+                            {(openUrl || mat.gdrive_file_id) && (
+                              <a
+                                href={`/api/school/materials/file?id=${encodeURIComponent(mat.id)}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold bg-emerald-500/15 text-emerald-200 border border-emerald-500/35 hover:bg-emerald-500/25"
+                                title="View original PDF/file natively on PC or iPhone (no Google cookie wall)"
+                              >
+                                <ExternalLink className="h-3 w-3" />
+                                <span>View File</span>
+                              </a>
+                            )}
                             {openUrl && (
                               <a
                                 href={openUrl}
                                 target="_blank"
-                                rel="noreferrer"
+                                rel="noopener noreferrer"
                                 className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] bg-indigo-500/15 text-indigo-200 border border-indigo-500/35 hover:bg-indigo-500/25"
                               >
                                 <ExternalLink className="h-3 w-3" />
-                                <span>Open</span>
+                                <span>Drive</span>
                               </a>
                             )}
                             {isLocalOnly && typeof window !== 'undefined' && window.kevinDesktop?.openLocalPath && (

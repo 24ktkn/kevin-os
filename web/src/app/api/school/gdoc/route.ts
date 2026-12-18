@@ -6,14 +6,16 @@ import {
 } from '@/lib/gemini-client';
 import {
   GDOCS_OAUTH_SCOPES,
+  ParsedGdocSessionSection,
   SemesterMasterDocConfig,
-  buildGoogleDocTabUrl,
+  getAllDocumentIdsForSemester,
   getGoogleDocsAndDriveClients,
   initializeSemesterMasterDoc,
   loadSemesterGdocStore,
   readSemesterDocWithRedHighlights,
   readSessionSectionFromTab,
   refreshWeekJumpIndexInTab,
+  resolveTargetDocAndTab,
   saveSemesterGdocStore,
   updateSessionHeadingBannerInTab,
   upsertSessionSectionInTab,
@@ -72,76 +74,8 @@ function resolveTabForSession(
   blockShortCode: string,
   weekNumber: number,
   sessionMeta?: { elentra_uid?: string | null; category?: string | null; title?: string | null }
-): { tabId: string; tabTitle: string; tabUrl: string } | null {
-  const uid = String(sessionMeta?.elentra_uid || '').toLowerCase();
-  const cat = String(sessionMeta?.category || '').toLowerCase();
-  const titleLow = String(sessionMeta?.title || '').toLowerCase();
-
-  // 1. Dedicated top-level tabs: Nicole's Notes, Clinical Skills, Anatomy, ISGL!
-  if (docCfg.dedicatedTabs) {
-    if (uid.includes('dedicated:') && uid.includes('nicoles_notes') || /nicole'?s\s*notes/i.test(titleLow)) {
-      const dt = docCfg.dedicatedTabs.nicoles_notes;
-      if (dt?.tabId) {
-        return { tabId: dt.tabId, tabTitle: dt.title, tabUrl: buildGoogleDocTabUrl(docCfg.documentId, dt.tabId) };
-      }
-    }
-    if ((uid.includes('dedicated:') && uid.includes('clinical_skills')) || cat === 'clinical_skills') {
-      const dt = docCfg.dedicatedTabs.clinical_skills;
-      if (dt?.tabId) {
-        return { tabId: dt.tabId, tabTitle: dt.title, tabUrl: buildGoogleDocTabUrl(docCfg.documentId, dt.tabId) };
-      }
-    }
-    if ((uid.includes('dedicated:') && uid.includes('anatomy')) || cat === 'anatomy') {
-      const dt = docCfg.dedicatedTabs.anatomy;
-      if (dt?.tabId) {
-        return { tabId: dt.tabId, tabTitle: dt.title, tabUrl: buildGoogleDocTabUrl(docCfg.documentId, dt.tabId) };
-      }
-    }
-    if ((uid.includes('dedicated:') && uid.includes('isgl')) || cat === 'isgl') {
-      const dt = docCfg.dedicatedTabs.isgl;
-      if (dt?.tabId) {
-        return { tabId: dt.tabId, tabTitle: dt.title, tabUrl: buildGoogleDocTabUrl(docCfg.documentId, dt.tabId) };
-      }
-    }
-  }
-
-  const blk =
-    docCfg.blocks[blockShortCode] ||
-    Object.values(docCfg.blocks).find(
-      (b) => b.shortCode.toLowerCase() === blockShortCode.toLowerCase()
-    );
-  if (!blk) return null;
-
-  // 2. Block PT / Exam Review subtab (PT Review, Weekly Quizzes, Practice Questions)!
-  const isPtReviewItem =
-    uid.startsWith('ptreview:') ||
-    (cat === 'practice' &&
-      /^(?:pt\s*\d+\s*review|final\s*exam\s*review|weekly\s*quizzes|practice\s*questions)$/i.test(titleLow.trim()));
-  if (isPtReviewItem && blk.reviewTab?.tabId) {
-    return {
-      tabId: blk.reviewTab.tabId,
-      tabTitle: `${blk.blockName} → ${blk.reviewTab.title}`,
-      tabUrl: buildGoogleDocTabUrl(docCfg.documentId, blk.reviewTab.tabId),
-    };
-  }
-
-  // 3. Regular Block -> Week subtab
-  const wk = blk.weeks[String(weekNumber)] || Object.values(blk.weeks)[0];
-  if (wk?.tabId) {
-    return {
-      tabId: wk.tabId,
-      tabTitle: `${blk.blockName} → ${wk.title}`,
-      tabUrl: buildGoogleDocTabUrl(docCfg.documentId, wk.tabId),
-    };
-  }
-  if (blk.tabId) {
-    return {
-      tabId: blk.tabId,
-      tabTitle: blk.blockName,
-      tabUrl: buildGoogleDocTabUrl(docCfg.documentId, blk.tabId),
-    };
-  }
-  return null;
+): { documentId: string; tabId: string; tabTitle: string; tabUrl: string } | null {
+  return resolveTargetDocAndTab(docCfg, blockShortCode, weekNumber, sessionMeta);
 }
 
 /**
@@ -246,7 +180,8 @@ export async function POST(req: NextRequest) {
         | 'pull_session_section'
         | 'save_workspace_notes'
         | 'sync_session_heading';
-      semesterKey?: 'winter-2027' | 'fall-2026';
+      semesterKey?: 'winter-2027' | 'fall-2026' | 'all';
+      blockShortCode?: string;
       existingDocumentId?: string;
       sessionId?: string;
       customMarkdown?: string;
@@ -258,9 +193,10 @@ export async function POST(req: NextRequest) {
       weekNumber?: number;
     };
 
-    const semesterKey = body.semesterKey || 'winter-2027';
+    const rawSemKey = body.semesterKey || 'winter-2027';
+    const semesterKey: 'winter-2027' | 'fall-2026' = rawSemKey === 'fall-2026' ? 'fall-2026' : 'winter-2027';
 
-    // 1. Initialize / Upgrade Cumulative Semester Google Doc (idempotent — adds any missing dedicated/PT/Week tabs in-place!)
+    // 1. Initialize / Upgrade Per-Block Google Docs for a Semester (idempotent — adds any missing block/dedicated/PT/Week docs & tabs!)
     if (body.action === 'init_semester_doc') {
       const { docs, drive, connected, error } = await getGoogleDocsAndDriveClients();
       if (!connected || !docs || !drive) {
@@ -270,32 +206,29 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const existingStore = await loadSemesterGdocStore();
-      const targetDocId =
-        body.existingDocumentId?.trim() || existingStore.bySemester[semesterKey]?.documentId || undefined;
-
       const config = await initializeSemesterMasterDoc({
         docs,
         drive,
         semesterKey,
-        existingDocumentId: targetDocId,
       });
 
       await ensureDedicatedAndReviewSessions(sb, semesterKey);
 
+      const docCount = getAllDocumentIdsForSemester(config).length;
       const dedicatedCount = Object.keys(config.dedicatedTabs || {}).length;
       const totalTabs =
         dedicatedCount +
         Object.values(config.blocks).reduce(
-          (sum, b) => sum + 1 + (b.reviewTab ? 1 : 0) + Object.keys(b.weeks).length,
+          (sum, b) => sum + (b.reviewTab ? 1 : 0) + Object.keys(b.weeks).length,
           0
         );
 
       return NextResponse.json({
         success: true,
         doc: config,
+        docCount,
         totalTabs,
-        message: `Master Google Doc updated (${dedicatedCount} dedicated tabs + PT/Exam Review & Week subtabs = ${totalTabs} tabs total)!`,
+        message: `Per-Block Google Docs ready (${docCount} separate block docs, ${totalTabs} total tabs)!`,
       });
     }
 
@@ -489,7 +422,7 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
       // Write (or update in-place) cleanly on its own page with styled chapter banner + Week Quick Jump Index!
       const writeRes = await upsertSessionSectionInTab({
         docs,
-        documentId: docCfg.documentId,
+        documentId: targetTab.documentId,
         tabId: targetTab.tabId,
         sessionTitle: session.title,
         weekTitle: targetTab.tabTitle,
@@ -587,7 +520,7 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
       });
     }
 
-    // 3. Sync Master Semester Google Doc BACK into Kevin-OS (Red-Highlight Detection + Vault Re-Index + Prefix Completion Sync!)
+    // 3. Sync Per-Block Google Docs BACK into Kevin-OS (Full Text Edits + Red-Highlight Detection + Vault Re-Index + Completion Flips!)
     if (body.action === 'sync_from_gdoc') {
       const { docs, connected, error } = await getGoogleDocsAndDriveClients();
       if (!connected || !docs) {
@@ -598,45 +531,95 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
       }
 
       const store = await loadSemesterGdocStore();
-      const docCfg = store.bySemester[semesterKey];
-      if (!docCfg) {
+      const targetSemesters: Array<'winter-2027' | 'fall-2026'> =
+        rawSemKey === 'all' ? ['winter-2027', 'fall-2026'] : [semesterKey];
+
+      const docEntries: Array<{
+        semester: 'winter-2027' | 'fall-2026';
+        documentId: string;
+        label: string;
+        blockShortCode?: string;
+      }> = [];
+      for (const sem of targetSemesters) {
+        const cfg = store.bySemester[sem];
+        if (!cfg) continue;
+        for (const entry of getAllDocumentIdsForSemester(cfg)) {
+          if (
+            body.blockShortCode &&
+            entry.blockShortCode &&
+            entry.blockShortCode.toLowerCase() !== body.blockShortCode.toLowerCase()
+          ) {
+            continue;
+          }
+          docEntries.push({ semester: sem, ...entry });
+        }
+      }
+
+      if (docEntries.length === 0) {
         return NextResponse.json(
-          { success: false, error: `No Master Google Doc initialized for ${semesterKey}.` },
+          { success: false, error: `No Google Docs initialized for ${rawSemKey}.` },
           { status: 400 }
         );
       }
 
-      const parsed = await readSemesterDocWithRedHighlights({
-        docs,
-        documentId: docCfg.documentId,
-      });
+      const allParsedSections: ParsedGdocSessionSection[] = [];
+      let totalTabsRead = 0;
+      let totalRedHighlights = 0;
 
-      // Load sessions to match H1 headings -> school_sessions rows
-      const { data: allSessions } = await sb
-        .from('school_sessions')
-        .select('id, block_id, title, status_flags, week_number')
-        .limit(1200);
-      const sessionRows = allSessions || [];
+      for (const entry of docEntries) {
+        try {
+          const res = await readSemesterDocWithRedHighlights({
+            docs,
+            documentId: entry.documentId,
+            blockLabelOverride: entry.label,
+          });
+          allParsedSections.push(...res.sections);
+          totalTabsRead += res.totalTabsRead;
+          totalRedHighlights += res.totalRedHighlights;
+        } catch (readErr) {
+          console.warn(`[GDoc Sync] Could not read ${entry.label} (${entry.documentId}):`, readErr);
+        }
+      }
+
+      // Load ALL sessions cleanly (paginated so Fall 2026 + Winter 2027 are both included!)
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const sessionRows: any[] = [];
+      for (let off = 0; off < 2500; off += 500) {
+        const { data: batch } = await sb
+          .from('school_sessions')
+          .select('id, block_id, title, status_flags, week_number, session_date')
+          .range(off, off + 499);
+        if (!batch || batch.length === 0) break;
+        sessionRows.push(...batch);
+        if (batch.length < 500) break;
+      }
 
       let matchedSessions = 0;
       let indexedChunks = 0;
       let redHighlightChunks = 0;
       let completionsSynced = 0;
 
-      for (const sec of parsed.sections) {
-        // Match heading to a Kevin-OS session
-        const matchedSess = sessionRows.find(
+      for (const sec of allParsedSections) {
+        // Match heading to a Kevin-OS session (prefer same weekNumber when multiple blocks share a title like "Weekly Quizzes"!)
+        const exactWeekMatch = sessionRows.find(
           (s) =>
-            titlesMatch(s.title, sec.cleanTitle) ||
-            cleanTaskTitle(s.title) === cleanTaskTitle(sec.cleanTitle)
+            (titlesMatch(s.title, sec.cleanTitle) || cleanTaskTitle(s.title) === cleanTaskTitle(sec.cleanTitle)) &&
+            ((sec.weekNumber && Number(s.week_number) === sec.weekNumber) ||
+              (!sec.weekNumber && Number(s.week_number) === 0))
         );
+        const matchedSess =
+          exactWeekMatch ||
+          sessionRows.find(
+            (s) =>
+              titlesMatch(s.title, sec.cleanTitle) ||
+              cleanTaskTitle(s.title) === cleanTaskTitle(sec.cleanTitle)
+          );
 
         const sessionId = matchedSess?.id || null;
         const blockId = matchedSess?.block_id || null;
 
         if (matchedSess) {
           matchedSessions += 1;
-          // Auto-sync completion flag if Kevin changed ** -> *, ++ -> +, == -> =, or ^^ -> ^ in Google Docs!
           if (
             sec.isCompletedFromPrefix !== null &&
             Boolean(matchedSess.status_flags?.completed) !== sec.isCompletedFromPrefix
@@ -655,35 +638,45 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
             completionsSynced += 1;
           }
 
-          // Persist synced text, Google Doc tab link, and RED high-importance highlights on school_notebooks
           const { data: existingNb } = await sb
             .from('school_notebooks')
-            .select('ai_generated_json')
+            .select('id, ai_generated_json')
             .eq('session_id', matchedSess.id)
             .maybeSingle();
 
-          await sb.from('school_notebooks').upsert(
-            {
-              session_id: matchedSess.id,
-              block_id: blockId,
-              title: matchedSess.title,
-              user_notes_markdown: sec.fullText.slice(0, 50000),
-              ai_generated_json: {
-                ...(existingNb?.ai_generated_json || {}),
-                discussed_in_class_red: sec.redHighlights,
-                gdoc_tab_id: sec.tabId,
-                gdoc_tab_url: sec.tabUrl,
+          const { data: upsertedNb } = await sb
+            .from('school_notebooks')
+            .upsert(
+              {
+                session_id: matchedSess.id,
+                block_id: blockId,
+                title: matchedSess.title,
+                user_notes_markdown: sec.richMarkdown || sec.fullText,
+                ai_generated_json: {
+                  ...(existingNb?.ai_generated_json || {}),
+                  red_highlights: sec.redHighlights,
+                  discussed_in_class_red: sec.redHighlights,
+                  gdoc_document_id: sec.documentId,
+                  gdoc_tab_id: sec.tabId,
+                  gdoc_tab_url: sec.tabUrl,
+                },
+                md_mirror_path: sec.tabUrl,
+                is_completed: sec.isCompletedFromPrefix ?? Boolean(matchedSess.status_flags?.completed),
+                updated_at: new Date().toISOString(),
               },
-              md_mirror_path: sec.tabUrl,
-              is_completed: sec.isCompletedFromPrefix ?? Boolean(matchedSess.status_flags?.completed),
-              updated_at: new Date().toISOString(),
-            },
-            { onConflict: 'session_id' }
-          );
+              { onConflict: 'session_id' }
+            )
+            .select('id')
+            .maybeSingle();
+
+          // Clean any older notebook chunks for this notebook row so Vault stays deduplicated and fresh!
+          if (upsertedNb?.id) {
+            await sb.from('school_knowledge_chunks').delete().eq('source_id', upsertedNb.id);
+          }
         }
 
-        // Re-index section into Clerkship Knowledge Vault
-        const sourceIdKey = `gdoc:${docCfg.documentId}:${sec.tabId}:${cleanTaskTitle(sec.cleanTitle).slice(0, 40)}`;
+        // Re-index section into Clerkship Knowledge Vault (multi-chunk for long verbatim notes!)
+        const sourceIdKey = `gdoc:${sec.documentId}:${sec.tabId}:${cleanTaskTitle(sec.cleanTitle).slice(0, 40)}`;
         await sb.from('school_knowledge_chunks').delete().eq('source_id', sourceIdKey);
 
         const baseTags = [
@@ -693,7 +686,7 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
         ];
 
         const emb =
-          indexedChunks < 40
+          indexedChunks < 25
             ? await embedMultimodalContent({
                 text: `${sec.cleanTitle} (${sec.blockTitle} ${sec.weekTitle})\n${sec.fullText.slice(0, 9000)}`,
               })
@@ -714,13 +707,12 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
         });
         if (!insErr) indexedChunks += 1;
 
-        // Also store a dedicated boosted chunk ONLY for RED-marked ("Discussed in Class") concepts!
         if (sec.redHighlights.length > 0) {
           const redSourceId = `${sourceIdKey}:red`;
           await sb.from('school_knowledge_chunks').delete().eq('source_id', redSourceId);
           const redBody = sec.redHighlights.map((r) => `- [DISCUSSED IN CLASS] ${r}`).join('\n');
           const redEmb =
-            redHighlightChunks < 30
+            redHighlightChunks < 20
               ? await embedMultimodalContent({
                   text: `HIGH IMPORTANCE DISCUSSED IN CLASS: ${sec.cleanTitle}\n${redBody}`,
                 })
@@ -743,41 +735,30 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
         }
       }
 
-      // Keep each active Week subtab's Page 1 Quick Jump Index up to date (even for manually added H1s!)
-      const activeTabs = new Map<string, string>();
-      for (const sec of parsed.sections) {
-        if (sec.tabId && /week\s*\d+/i.test(sec.weekTitle)) {
-          activeTabs.set(sec.tabId, sec.weekTitle);
+      // Refresh timestamps on synced semester configs
+      for (const sem of targetSemesters) {
+        const cfg = store.bySemester[sem];
+        if (cfg) {
+          cfg.lastSyncedAt = new Date().toISOString();
+          if (targetSemesters.length === 1 && !body.blockShortCode) {
+            cfg.totalRedHighlights = totalRedHighlights;
+          }
+          store.bySemester[sem] = cfg;
         }
       }
-      for (const [tid, wTitle] of activeTabs.entries()) {
-        try {
-          await refreshWeekJumpIndexInTab({
-            docs,
-            documentId: docCfg.documentId,
-            tabId: tid,
-            weekTitle: wTitle,
-          });
-        } catch {
-          // non-fatal TOC refresh
-        }
-      }
-
-      docCfg.lastSyncedAt = new Date().toISOString();
-      docCfg.totalRedHighlights = parsed.totalRedHighlights;
-      store.bySemester[semesterKey] = docCfg;
       await saveSemesterGdocStore(store);
 
       return NextResponse.json({
         success: true,
-        totalTabsRead: parsed.totalTabsRead,
-        sectionsFound: parsed.sections.length,
+        docsSynced: docEntries.length,
+        totalTabsRead,
+        sectionsFound: allParsedSections.length,
         matchedSessions,
         indexedChunks,
-        totalRedHighlights: parsed.totalRedHighlights,
+        totalRedHighlights,
         redHighlightChunks,
         completionsSynced,
-        message: `Synced ${parsed.sections.length} Google Doc sections (${parsed.totalRedHighlights} red high-importance highlights detected & boosted in Vault, ${completionsSynced} completion prefixes updated)!`,
+        message: `Synced ${docEntries.length} Google Doc${docEntries.length === 1 ? '' : 's'} (${allParsedSections.length} sections, ${totalRedHighlights} RED highlights boosted in Vault, ${completionsSynced} status updates)!`,
       });
     }
 
@@ -797,18 +778,26 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
         return NextResponse.json({ success: false, error: 'Master Google Doc not initialized yet.' }, { status: 400 });
       }
 
-      const parsed = await readSemesterDocWithRedHighlights({
-        docs,
-        documentId: docCfg.documentId,
-      });
+      const entries = getAllDocumentIdsForSemester(docCfg).filter((e) =>
+        body.blockName ? e.label.toLowerCase().includes(body.blockName.toLowerCase()) : true
+      );
+      const sections: ParsedGdocSessionSection[] = [];
+      for (const entry of entries) {
+        const res = await readSemesterDocWithRedHighlights({
+          docs,
+          documentId: entry.documentId,
+          blockLabelOverride: entry.label,
+        });
+        sections.push(...res.sections);
+      }
 
-      let sections = parsed.sections;
+      let filteredSections = sections;
       if (body.blockName) {
         const bLow = body.blockName.toLowerCase();
-        sections = sections.filter((s) => s.blockTitle.toLowerCase().includes(bLow));
+        filteredSections = filteredSections.filter((s) => s.blockTitle.toLowerCase().includes(bLow));
       }
       if (typeof body.weekNumber === 'number') {
-        sections = sections.filter((s) => s.weekNumber === body.weekNumber);
+        filteredSections = filteredSections.filter((s) => s.weekNumber === body.weekNumber);
       }
 
       const headerLines = [
@@ -817,16 +806,16 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
         '',
       ];
 
-      const bodyMd = sections
+      const bodyMd = filteredSections
         .map((s) => `---\n*Block: ${s.blockTitle} · ${s.weekTitle}*\n\n${s.notebookLmMarkdown}`)
         .join('\n\n');
 
       const fullExport = `${headerLines.join('\n')}\n${bodyMd}`;
-      const redCount = sections.reduce((sum, s) => sum + s.redHighlights.length, 0);
+      const redCount = filteredSections.reduce((sum, s) => sum + s.redHighlights.length, 0);
 
       return NextResponse.json({
         success: true,
-        sectionCount: sections.length,
+        sectionCount: filteredSections.length,
         redHighlightCount: redCount,
         filename: `${semesterKey}${body.blockName ? `-${body.blockName.replace(/[^a-zA-Z0-9]+/g, '_')}` : ''}${body.weekNumber ? `-Week${body.weekNumber}` : ''}-NotebookLM.md`,
         markdown: fullExport,
@@ -849,34 +838,52 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
         return NextResponse.json({ success: false, error: 'Master Google Doc not initialized yet.' }, { status: 400 });
       }
 
-      const parsed = await readSemesterDocWithRedHighlights({
-        docs,
-        documentId: docCfg.documentId,
-      });
-
-      let targetSections = parsed.sections;
+      let targetSections: ParsedGdocSessionSection[] = [];
       let sessionTitleForAudit = `${body.blockName || semesterKey}${body.weekNumber ? ` Week ${body.weekNumber}` : ''}`;
 
-      // If targeting a single session, isolate its exact section from the Google Doc!
+      // If targeting a single session, read ONLY its exact per-block Google Doc!
       if (body.sessionId) {
         const { data: sessRow } = await sb
           .from('school_sessions')
-          .select('id, title, week_number, anki_deck_name')
+          .select('id, title, week_number, anki_deck_name, session_date, category, elentra_uid')
           .eq('id', body.sessionId)
           .maybeSingle();
 
         if (sessRow) {
           sessionTitleForAudit = sessRow.title;
-          const exactSec = parsed.sections.filter(
-            (s) =>
-              titlesMatch(sessRow.title, s.cleanTitle) ||
-              cleanTaskTitle(sessRow.title) === cleanTaskTitle(s.cleanTitle)
+          const placement = classifySchulichSession(sessRow.session_date, sessRow.title);
+          const targetTab = resolveTabForSession(
+            docCfg,
+            placement.blockShortCode,
+            sessRow.week_number || placement.semesterWeekNumber,
+            sessRow
           );
-          if (exactSec.length > 0) {
-            targetSections = exactSec;
+          if (targetTab) {
+            const parsed = await readSemesterDocWithRedHighlights({
+              docs,
+              documentId: targetTab.documentId,
+              blockLabelOverride: placement.blockName,
+            });
+            const exactSec = parsed.sections.filter(
+              (s) =>
+                titlesMatch(sessRow.title, s.cleanTitle) ||
+                cleanTaskTitle(sessRow.title) === cleanTaskTitle(s.cleanTitle)
+            );
+            targetSections = exactSec.length > 0 ? exactSec : parsed.sections;
           }
         }
       } else {
+        const entries = getAllDocumentIdsForSemester(docCfg).filter((e) =>
+          body.blockName ? e.label.toLowerCase().includes(body.blockName.toLowerCase()) : true
+        );
+        for (const entry of entries) {
+          const parsed = await readSemesterDocWithRedHighlights({
+            docs,
+            documentId: entry.documentId,
+            blockLabelOverride: entry.label,
+          });
+          targetSections.push(...parsed.sections);
+        }
         if (body.weekNumber) {
           targetSections = targetSections.filter((s) => s.weekNumber === body.weekNumber);
         }
@@ -966,34 +973,85 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
         try {
           const pulled = await readSessionSectionFromTab({
             docs: clients.docs,
-            documentId: docCfg.documentId,
+            documentId: targetTab.documentId,
             tabId: targetTab.tabId,
             sessionTitle: session.title,
           });
           if (pulled.found && pulled.markdown) {
-            await sb.from('school_notebooks').upsert(
-              {
-                session_id: session.id,
-                block_id: session.block_id || null,
-                title: session.title,
-                user_notes_markdown: pulled.markdown,
-                md_mirror_path: pulled.tabUrl,
-                ai_generated_json: {
-                  ...(nbRes.data?.ai_generated_json || {}),
-                  red_highlights: pulled.redHighlights,
+            const prevMd = String(nbRes.data?.user_notes_markdown || '').trim();
+            const changedInGdoc = pulled.markdown.trim() !== prevMd;
+
+            const { data: savedNb } = await sb
+              .from('school_notebooks')
+              .upsert(
+                {
+                  session_id: session.id,
+                  block_id: session.block_id || null,
+                  title: session.title,
+                  user_notes_markdown: pulled.markdown,
+                  md_mirror_path: pulled.tabUrl,
+                  ai_generated_json: {
+                    ...(nbRes.data?.ai_generated_json || {}),
+                    red_highlights: pulled.redHighlights,
+                    discussed_in_class_red: pulled.redHighlights,
+                    gdoc_document_id: targetTab.documentId,
+                    gdoc_tab_id: targetTab.tabId,
+                    gdoc_tab_url: pulled.tabUrl,
+                  },
+                  updated_at: new Date().toISOString(),
                 },
-                updated_at: new Date().toISOString(),
-              },
-              { onConflict: 'session_id' }
-            );
+                { onConflict: 'session_id' }
+              )
+              .select('id')
+              .maybeSingle();
+
+            // Auto-sync any edits/RED annotations Kevin made in Google Docs straight into Clerkship Vault!
+            if (changedInGdoc && savedNb?.id) {
+              await sb.from('school_knowledge_chunks').delete().eq('source_id', savedNb.id);
+              const plain = pulled.markdown.replace(/<\/?red>/gi, '');
+              const chunks: Array<Record<string, unknown>> = [];
+              if (pulled.redHighlights.length > 0) {
+                chunks.push({
+                  block_id: session.block_id || null,
+                  session_id: session.id,
+                  source_type: 'user_note',
+                  source_id: savedNb.id,
+                  title: `🔥 [Discussed in Class] ${session.title}`,
+                  subtitle: `${targetTab.tabTitle} · Priority #1 RED Highlights`,
+                  content: `[DISCUSSED IN CLASS — RED HIGHLIGHTS]\n${pulled.redHighlights.map((r) => `- ${r}`).join('\n')}`.slice(0, 10000),
+                  panopto_url: pulled.tabUrl,
+                  is_completed_source: true,
+                });
+              }
+              for (let off = 0; off < plain.length && chunks.length < 8; off += 6000) {
+                const piece = plain.slice(off, off + 6000).trim();
+                if (!piece) continue;
+                chunks.push({
+                  block_id: session.block_id || null,
+                  session_id: session.id,
+                  source_type: 'notebook',
+                  source_id: savedNb.id,
+                  title: session.title,
+                  subtitle: `${targetTab.tabTitle} · Synced from Google Docs`,
+                  content: piece,
+                  panopto_url: pulled.tabUrl,
+                  is_completed_source: Boolean(session.status_flags?.completed),
+                });
+              }
+              if (chunks.length > 0) {
+                await sb.from('school_knowledge_chunks').insert(chunks);
+              }
+            }
+
             return NextResponse.json({
               success: true,
               source: 'google_doc',
+              syncedChangesToVault: changedInGdoc,
               markdown: pulled.markdown,
               redHighlights: pulled.redHighlights,
               tabUrl: pulled.tabUrl,
               tabTitle: targetTab.tabTitle,
-              documentId: docCfg.documentId,
+              documentId: targetTab.documentId,
               tabId: targetTab.tabId,
             });
           }
@@ -1011,9 +1069,9 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
         source: fallbackMd ? 'supabase' : 'empty',
         markdown: fallbackMd,
         redHighlights: fallbackRed,
-        tabUrl: targetTab?.tabUrl || nbRes.data?.md_mirror_path || '',
+        tabUrl: nbRes.data?.md_mirror_path || targetTab?.tabUrl || '',
         tabTitle: targetTab?.tabTitle || `${placement.blockName} → Week ${session.week_number || placement.semesterWeekNumber}`,
-        documentId: docCfg?.documentId || '',
+        documentId: targetTab?.documentId || docCfg?.documentId || '',
         tabId: targetTab?.tabId || '',
       });
     }
@@ -1076,7 +1134,7 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
 
           const upRes = await upsertSessionSectionInTab({
             docs: clients.docs,
-            documentId: docCfg.documentId,
+            documentId: targetTab.documentId,
             tabId: targetTab.tabId,
             sessionTitle: session.title,
             weekTitle: targetTab.tabTitle,
@@ -1215,7 +1273,7 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
       const newHeadingTitle = formatOneNoteHeadingTitle(session.title, session.category, isCompleted);
       const upd = await updateSessionHeadingBannerInTab({
         docs: clients.docs,
-        documentId: docCfg.documentId,
+        documentId: targetTab.documentId,
         tabId: targetTab.tabId,
         sessionTitle: session.title,
         newHeadingTitle,

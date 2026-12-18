@@ -327,7 +327,22 @@ export default function AssignmentsTab() {
                     <span className="font-mono uppercase px-1.5 py-0.2 rounded bg-zinc-900 text-amber-300 border border-zinc-800">
                       {a.assignment_type.replace(/_/g, ' ')}
                     </span>
-                    <span className="font-mono text-emerald-300">{a.status}</span>
+                    <div className="flex items-center gap-1.5">
+                      {a.md_mirror_path && /^https?:\/\//i.test(a.md_mirror_path) && (
+                        <a
+                          href={a.md_mirror_path}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-cyan-500/15 border border-cyan-500/35 text-cyan-200 hover:bg-cyan-500/25 font-semibold"
+                          title="Open exact location in Google Doc (new window)"
+                        >
+                          <span>GDoc</span>
+                          <ExternalLink className="h-2.5 w-2.5" />
+                        </a>
+                      )}
+                      <span className="font-mono text-emerald-300">{a.status}</span>
+                    </div>
                   </div>
                   <div className="text-xs font-medium text-white line-clamp-2">{a.title}</div>
                   {a.due_date && <div className="text-[10px] text-zinc-500 font-mono">Due {a.due_date}</div>}

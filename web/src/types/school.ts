@@ -149,6 +149,7 @@ export interface SchoolSession {
   week_range_label?: string;
   material_count?: number;
   tags?: string[];
+  gdoc_url?: string;
 }
 
 export interface SlideAsset {

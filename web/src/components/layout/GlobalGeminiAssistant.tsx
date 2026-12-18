@@ -33,6 +33,7 @@ interface VaultCitation {
   slideNumber?: number | null;
   imageUrl?: string;
   panoptoUrl?: string;
+  gdocUrl?: string;
   sessionId?: string | null;
 }
 
@@ -809,36 +810,65 @@ export default function GlobalGeminiAssistant({
                     )}
                   </div>
 
-                  {/* Clickable Source Citations */}
+                  {/* Clickable Source Citations (Jump to exact Kevin-OS lecture OR open exact Google Doc/Drive link in a new window!) */}
                   {m.citations && m.citations.length > 0 && (
                     <div className="pl-1 flex flex-wrap gap-1.5">
                       {m.citations.map((c) => (
-                        <button
+                        <div
                           key={c.id}
-                          type="button"
-                          onClick={() => {
-                            onClose();
-                            router.push(
-                              c.sourceType === 'master_gdoc' || c.sessionId
-                                ? '/school?tab=workspace'
-                                : '/school?tab=vault'
-                            );
-                          }}
-                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[10px] transition cursor-pointer ${
+                          className={`inline-flex items-center rounded-lg border text-[10px] overflow-hidden ${
                             m.mode === 'vault'
-                              ? 'bg-[#0B1715] hover:bg-emerald-950/80 border-emerald-500/30 text-emerald-300'
-                              : 'bg-[#101320] hover:bg-zinc-800 border-cyan-500/25 text-cyan-300'
+                              ? 'bg-[#0B1715] border-emerald-500/30 text-emerald-300'
+                              : 'bg-[#101320] border-cyan-500/25 text-cyan-300'
                           }`}
-                          title={`${c.title} (${c.subtitle})`}
                         >
-                          <BookOpen className="h-2.5 w-2.5 shrink-0" />
-                          <span className="truncate max-w-[185px]">
-                            {c.sourceType === 'master_gdoc' ? 'GDoc: ' : ''}
-                            {c.title}
-                            {c.slideNumber ? ` · p.${c.slideNumber}` : ''}
-                          </span>
-                          {c.panoptoUrl && <ExternalLink className="h-2.5 w-2.5 text-purple-300 shrink-0" />}
-                        </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onClose();
+                              router.push(
+                                c.sessionId
+                                  ? `/school?tab=workspace&sessionId=${encodeURIComponent(c.sessionId)}`
+                                  : c.sourceType === 'master_gdoc'
+                                  ? '/school?tab=workspace'
+                                  : '/school?tab=vault'
+                              );
+                            }}
+                            className={`inline-flex items-center gap-1 px-2 py-1 transition cursor-pointer ${
+                              m.mode === 'vault'
+                                ? 'hover:bg-emerald-950/80'
+                                : 'hover:bg-zinc-800'
+                            }`}
+                            title={`Open "${c.title}" in Kevin-OS (${c.subtitle})`}
+                          >
+                            <BookOpen className="h-2.5 w-2.5 shrink-0" />
+                            <span className="truncate max-w-[165px]">
+                              {c.sourceType === 'master_gdoc' ? 'GDoc: ' : ''}
+                              {c.title}
+                              {c.slideNumber ? ` · p.${c.slideNumber}` : ''}
+                            </span>
+                          </button>
+                          {(c.gdocUrl || c.panoptoUrl) && (
+                            <a
+                              href={c.gdocUrl || c.panoptoUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                              className={`px-1.5 py-1 border-l transition inline-flex items-center ${
+                                m.mode === 'vault'
+                                  ? 'border-emerald-500/25 hover:bg-emerald-500/20 text-emerald-200'
+                                  : 'border-cyan-500/20 hover:bg-cyan-500/20 text-cyan-200'
+                              }`}
+                              title={
+                                c.gdocUrl?.includes('docs.google.com')
+                                  ? 'Open exact location in Google Doc (new tab)'
+                                  : 'Open original source file in new tab'
+                              }
+                            >
+                              <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+                            </a>
+                          )}
+                        </div>
                       ))}
                     </div>
                   )}

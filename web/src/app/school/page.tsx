@@ -86,6 +86,7 @@ function MedSchoolCommandCenterInner() {
   const searchParams = useSearchParams();
   const rawTab = (searchParams.get('tab') || 'planner').toLowerCase() as SchoolCommandTab;
   const activeTab: SchoolCommandTab = VALID_TABS.includes(rawTab) ? rawTab : 'planner';
+  const urlSessionId = searchParams.get('sessionId') || '';
 
   const [profile, setProfile] = useState<SchoolStudyProfile>(DEFAULT_PROFILE);
   const [availableModels, setAvailableModels] = useState<AvailableModelOption[]>([
@@ -131,7 +132,13 @@ function MedSchoolCommandCenterInner() {
 
   // Cross-tab focus handoff state
   const [focusedNotebookSearch, setFocusedNotebookSearch] = useState('');
-  const [focusedNotebookSessionId, setFocusedNotebookSessionId] = useState('');
+  const [focusedNotebookSessionId, setFocusedNotebookSessionId] = useState(urlSessionId);
+
+  useEffect(() => {
+    if (urlSessionId) {
+      setFocusedNotebookSessionId(urlSessionId);
+    }
+  }, [urlSessionId]);
   const [qbankStatusFilter, setQbankStatusFilter] = useState<'all' | 'unseen' | 'done' | 'missed' | 'flagged'>('all');
   const [qbankTopicFilter, setQbankTopicFilter] = useState('all');
   const [ankiInitialSubTab, setAnkiInitialSubTab] = useState<'overview' | 'review' | 'browser' | 'ai' | 'leeches'>('overview');
@@ -422,7 +429,7 @@ function MedSchoolCommandCenterInner() {
           <KnowledgeVaultTab
             onOpenSessionNotebook={(sessionId) => {
               setFocusedNotebookSessionId(sessionId);
-              setTab('notebooks');
+              setTab('workspace');
             }}
           />
         )}

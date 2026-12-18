@@ -2413,12 +2413,14 @@ export async function writeSessionToSemesterGdoc(params: {
  * 41. Sync Kevin's Master Semester Google Doc edits & RED ("Discussed in Class") highlights back into Clerkship Vault
  */
 export async function syncSemesterGdocToVault(params: {
-  semesterKey?: 'winter-2027' | 'fall-2026';
+  semesterKey?: 'winter-2027' | 'fall-2026' | 'all';
+  blockShortCode?: string;
 } = {}) {
   const res = await schoolGdocPost(
     makeInternalReq('/api/school/gdoc', 'POST', {
       action: 'sync_from_gdoc',
-      semesterKey: params.semesterKey || 'winter-2027',
+      semesterKey: params.semesterKey || 'all',
+      ...(params.blockShortCode ? { blockShortCode: params.blockShortCode } : {}),
     })
   );
   return res.json();

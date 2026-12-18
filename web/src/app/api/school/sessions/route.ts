@@ -9,6 +9,10 @@ import {
   classifySchulichSession,
   extractElentraModuleMinutes,
 } from '@/lib/schulich-curriculum';
+import {
+  loadSemesterGdocStore,
+  resolveTargetDocAndTab,
+} from '@/lib/google-docs-school';
 
 function sanitizeCustomTags(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
@@ -113,7 +117,7 @@ export async function GET(req: NextRequest) {
     const endDate = sp.get('endDate') || '';
     const q = (sp.get('q') || '').trim().toLowerCase();
 
-    const [sessionsRes, blocksRes, matsRes] = await Promise.all([
+    const [sessionsRes, blocksRes, matsRes, nbRes, gdocStore] = await Promise.all([
       fetchAllSchoolSessions(sb),
       sb
         .from('school_blocks')
@@ -123,7 +127,13 @@ export async function GET(req: NextRequest) {
         .from('school_materials')
         .select('session_id')
         .not('session_id', 'is', null)
+        .limit(2500),
+      sb
+        .from('school_notebooks')
+        .select('session_id, md_mirror_path')
+        .not('session_id', 'is', null)
         .limit(2000),
+      loadSemesterGdocStore().catch(() => ({ bySemester: {} as Record<string, never> })),
     ]);
 
     if (sessionsRes.error) {
@@ -150,6 +160,13 @@ export async function GET(req: NextRequest) {
       }
     }
 
+    const gdocUrlBySession = new Map<string, string>();
+    for (const nb of (nbRes.data || []) as Array<{ session_id?: string | null; md_mirror_path?: string | null }>) {
+      if (nb.session_id && nb.md_mirror_path && /^https?:\/\//i.test(nb.md_mirror_path)) {
+        gdocUrlBySession.set(nb.session_id, nb.md_mirror_path);
+      }
+    }
+
     const semesterCounts = { 'winter-2027': 0, 'fall-2026': 0, other: 0, all: 0 };
 
     const hydrated: SchoolSession[] = (sessionsRes.data || []).map((s) => {
@@ -173,6 +190,20 @@ export async function GET(req: NextRequest) {
         (s.status_flags as { custom_tags?: unknown } | null)?.custom_tags
       );
 
+      let gdocUrl = gdocUrlBySession.get(s.id) || '';
+      if (!gdocUrl && (effectiveSemesterKey === 'winter-2027' || effectiveSemesterKey === 'fall-2026')) {
+        const semCfg = gdocStore?.bySemester?.[effectiveSemesterKey];
+        if (semCfg) {
+          const resolved = resolveTargetDocAndTab(
+            semCfg,
+            dbBlock?.short_code || placement.blockShortCode,
+            effectiveWeek,
+            s
+          );
+          if (resolved?.tabUrl) gdocUrl = resolved.tabUrl;
+        }
+      }
+
       return {
         ...s,
         week_number: effectiveWeek,
@@ -185,6 +216,7 @@ export async function GET(req: NextRequest) {
         week_range_label: placement.weekRangeLabel,
         material_count: materialCounts.get(s.id) || 0,
         tags: customTags,
+        gdoc_url: gdocUrl,
       };
     });
 

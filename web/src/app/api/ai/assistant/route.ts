@@ -73,6 +73,7 @@ interface UnifiedCitation {
   slideNumber?: number | null;
   imageUrl?: string;
   panoptoUrl?: string;
+  gdocUrl?: string;
   sessionId?: string | null;
 }
 
@@ -433,15 +434,15 @@ async function retrieveStrictSchoolSources(
 
     sb
       .from('school_notebooks')
-      .select('id, session_id, title, user_notes_markdown, ai_generated_json, is_completed')
-      .limit(400)
+      .select('id, session_id, title, user_notes_markdown, md_mirror_path, ai_generated_json, is_completed')
+      .limit(1000)
       .then((r: { data: unknown[] | null }) => r.data || [])
       .catch(() => []),
 
     sb
       .from('school_materials')
-      .select('id, session_id, file_name, file_type, category, page_count, extracted_text')
-      .limit(500)
+      .select('id, session_id, file_name, file_type, category, page_count, extracted_text, gdrive_file_id')
+      .limit(1200)
       .then((r: { data: unknown[] | null }) => r.data || [])
       .catch(() => []),
 
@@ -485,6 +486,7 @@ async function retrieveStrictSchoolSources(
       isRedPriority: isRed,
       content: content.slice(0, 1500),
     });
+    const isGdocLink = Boolean(h.panopto_url && /docs\.google\.com\/document/i.test(h.panopto_url));
     pushCitation({
       id: h.id || `chunk-${idx}`,
       title: h.title || 'Clerkship Vault',
@@ -492,7 +494,8 @@ async function retrieveStrictSchoolSources(
       sourceType: h.source_type || 'vault',
       slideNumber: h.slide_number,
       imageUrl: h.image_url,
-      panoptoUrl: h.panopto_url,
+      panoptoUrl: isGdocLink ? '' : h.panopto_url,
+      gdocUrl: isGdocLink ? h.panopto_url : '',
       sessionId: h.session_id,
     });
   }
@@ -503,6 +506,7 @@ async function retrieveStrictSchoolSources(
       session_id?: string | null;
       title?: string;
       user_notes_markdown?: string;
+      md_mirror_path?: string;
       ai_generated_json?: { red_highlights?: string[] } | null;
     }>
   )
@@ -541,6 +545,7 @@ async function retrieveStrictSchoolSources(
       title: nb.title || 'Master Google Doc',
       subtitle: reds.length > 0 ? `Master GDoc · ${reds.length} RED highlights` : 'Master GDoc Notes',
       sourceType: 'master_gdoc',
+      gdocUrl: nb.md_mirror_path && /^https?:\/\//i.test(nb.md_mirror_path) ? nb.md_mirror_path : '',
       sessionId: nb.session_id || null,
     });
   }
@@ -554,6 +559,7 @@ async function retrieveStrictSchoolSources(
       category?: string;
       page_count?: number;
       extracted_text?: string;
+      gdrive_file_id?: string;
     }>
   )
     .map((m) => {
@@ -573,11 +579,17 @@ async function retrieveStrictSchoolSources(
       sourceType: m.category || m.file_type || 'material',
       content: extractRelevantExcerpt(text, broadTerms, 1500),
     });
+    const driveUrl = m.gdrive_file_id
+      ? /^https?:\/\//i.test(m.gdrive_file_id)
+        ? m.gdrive_file_id
+        : `https://drive.google.com/file/d/${m.gdrive_file_id}/view`
+      : '';
     pushCitation({
       id: `mat-${m.id}`,
       title: m.file_name || 'Uploaded Material',
       subtitle: `${(m.category || m.file_type || 'file').toUpperCase()}${m.page_count ? ` · ${m.page_count}p` : ''}`,
       sourceType: m.category || m.file_type || 'material',
+      gdocUrl: driveUrl,
       sessionId: m.session_id || null,
     });
   }
@@ -1169,15 +1181,20 @@ export async function POST(req: NextRequest) {
     }
 
     if (body.quickAction === 'sync_master_gdoc') {
-      const sem = body.actionPayload?.semesterKey === 'fall-2026' ? 'fall-2026' : 'winter-2027';
+      const sem =
+        body.actionPayload?.semesterKey === 'fall-2026'
+          ? 'fall-2026'
+          : body.actionPayload?.semesterKey === 'winter-2027'
+          ? 'winter-2027'
+          : 'all';
       const syncRes = await syncSemesterGdocToVault({ semesterKey: sem });
       return NextResponse.json({
         success: Boolean(syncRes?.success !== false),
         synced: syncRes,
         message:
           syncRes?.success === false
-            ? syncRes?.error || 'Could not sync Master Google Doc.'
-            : `Synced Master Google Doc (${sem}) into your Clerkship Vault!`,
+            ? syncRes?.error || 'Could not sync Google Docs.'
+            : syncRes?.message || `Synced Google Docs (${sem}) into your Clerkship Vault!`,
       });
     }
 

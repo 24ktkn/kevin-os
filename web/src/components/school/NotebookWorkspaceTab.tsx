@@ -90,6 +90,23 @@ const SUGGESTED_CUSTOM_TAGS = [
   'PT3',
 ];
 
+function getDriveViewUrl(mat: SchoolMaterial | null): string {
+  if (!mat) return '';
+  if (mat.gdrive_file_id) {
+    if (/^https?:\/\//i.test(mat.gdrive_file_id)) return mat.gdrive_file_id;
+    return `https://drive.google.com/file/d/${mat.gdrive_file_id}/view`;
+  }
+  return '';
+}
+
+function getDirectFileStreamUrl(mat: SchoolMaterial | null): string {
+  if (!mat) return '';
+  if (mat.gdrive_file_id || (mat.local_path && /^https?:\/\//i.test(mat.local_path))) {
+    return `/api/school/materials/file?id=${encodeURIComponent(mat.id)}`;
+  }
+  return '';
+}
+
 function getEmbeddableFileUrl(mat: SchoolMaterial | null): string {
   if (!mat) return '';
   if (mat.gdrive_file_id) {
@@ -323,6 +340,7 @@ export default function NotebookWorkspaceTab({
     isgl: true,
   });
   const [syncingDocTabs, setSyncingDocTabs] = useState(false);
+  const [syncingBlockToVault, setSyncingBlockToVault] = useState(false);
   const [selectedSession, setSelectedSession] = useState<SchoolSession | null>(null);
 
   // Add New Lecture / Assignment Modal State
@@ -477,11 +495,13 @@ export default function NotebookWorkspaceTab({
           null;
         setActiveMaterialId(preferred?.id || '');
 
-        const hasRenderedSlides = Boolean(
-          preferred && Array.isArray(preferred.slides_json) && preferred.slides_json.length > 0
+        const hasVisualSlideImages = Boolean(
+          preferred &&
+            Array.isArray(preferred.slides_json) &&
+            preferred.slides_json.some((sl) => Boolean(sl.imageUrl))
         );
         const hasEmbedUrl = Boolean(getEmbeddableFileUrl(preferred));
-        setResourceViewMode(hasRenderedSlides ? 'slides' : hasEmbedUrl ? 'embed' : 'slides');
+        setResourceViewMode(hasVisualSlideImages ? 'slides' : hasEmbedUrl ? 'embed' : 'slides');
 
         const dbMd = String(nbRes?.notebook?.user_notes_markdown || '');
         const gdocMd =
@@ -494,7 +514,10 @@ export default function NotebookWorkspaceTab({
         const pulledMd = isCondensedGdocMirror ? dbMd : gdocMd || dbMd;
         setNotesMarkdown(pulledMd);
         setSavedMarkdownSnapshot(pulledMd);
-        setTabUrl(gdocRes?.tabUrl || nbRes?.notebook?.md_mirror_path || '');
+        setTabUrl(gdocRes?.tabUrl || nbRes?.notebook?.md_mirror_path || sess.gdoc_url || '');
+        if (gdocRes?.syncedChangesToVault) {
+          setWorkspaceStatus('✅ Synced latest edits & RED highlights from Google Docs into Kevin-OS Vault!');
+        }
         setTabTitle(
           gdocRes?.tabTitle || `${sess.block_name || 'Block'} → Week ${sess.week_number || 1}`
         );
@@ -1156,6 +1179,34 @@ export default function NotebookWorkspaceTab({
     }
   };
 
+  const handleSyncBlockGdocToVault = async () => {
+    if (syncingBlockToVault) return;
+    setSyncingBlockToVault(true);
+    setWorkspaceError(null);
+    try {
+      const res = await fetch('/api/school/gdoc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'sync_from_gdoc',
+          semesterKey: semesterView,
+          ...(selectedSession?.block_short_code
+            ? { blockShortCode: selectedSession.block_short_code }
+            : {}),
+        }),
+      });
+      const data = await res.json();
+      if (!data.success) throw new Error(data.error || 'Google Doc sync failed.');
+      setWorkspaceStatus(data.message || 'Synced Google Doc edits & RED highlights into Kevin-OS Vault!');
+      if (selectedSession) await selectSession(selectedSession);
+      await loadSessions();
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : 'Google Doc sync failed.');
+    } finally {
+      setSyncingBlockToVault(false);
+    }
+  };
+
   const handleSyncMasterDocTabs = async () => {
     if (syncingDocTabs) return;
     setSyncingDocTabs(true);
@@ -1579,12 +1630,22 @@ export default function NotebookWorkspaceTab({
               disabled={loadingNotes}
               onClick={() => void selectSession(selectedSession)}
               className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[11px] text-zinc-200 disabled:opacity-40 cursor-pointer"
-              title="Pull latest edits & RED highlights directly from your Master Google Doc"
+              title="Pull latest edits & RED highlights for this session from Google Docs into Kevin-OS"
             >
               <Download className="h-3 w-3 text-cyan-400" />
               <span className="hidden sm:inline">Pull</span>
             </button>
           )}
+          <button
+            type="button"
+            disabled={syncingBlockToVault}
+            onClick={() => void handleSyncBlockGdocToVault()}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500/12 hover:bg-emerald-500/24 border border-emerald-500/35 text-[11px] text-emerald-200 disabled:opacity-40 cursor-pointer"
+            title="Sync all edits & RED highlights made directly in this Block's Google Doc back into Kevin-OS Vault"
+          >
+            <RefreshCw className={`h-3 w-3 text-emerald-400 ${syncingBlockToVault ? 'animate-spin' : ''}`} />
+            <span className="hidden md:inline">{syncingBlockToVault ? 'Syncing...' : 'Sync GDoc → Vault'}</span>
+          </button>
           <button
             type="button"
             disabled={savingNotes || !selectedSession}
@@ -1594,26 +1655,26 @@ export default function NotebookWorkspaceTab({
                 ? 'bg-emerald-500/25 border-emerald-400/50 text-emerald-100 hover:bg-emerald-500/35'
                 : 'bg-zinc-900 border-zinc-700 text-zinc-200 hover:border-cyan-500/40'
             }`}
-            title="Save edits & sync real Red RGB highlights to your Master Google Doc (Ctrl+S)"
+            title="Save edits & sync real Red RGB highlights to your Block Google Doc (Ctrl+S)"
           >
             <Save className="h-3 w-3" />
             <span>{savingNotes ? 'Syncing...' : 'Save → GDoc'}</span>
           </button>
-          {tabUrl && (
+          {(tabUrl || selectedSession?.gdoc_url) && (
             <a
-              href={tabUrl}
+              href={tabUrl || selectedSession?.gdoc_url}
               target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-900 border border-zinc-700 hover:border-cyan-500/40 text-[11px] text-cyan-300"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-cyan-500/15 border border-cyan-500/40 hover:bg-cyan-500/25 text-[11px] font-semibold text-cyan-200"
               title={
-                tabUrl.includes('#heading=')
-                  ? "Jump straight to this lecture's exact starting page in your Master Google Doc"
-                  : 'Open this Week subtab directly in Google Docs'
+                (tabUrl || selectedSession?.gdoc_url || '').includes('#heading=')
+                  ? "Jump straight to this note's exact location in Google Docs (opens new window)"
+                  : 'Open this Week tab directly in Google Docs (opens new window)'
               }
             >
               <ExternalLink className="h-3 w-3" />
               <span className="hidden sm:inline">
-                {tabUrl.includes('#heading=') ? 'GDoc Page' : 'GDoc'}
+                {(tabUrl || selectedSession?.gdoc_url || '').includes('#heading=') ? 'GDoc Page' : 'Open GDoc'}
               </span>
             </a>
           )}
@@ -1978,26 +2039,28 @@ export default function NotebookWorkspaceTab({
                   />
                 </div>
 
-                {slides.length > 0 && activeEmbedUrl && (
+                {activeEmbedUrl && (
                   <div className="inline-flex p-0.5 rounded-lg bg-zinc-950 border border-zinc-800 text-[10px]">
-                    <button
-                      type="button"
-                      onClick={() => setResourceViewMode('slides')}
-                      className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
-                        resourceViewMode === 'slides' ? 'bg-zinc-800 text-white' : 'text-zinc-400'
-                      }`}
-                    >
-                      Slides ({slides.length})
-                    </button>
                     <button
                       type="button"
                       onClick={() => setResourceViewMode('embed')}
                       className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
-                        resourceViewMode === 'embed' ? 'bg-zinc-800 text-white' : 'text-zinc-400'
+                        resourceViewMode === 'embed' ? 'bg-cyan-500/25 text-cyan-100' : 'text-zinc-400 hover:text-zinc-200'
                       }`}
                     >
-                      PDF Embed
+                      Original File
                     </button>
+                    {slides.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setResourceViewMode('slides')}
+                        className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
+                          resourceViewMode === 'slides' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        Text ({slides.length})
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -2044,6 +2107,32 @@ export default function NotebookWorkspaceTab({
                       <span>Import Text</span>
                     </button>
                   </>
+                )}
+
+                {activeMaterial && getDirectFileStreamUrl(activeMaterial) && (
+                  <a
+                    href={getDirectFileStreamUrl(activeMaterial)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-[10px] font-semibold text-emerald-200"
+                    title="Open original PDF / file natively in a new tab (best full-screen viewer on iPhone & PC!)"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    <span>Open File ↗</span>
+                  </a>
+                )}
+
+                {activeMaterial && getDriveViewUrl(activeMaterial) && (
+                  <a
+                    href={getDriveViewUrl(activeMaterial)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[10px] font-semibold text-zinc-200"
+                    title="Open original file in Google Drive"
+                  >
+                    <ExternalLink className="h-3 w-3 text-cyan-400" />
+                    <span>Drive</span>
+                  </a>
                 )}
 
                 {selectedSession?.panopto_url && (
@@ -2477,17 +2566,35 @@ export default function NotebookWorkspaceTab({
                         {hit.blockName} · {hit.weekNumber > 0 ? `Week ${hit.weekNumber}` : 'Review / Reference'} · {hit.matchCount} match{hit.matchCount === 1 ? '' : 'es'}
                       </div>
                     </button>
-                    <span
-                      className={`text-[9px] uppercase font-bold px-1.5 py-0.5 rounded shrink-0 ${
-                        hit.matchType === 'exact'
-                          ? 'bg-emerald-500/15 text-emerald-300'
-                          : hit.matchType === 'both'
-                          ? 'bg-cyan-500/15 text-cyan-300'
-                          : 'bg-indigo-500/15 text-indigo-300'
-                      }`}
-                    >
-                      {hit.matchType === 'ai_concept' ? '✨ AI' : hit.matchType}
-                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {(() => {
+                        const matchSess = sessions.find((s) => s.id === hit.sessionId);
+                        return matchSess?.gdoc_url ? (
+                          <a
+                            href={matchSess.gdoc_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={(e) => e.stopPropagation()}
+                            className="inline-flex items-center gap-0.5 text-[9px] font-semibold px-1.5 py-0.5 rounded bg-cyan-500/15 hover:bg-cyan-500/28 border border-cyan-500/35 text-cyan-200"
+                            title="Open exact note location in Google Docs (new window)"
+                          >
+                            <span>GDoc</span>
+                            <ExternalLink className="h-2.5 w-2.5" />
+                          </a>
+                        ) : null;
+                      })()}
+                      <span
+                        className={`text-[9px] uppercase font-bold px-1.5 py-0.5 rounded shrink-0 ${
+                          hit.matchType === 'exact'
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : hit.matchType === 'both'
+                            ? 'bg-cyan-500/15 text-cyan-300'
+                            : 'bg-indigo-500/15 text-indigo-300'
+                        }`}
+                      >
+                        {hit.matchType === 'ai_concept' ? '✨ AI' : hit.matchType}
+                      </span>
+                    </div>
                   </div>
 
                   <div className="space-y-1">
@@ -2914,6 +3021,18 @@ export default function NotebookWorkspaceTab({
                                         📎{sess.material_count}
                                       </span>
                                     )}
+                                    {sess.gdoc_url && (
+                                      <a
+                                        href={sess.gdoc_url}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        onClick={(e) => e.stopPropagation()}
+                                        className="p-0.5 rounded text-cyan-400/75 hover:text-cyan-200 hover:bg-cyan-500/20 shrink-0"
+                                        title="Open exact note in Google Docs (new window)"
+                                      >
+                                        <ExternalLink className="h-2.5 w-2.5" />
+                                      </a>
+                                    )}
                                   </div>
                                 );
                               })}
@@ -3013,6 +3132,18 @@ export default function NotebookWorkspaceTab({
                                             <span className="text-[9px] font-mono text-cyan-300 shrink-0">
                                               📎{sess.material_count}
                                             </span>
+                                          )}
+                                          {sess.gdoc_url && (
+                                            <a
+                                              href={sess.gdoc_url}
+                                              target="_blank"
+                                              rel="noopener noreferrer"
+                                              onClick={(e) => e.stopPropagation()}
+                                              className="p-0.5 rounded text-cyan-400/75 hover:text-cyan-200 hover:bg-cyan-500/20 shrink-0"
+                                              title="Open exact note in Google Docs (new window)"
+                                            >
+                                              <ExternalLink className="h-2.5 w-2.5" />
+                                            </a>
                                           )}
                                         </div>
                                       );
@@ -3118,6 +3249,18 @@ export default function NotebookWorkspaceTab({
                                               <span className="text-[9px] font-mono text-cyan-300 shrink-0">
                                                 📎{sess.material_count}
                                               </span>
+                                            )}
+                                            {sess.gdoc_url && (
+                                              <a
+                                                href={sess.gdoc_url}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                onClick={(e) => e.stopPropagation()}
+                                                className="p-0.5 rounded text-cyan-400/70 hover:text-cyan-200 hover:bg-cyan-500/20 shrink-0"
+                                                title="Open exact note location in Google Docs (new window)"
+                                              >
+                                                <ExternalLink className="h-2.5 w-2.5" />
+                                              </a>
                                             )}
                                           </div>
                                           {sessTags.length > 0 && (

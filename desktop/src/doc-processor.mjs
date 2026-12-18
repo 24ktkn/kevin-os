@@ -250,6 +250,46 @@ export async function ingestLocalStudyFile(filePath, options = {}) {
     }
   }
 
+  // Always mirror original PDF / PPTX / DOCX files to Kevin's Google Drive so they are viewable on both PC & iPhone!
+  let gdriveFileId = '';
+  if (['.pdf', '.pptx', '.docx'].includes(ext)) {
+    try {
+      const signRes = await fetch(
+        `${KEVIN_OS_URL}/api/school/materials/upload?action=signed_url&sessionId=${encodeURIComponent(
+          options.sessionId || 'general'
+        )}&fileName=${encodeURIComponent(cleanFileName)}`
+      );
+      const signJson = await signRes.json();
+      if (signJson?.success && signJson.signedUrl && signJson.storagePath) {
+        const rawBytes = fs.readFileSync(filePath);
+        const putRes = await fetch(signJson.signedUrl, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: rawBytes,
+        });
+        if (putRes.ok) {
+          const mirRes = await fetch(`${KEVIN_OS_URL}/api/school/materials/upload`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              mirrorOnly: true,
+              storagePath: signJson.storagePath,
+              publicUrl: signJson.publicUrl || '',
+              fileName: cleanFileName,
+              sessionId: options.sessionId || null,
+              blockId: options.blockId || null,
+              category,
+            }),
+          });
+          const mirJson = await mirRes.json();
+          if (mirJson?.gdriveLink) gdriveFileId = mirJson.gdriveLink;
+        }
+      }
+    } catch {
+      // non-fatal Drive mirror warning
+    }
+  }
+
   const res = await fetch(`${KEVIN_OS_URL}/api/school/materials`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -263,6 +303,7 @@ export async function ingestLocalStudyFile(filePath, options = {}) {
       category,
       sha256_hash: sha256,
       local_path: filePath,
+      gdrive_file_id: gdriveFileId || undefined,
       extracted_text: extractedText.slice(0, 120_000),
       raw_srt: rawSrt || undefined,
       panopto_url: options.panoptoUrl || undefined,

@@ -27,37 +27,198 @@ export interface SemesterWeekTabInfo {
   tabId: string;
   title: string;
   weekRange: string;
+  documentId?: string;
+  docUrl?: string;
 }
 
 export interface SemesterReviewTabInfo {
   tabId: string;
   title: string;
+  documentId?: string;
+  docUrl?: string;
 }
 
 export interface SemesterDedicatedTabInfo {
   key: DedicatedTabKey;
   tabId: string;
   title: string;
+  documentId?: string;
+  docUrl?: string;
 }
 
 export interface SemesterBlockTabInfo {
   blockName: string;
   shortCode: string;
   tabId: string;
+  documentId?: string;
+  docUrl?: string;
+  extraDocumentIds?: string[];
   reviewTab?: SemesterReviewTabInfo;
   weeks: Record<string, SemesterWeekTabInfo>; // keyed by String(weekNumber)
 }
 
 export interface SemesterMasterDocConfig {
   semesterKey: 'winter-2027' | 'fall-2026';
+  mode?: 'per_block' | 'single';
   documentId: string;
   title: string;
   docUrl: string;
   driveFolderId: string;
+  dedicatedDocumentId?: string;
+  dedicatedDocUrl?: string;
   dedicatedTabs?: Partial<Record<DedicatedTabKey, SemesterDedicatedTabInfo>>;
   blocks: Record<string, SemesterBlockTabInfo>; // keyed by block shortCode e.g. 'Cardio'
   lastSyncedAt?: string | null;
   totalRedHighlights?: number;
+}
+
+export interface SemesterDocEntry {
+  documentId: string;
+  label: string;
+  blockShortCode?: string;
+  isDedicated?: boolean;
+}
+
+/**
+ * Returns every unique Google Doc ID belonging to a semester (supports both per-block docs
+ * with optional Part 1/Part 2 split docs AND legacy single-doc configs).
+ */
+export function getAllDocumentIdsForSemester(
+  docCfg: SemesterMasterDocConfig | null | undefined
+): SemesterDocEntry[] {
+  if (!docCfg) return [];
+  const seen = new Set<string>();
+  const out: SemesterDocEntry[] = [];
+  const add = (id: string | undefined, label: string, extra?: { blockShortCode?: string; isDedicated?: boolean }) => {
+    const clean = String(id || '').trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    out.push({ documentId: clean, label, ...extra });
+  };
+
+  if (docCfg.dedicatedDocumentId) {
+    add(docCfg.dedicatedDocumentId, "Reference & Longitudinal (Nicole's Notes, Clinical Skills, Anatomy, ISGL)", {
+      isDedicated: true,
+    });
+  }
+  for (const dt of Object.values(docCfg.dedicatedTabs || {})) {
+    if (dt?.documentId) {
+      add(dt.documentId, dt.title, { isDedicated: true });
+    }
+  }
+  for (const blk of Object.values(docCfg.blocks || {})) {
+    if (blk.documentId) {
+      add(blk.documentId, blk.blockName, { blockShortCode: blk.shortCode });
+    }
+    for (const eid of blk.extraDocumentIds || []) {
+      add(eid, blk.blockName, { blockShortCode: blk.shortCode });
+    }
+    if (blk.reviewTab?.documentId) {
+      add(blk.reviewTab.documentId, blk.blockName, { blockShortCode: blk.shortCode });
+    }
+    for (const wk of Object.values(blk.weeks || {})) {
+      if (wk?.documentId) {
+        add(wk.documentId, blk.blockName, { blockShortCode: blk.shortCode });
+      }
+    }
+  }
+  if (out.length === 0 && docCfg.documentId) {
+    add(docCfg.documentId, docCfg.title || docCfg.semesterKey);
+  }
+  return out;
+}
+
+/**
+ * Resolves the exact Google Doc ID + Tab ID + clickable URL for any Schulich session
+ * (works seamlessly across per-block docs, 2-part overflow docs, dedicated Reference doc, and single-doc configs).
+ */
+export function resolveTargetDocAndTab(
+  docCfg: SemesterMasterDocConfig,
+  blockShortCode: string,
+  weekNumber: number,
+  sessionMeta?: { elentra_uid?: string | null; category?: string | null; title?: string | null }
+): { documentId: string; tabId: string; tabTitle: string; tabUrl: string } | null {
+  const uid = String(sessionMeta?.elentra_uid || '').toLowerCase();
+  const cat = String(sessionMeta?.category || '').toLowerCase();
+  const titleLow = String(sessionMeta?.title || '').toLowerCase();
+
+  // 1. Dedicated Reference & Longitudinal tabs (Nicole's Notes, Clinical Skills, Anatomy, ISGL)
+  if (docCfg.dedicatedTabs) {
+    const dedicatedFallbackDoc = docCfg.dedicatedDocumentId || docCfg.documentId;
+    if ((uid.includes('dedicated:') && uid.includes('nicoles_notes')) || /nicole'?s\s*notes/i.test(titleLow)) {
+      const dt = docCfg.dedicatedTabs.nicoles_notes;
+      if (dt?.tabId) {
+        const dId = dt.documentId || dedicatedFallbackDoc;
+        return { documentId: dId, tabId: dt.tabId, tabTitle: dt.title, tabUrl: buildGoogleDocTabUrl(dId, dt.tabId) };
+      }
+    }
+    if ((uid.includes('dedicated:') && uid.includes('clinical_skills')) || cat === 'clinical_skills') {
+      const dt = docCfg.dedicatedTabs.clinical_skills;
+      if (dt?.tabId) {
+        const dId = dt.documentId || dedicatedFallbackDoc;
+        return { documentId: dId, tabId: dt.tabId, tabTitle: dt.title, tabUrl: buildGoogleDocTabUrl(dId, dt.tabId) };
+      }
+    }
+    if ((uid.includes('dedicated:') && uid.includes('anatomy')) || cat === 'anatomy') {
+      const dt = docCfg.dedicatedTabs.anatomy;
+      if (dt?.tabId) {
+        const dId = dt.documentId || dedicatedFallbackDoc;
+        return { documentId: dId, tabId: dt.tabId, tabTitle: dt.title, tabUrl: buildGoogleDocTabUrl(dId, dt.tabId) };
+      }
+    }
+    if ((uid.includes('dedicated:') && uid.includes('isgl')) || cat === 'isgl') {
+      const dt = docCfg.dedicatedTabs.isgl;
+      if (dt?.tabId) {
+        const dId = dt.documentId || dedicatedFallbackDoc;
+        return { documentId: dId, tabId: dt.tabId, tabTitle: dt.title, tabUrl: buildGoogleDocTabUrl(dId, dt.tabId) };
+      }
+    }
+  }
+
+  const blk =
+    docCfg.blocks?.[blockShortCode] ||
+    Object.values(docCfg.blocks || {}).find(
+      (b) => b.shortCode.toLowerCase() === String(blockShortCode || '').toLowerCase()
+    );
+  if (!blk) return null;
+  const blockFallbackDoc = blk.documentId || docCfg.documentId;
+
+  // 2. Block PT / Exam Review tab
+  const isPtReviewItem =
+    uid.startsWith('ptreview:') ||
+    weekNumber === 0 ||
+    (cat === 'practice' &&
+      /^(?:pt\s*\d+\s*review|final\s*exam\s*review|weekly\s*quizzes|practice\s*questions)$/i.test(titleLow.trim()));
+  if (isPtReviewItem && blk.reviewTab?.tabId) {
+    const dId = blk.reviewTab.documentId || blockFallbackDoc;
+    return {
+      documentId: dId,
+      tabId: blk.reviewTab.tabId,
+      tabTitle: `${blk.blockName} → ${blk.reviewTab.title}`,
+      tabUrl: buildGoogleDocTabUrl(dId, blk.reviewTab.tabId),
+    };
+  }
+
+  // 3. Block Week tab
+  const wk = blk.weeks?.[String(weekNumber)] || Object.values(blk.weeks || {})[0];
+  if (wk?.tabId) {
+    const dId = wk.documentId || blockFallbackDoc;
+    return {
+      documentId: dId,
+      tabId: wk.tabId,
+      tabTitle: `${blk.blockName} → ${wk.title}`,
+      tabUrl: buildGoogleDocTabUrl(dId, wk.tabId),
+    };
+  }
+  if (blk.tabId) {
+    return {
+      documentId: blockFallbackDoc,
+      tabId: blk.tabId,
+      tabTitle: blk.blockName,
+      tabUrl: buildGoogleDocTabUrl(blockFallbackDoc, blk.tabId),
+    };
+  }
+  return null;
 }
 
 export interface SemesterGdocStore {
@@ -364,6 +525,31 @@ export async function uploadBufferToSchulichDrive(params: {
     params.folderSegments
   );
 
+  // Deduplicate cleanly if a file with the exact same name already exists in this Drive folder
+  const escapedName = params.fileName.replace(/'/g, "\\'");
+  const existingList = await params.drive.files.list({
+    q: `name = '${escapedName}' and '${folderId}' in parents and trashed = false`,
+    fields: 'files(id, webViewLink)',
+    pageSize: 3,
+  });
+  const existing = existingList.data.files?.[0];
+  if (existing?.id) {
+    const updated = await params.drive.files.update({
+      fileId: existing.id,
+      media: {
+        mimeType: params.mimeType || 'application/octet-stream',
+        body: Readable.from(params.buffer),
+      },
+      fields: 'id, webViewLink',
+    });
+    const fileId = updated.data.id || existing.id;
+    const webViewLink =
+      updated.data.webViewLink ||
+      existing.webViewLink ||
+      `https://drive.google.com/file/d/${fileId}/view`;
+    return { fileId, webViewLink };
+  }
+
   const created = await params.drive.files.create({
     requestBody: {
       name: params.fileName,
@@ -384,8 +570,45 @@ export async function uploadBufferToSchulichDrive(params: {
 }
 
 /**
- * Creates (or links & builds tabs on) the Cumulative Semester Master Google Doc
- * with Level 0 Block Tabs -> Level 1 Week Subtabs.
+ * Helper to find an existing Google Doc by exact name inside a folder, or create it cleanly.
+ */
+async function ensureGoogleDocInFolder(params: {
+  drive: drive_v3.Drive;
+  folderId: string;
+  title: string;
+  existingDocumentId?: string;
+}): Promise<string> {
+  if (params.existingDocumentId?.trim()) {
+    return params.existingDocumentId.trim();
+  }
+  const escaped = params.title.replace(/'/g, "\\'");
+  const listRes = await params.drive.files.list({
+    q: `name = '${escaped}' and '${params.folderId}' in parents and mimeType = 'application/vnd.google-apps.document' and trashed = false`,
+    fields: 'files(id, name)',
+    pageSize: 3,
+  });
+  if (listRes.data.files?.[0]?.id) {
+    return listRes.data.files[0].id;
+  }
+  const created = await params.drive.files.create({
+    requestBody: {
+      name: params.title,
+      mimeType: 'application/vnd.google-apps.document',
+      parents: [params.folderId],
+    },
+    fields: 'id',
+  });
+  if (!created.data.id) {
+    throw new Error(`Google Drive did not return a document ID for "${params.title}".`);
+  }
+  return created.data.id;
+}
+
+/**
+ * Creates (or upgrades idempotently) Individual Per-Block Master Google Docs for a semester:
+ * - 1 Reference & Longitudinal Doc (Nicole's Notes, Clinical Skills, Anatomy, ISGL)
+ * - 1 Dedicated Google Doc per Block (each with flat PT/Exam Review + Week 1..N tabs!)
+ * Every block gets its own full 1,024,000-char Google Docs budget so 100% verbatim notes fit effortlessly!
  */
 export async function initializeSemesterMasterDoc(params: {
   docs: docs_v1.Docs;
@@ -393,75 +616,82 @@ export async function initializeSemesterMasterDoc(params: {
   semesterKey: 'winter-2027' | 'fall-2026';
   existingDocumentId?: string;
   driveFolderId?: string;
+  seedStarterPlaceholders?: boolean;
 }): Promise<SemesterMasterDocConfig> {
-  const { docs, drive, semesterKey } = params;
+  const { docs, drive, semesterKey, seedStarterPlaceholders = true } = params;
   const folderId = params.driveFolderId || DEFAULT_SCHULICH_GDRIVE_FOLDER_ID;
-  const docTitle =
-    semesterKey === 'winter-2027'
-      ? 'Winter 2027 — Principles of Medicine (Master Notes)'
-      : 'Fall 2026 — Foundations of Medicine (Master Notes)';
+  const semPrefix = semesterKey === 'winter-2027' ? 'Winter 2027' : 'Fall 2026';
+  const courseName =
+    semesterKey === 'winter-2027' ? 'Principles of Medicine' : 'Foundations of Medicine';
+  const docTitle = `${semPrefix} — ${courseName} (By Block)`;
 
-  let documentId = (params.existingDocumentId || '').trim();
-  if (!documentId) {
-    const targetFolder = await ensureDriveFolderPath(drive, folderId, [
-      'First Year',
-      semesterKey === 'winter-2027' ? 'Principles of Medicine' : 'Foundations of Medicine',
-    ]);
-    const fileRes = await drive.files.create({
-      requestBody: {
-        name: docTitle,
-        mimeType: 'application/vnd.google-apps.document',
-        parents: [targetFolder],
-      },
-      fields: 'id',
-    });
-    if (!fileRes.data.id) {
-      throw new Error('Google Drive did not return a document ID.');
-    }
-    documentId = fileRes.data.id;
-  }
+  const existingStore = await loadSemesterGdocStore();
+  const prevCfg = existingStore.bySemester[semesterKey];
 
-  // Fetch current tabs
+  const notesFolderId = await ensureDriveFolderPath(drive, folderId, [
+    'First Year',
+    courseName,
+    'Master Notes (By Block)',
+  ]);
+
+  // 1. Ensure Dedicated Reference & Longitudinal Google Doc (Nicole's Notes, Clinical Skills, Anatomy, ISGL)
+  const dedicatedDocTitle = `${semPrefix} — Reference & Longitudinal (Nicole's Notes, Clinical Skills, Anatomy, ISGL)`;
+  const dedicatedDocumentId = await ensureGoogleDocInFolder({
+    drive,
+    folderId: notesFolderId,
+    title: dedicatedDocTitle,
+    existingDocumentId: prevCfg?.mode === 'per_block' ? prevCfg.dedicatedDocumentId : undefined,
+  });
+
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const docRes = await (docs.documents.get as any)({
-    documentId,
+  const dedDocRes = await (docs.documents.get as any)({
+    documentId: dedicatedDocumentId,
     includeTabsContent: true,
   });
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const existingTabs: any[] = docRes?.data?.tabs || [];
-
-  const blueprint = getSemesterTabBlueprint(semesterKey);
-  const blockMap: Record<string, SemesterBlockTabInfo> = {};
+  const dedTabs: any[] = dedDocRes?.data?.tabs || [];
   const dedicatedTabsMap: Partial<Record<DedicatedTabKey, SemesterDedicatedTabInfo>> = {};
 
-  // 1. Ensure Kevin's 4 Dedicated Top-Level Tabs exist at the top (Nicole's Notes, Clinical Skills, Anatomy, ISGL)!
   for (let di = 0; di < DEDICATED_WORKSPACE_TABS.length; di += 1) {
     const def = DEDICATED_WORKSPACE_TABS[di];
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    let found = existingTabs.find(
+    let found = dedTabs.find(
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (t: any) => String(t?.tabProperties?.title || '').trim().toLowerCase() === def.title.toLowerCase()
     );
-    if (!found) {
+    if (!found && di === 0 && dedTabs.length > 0 && dedTabs[0]?.tabProperties?.title === 'Tab 1') {
+      const firstId = String(dedTabs[0].tabProperties.tabId);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await (docs.documents.batchUpdate as any)({
+        documentId: dedicatedDocumentId,
+        requestBody: {
+          requests: [
+            {
+              updateDocumentTabProperties: {
+                tabProperties: { tabId: firstId, title: def.title, iconEmoji: def.icon },
+                fields: 'title,iconEmoji',
+              },
+            },
+          ],
+        },
+      });
+      found = { tabProperties: { tabId: firstId, title: def.title } };
+    } else if (!found) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const createRes = await (docs.documents.batchUpdate as any)({
-        documentId,
+        documentId: dedicatedDocumentId,
         requestBody: {
           requests: [
             {
               addDocumentTab: {
-                tabProperties: {
-                  title: def.title,
-                  iconEmoji: def.icon,
-                  index: di,
-                },
+                tabProperties: { title: def.title, iconEmoji: def.icon, index: di },
               },
             },
           ],
         },
       });
       const added = createRes?.data?.replies?.[0]?.addDocumentTab?.tabProperties;
-      found = { tabProperties: added, childTabs: [] };
+      found = { tabProperties: added };
     }
     const tid = String(found?.tabProperties?.tabId || '');
     if (tid) {
@@ -469,88 +699,63 @@ export async function initializeSemesterMasterDoc(params: {
         key: def.key,
         tabId: tid,
         title: def.title,
+        documentId: dedicatedDocumentId,
+        docUrl: buildGoogleDocTabUrl(dedicatedDocumentId, tid),
       };
-      // Seed clean starter heading if the dedicated tab is currently empty
-      try {
-        const endIdx = await getTabEndIndex(docs, documentId, tid);
-        if (endIdx <= 2) {
-          const starterHeading = formatOneNoteHeadingTitle(def.title, def.defaultCategory, false);
-          await appendFormattedMarkdownToTab({
-            docs,
-            documentId,
-            tabId: tid,
-            sessionTitle: def.title,
-            weekTitle: def.title,
-            startH1OnNewPage: false,
-            refreshJumpIndex: true,
-            markdown: [
-              `# ${starterHeading}`,
-              `*${def.subtitle} · Upload PDFs/Word docs in Kevin-OS to view side-by-side, link Drive files, import DOCX/PDF text, or click "Insert Slide" to embed high-yield pages here!*`,
-              '',
-            ].join('\n'),
-          });
+      if (seedStarterPlaceholders) {
+        try {
+          const endIdx = await getTabEndIndex(docs, dedicatedDocumentId, tid);
+          if (endIdx <= 2) {
+            const starterHeading = formatOneNoteHeadingTitle(def.title, def.defaultCategory, false);
+            await appendFormattedMarkdownToTab({
+              docs,
+              documentId: dedicatedDocumentId,
+              tabId: tid,
+              sessionTitle: def.title,
+              weekTitle: def.title,
+              startH1OnNewPage: false,
+              refreshJumpIndex: true,
+              markdown: [
+                `# ${starterHeading}`,
+                `*${def.subtitle} · Edit right here in Google Docs or in Kevin-OS — edits & RED highlights sync both ways!*`,
+                '',
+              ].join('\n'),
+            });
+          }
+        } catch {
+          // non-fatal starter seed
         }
-      } catch {
-        // non-fatal starter seed
       }
     }
   }
 
-  // 2. Match or create each Block tab, its PT / Exam Review subtab (index 0), and its Week subtabs!
-  for (let bi = 0; bi < blueprint.length; bi += 1) {
-    const bp = blueprint[bi];
+  // 2. Create / Reuse 1 Individual Google Doc per Block (with flat PT/Exam Review + Week 1..N tabs!)
+  const blueprint = getSemesterTabBlueprint(semesterKey);
+  const blockMap: Record<string, SemesterBlockTabInfo> = {};
+
+  for (const bp of blueprint) {
+    const prevBlk = prevCfg?.mode === 'per_block' ? prevCfg.blocks?.[bp.shortCode] : undefined;
+    const blkDocTitle = `${semPrefix} — ${bp.blockName} (Notes)`;
+    const blkDocId = await ensureGoogleDocInFolder({
+      drive,
+      folderId: notesFolderId,
+      title: blkDocTitle,
+      existingDocumentId: prevBlk?.documentId,
+    });
+
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    let blockTab = existingTabs.find(
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (t: any) => String(t?.tabProperties?.title || '').toLowerCase() === bp.blockName.toLowerCase()
-    );
-
-    if (!blockTab && bi === 0 && existingTabs.length > 0 && existingTabs[0]?.tabProperties?.title === 'Tab 1') {
-      // Rename Google Docs' default initial "Tab 1" to our first Block (e.g. Cardiology)
-      const firstId = existingTabs[0].tabProperties.tabId;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      await (docs.documents.batchUpdate as any)({
-        documentId,
-        requestBody: {
-          requests: [
-            {
-              updateDocumentTabProperties: {
-                tabProperties: { tabId: firstId, title: bp.blockName },
-                fields: 'title',
-              },
-            },
-          ],
-        },
-      });
-      blockTab = { tabProperties: { tabId: firstId, title: bp.blockName }, childTabs: existingTabs[0].childTabs || [] };
-    } else if (!blockTab) {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const createRes = await (docs.documents.batchUpdate as any)({
-        documentId,
-        requestBody: {
-          requests: [
-            {
-              addDocumentTab: {
-                tabProperties: { title: bp.blockName },
-              },
-            },
-          ],
-        },
-      });
-      const added = createRes?.data?.replies?.[0]?.addDocumentTab?.tabProperties;
-      blockTab = { tabProperties: added, childTabs: [] };
-    }
-
-    const blockTabId = String(blockTab?.tabProperties?.tabId || '');
+    const blkDocRes = await (docs.documents.get as any)({
+      documentId: blkDocId,
+      includeTabsContent: true,
+    });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const existingChildren: any[] = blockTab?.childTabs || [];
-    const weeksMap: Record<string, SemesterWeekTabInfo> = {};
+    const blkTabs: any[] = blkDocRes?.data?.tabs || [];
 
-    // Ensure Block's dedicated PT / Exam Review subtab sits right at the top (index 0) of the Block!
+    // Ensure PT / Exam Review tab is Tab 0
     const expectedReviewTitle = getBlockReviewTabTitle(bp.shortCode);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    let reviewChild = existingChildren.find((ct: any) => {
-      const low = String(ct?.tabProperties?.title || '').toLowerCase();
+    let reviewTabObj = blkTabs.find((t: any) => {
+      const low = String(t?.tabProperties?.title || '').toLowerCase();
       return (
         low === expectedReviewTitle.toLowerCase() ||
         /^pt\s*\d/i.test(low) ||
@@ -558,41 +763,55 @@ export async function initializeSemesterMasterDoc(params: {
         low.includes('final exam')
       );
     });
-    let reviewTabInfo: SemesterReviewTabInfo | undefined;
 
-    if (!reviewChild && blockTabId) {
+    if (!reviewTabObj && blkTabs.length > 0 && blkTabs[0]?.tabProperties?.title === 'Tab 1') {
+      const firstId = String(blkTabs[0].tabProperties.tabId);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const revCreate = await (docs.documents.batchUpdate as any)({
-        documentId,
+      await (docs.documents.batchUpdate as any)({
+        documentId: blkDocId,
         requestBody: {
           requests: [
             {
-              addDocumentTab: {
-                tabProperties: {
-                  title: expectedReviewTitle,
-                  parentTabId: blockTabId,
-                  iconEmoji: '🎯',
-                  index: 0,
-                },
+              updateDocumentTabProperties: {
+                tabProperties: { tabId: firstId, title: expectedReviewTitle, iconEmoji: '🎯' },
+                fields: 'title,iconEmoji',
               },
             },
           ],
         },
       });
-      const addedRev = revCreate?.data?.replies?.[0]?.addDocumentTab?.tabProperties;
-      if (addedRev?.tabId) {
-        reviewChild = { tabProperties: addedRev };
-      }
+      reviewTabObj = { tabProperties: { tabId: firstId, title: expectedReviewTitle } };
+    } else if (!reviewTabObj) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const revCreate = await (docs.documents.batchUpdate as any)({
+        documentId: blkDocId,
+        requestBody: {
+          requests: [
+            {
+              addDocumentTab: {
+                tabProperties: { title: expectedReviewTitle, iconEmoji: '🎯', index: 0 },
+              },
+            },
+          ],
+        },
+      });
+      reviewTabObj = { tabProperties: revCreate?.data?.replies?.[0]?.addDocumentTab?.tabProperties };
     }
 
-    if (reviewChild?.tabProperties?.tabId) {
-      const rTid = String(reviewChild.tabProperties.tabId);
-      const rTitle = String(reviewChild.tabProperties.title || expectedReviewTitle);
-      reviewTabInfo = { tabId: rTid, title: rTitle };
+    const rTid = String(reviewTabObj?.tabProperties?.tabId || '');
+    const rTitle = String(reviewTabObj?.tabProperties?.title || expectedReviewTitle);
+    const reviewTabInfo: SemesterReviewTabInfo | undefined = rTid
+      ? {
+          tabId: rTid,
+          title: rTitle,
+          documentId: blkDocId,
+          docUrl: buildGoogleDocTabUrl(blkDocId, rTid),
+        }
+      : undefined;
 
-      // Pre-populate the exact 3 review sections (PT/Exam Review, Weekly Quizzes, Practice Questions — no weekly lecture questions!)
+    if (seedStarterPlaceholders && rTid) {
       try {
-        const revEnd = await getTabEndIndex(docs, documentId, rTid);
+        const revEnd = await getTabEndIndex(docs, blkDocId, rTid);
         if (revEnd <= 2) {
           const sectionTitles = getBlockReviewSectionTitles(bp.shortCode);
           const seedMd = sectionTitles
@@ -607,10 +826,9 @@ export async function initializeSemesterMasterDoc(params: {
               return `# ${h1}\n${desc}\n`;
             })
             .join('\n');
-
           await appendFormattedMarkdownToTab({
             docs,
-            documentId,
+            documentId: blkDocId,
             tabId: rTid,
             sessionTitle: sectionTitles[0],
             weekTitle: rTitle,
@@ -620,43 +838,49 @@ export async function initializeSemesterMasterDoc(params: {
           });
         }
       } catch {
-        // non-fatal PT review seed
+        // non-fatal PT seed
       }
     }
 
-    // Create any missing Week subtabs under this Block tab in a single batch call!
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    // Ensure all Week tabs inside this Block's own Google Doc
+    const weeksMap: Record<string, SemesterWeekTabInfo> = {};
     const missingWeeks: Array<{ weekNumber: number; title: string; weekRange: string }> = [];
     for (const wk of bp.weeks) {
+      // Preserve any existing Part 2 overflow week mapping from prevBlk
+      const prevWk = prevBlk?.weeks?.[String(wk.weekNumber)];
+      if (prevWk?.documentId && prevWk.documentId !== blkDocId && prevWk.tabId) {
+        weeksMap[String(wk.weekNumber)] = prevWk;
+        continue;
+      }
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const foundChild = existingChildren.find((ct: any) =>
-        String(ct?.tabProperties?.title || '')
+      const foundTab = blkTabs.find((t: any) =>
+        String(t?.tabProperties?.title || '')
           .toLowerCase()
           .startsWith(`week ${wk.weekNumber}`)
       );
-      if (foundChild?.tabProperties?.tabId) {
+      if (foundTab?.tabProperties?.tabId) {
+        const wTid = String(foundTab.tabProperties.tabId);
         weeksMap[String(wk.weekNumber)] = {
           weekNumber: wk.weekNumber,
-          tabId: String(foundChild.tabProperties.tabId),
-          title: String(foundChild.tabProperties.title),
+          tabId: wTid,
+          title: String(foundTab.tabProperties.title),
           weekRange: wk.weekRange,
+          documentId: blkDocId,
+          docUrl: buildGoogleDocTabUrl(blkDocId, wTid),
         };
       } else {
         missingWeeks.push(wk);
       }
     }
 
-    if (missingWeeks.length > 0 && blockTabId) {
+    if (missingWeeks.length > 0) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const batchRes = await (docs.documents.batchUpdate as any)({
-        documentId,
+        documentId: blkDocId,
         requestBody: {
           requests: missingWeeks.map((wk) => ({
             addDocumentTab: {
-              tabProperties: {
-                title: wk.title,
-                parentTabId: blockTabId,
-              },
+              tabProperties: { title: wk.title },
             },
           })),
         },
@@ -671,6 +895,8 @@ export async function initializeSemesterMasterDoc(params: {
             tabId: tid,
             title: wk.title,
             weekRange: wk.weekRange,
+            documentId: blkDocId,
+            docUrl: buildGoogleDocTabUrl(blkDocId, tid),
           };
         }
       });
@@ -679,45 +905,25 @@ export async function initializeSemesterMasterDoc(params: {
     blockMap[bp.shortCode] = {
       blockName: bp.blockName,
       shortCode: bp.shortCode,
-      tabId: blockTabId,
+      tabId: rTid || Object.values(weeksMap)[0]?.tabId || 't.0',
+      documentId: blkDocId,
+      docUrl: buildGoogleDocTabUrl(blkDocId),
+      ...(prevBlk?.extraDocumentIds?.length ? { extraDocumentIds: prevBlk.extraDocumentIds } : {}),
       ...(reviewTabInfo ? { reviewTab: reviewTabInfo } : {}),
       weeks: weeksMap,
     };
   }
 
-  // Write a quick legend on the very first Block tab if it's currently empty
-  const firstBlock = Object.values(blockMap)[0];
-  if (firstBlock?.tabId) {
-    try {
-      const legendMd = [
-        `# ${docTitle}`,
-        `Managed directly inside Kevin-OS Split-Screen Workspace & Master Google Doc.`,
-        `- **Status Banners:** 🟢 **[COMPLETE]** (Green header highlight) vs 🔴 **[INCOMPLETE]** (Red header highlight) — synced automatically with Kevin-OS!`,
-        `- **Category Labels:** 💻 Module · 🎓 Lecture · 👥 DSSG · 🔬 ISGL · 🦴 Anatomy · 🩺 Clinical · 📋 Assignment · 📝 Exam / Review · 📖 Reading`,
-        `- **RED TEXT INSIDE NOTES = Actually Discussed in Class / Small Group (Priority #1):** Highlight key takeaways discussed in class in red (or press Ctrl+Shift+R in Kevin-OS). Kevin-OS detects red note spans automatically for high-priority Anki cards, Clerkship Vault boosting, and Study Studio.`,
-      ].join('\n');
-      const endIdx = await getTabEndIndex(docs, documentId, firstBlock.tabId);
-      if (endIdx <= 2) {
-        await appendFormattedMarkdownToTab({
-          docs,
-          documentId,
-          tabId: firstBlock.tabId,
-          markdown: legendMd,
-          startH1OnNewPage: false,
-          refreshJumpIndex: false,
-        });
-      }
-    } catch {
-      // non-fatal legend skip
-    }
-  }
-
+  const firstBlockDocId = Object.values(blockMap)[0]?.documentId || dedicatedDocumentId;
   const config: SemesterMasterDocConfig = {
     semesterKey,
-    documentId,
+    mode: 'per_block',
+    documentId: firstBlockDocId,
     title: docTitle,
-    docUrl: buildGoogleDocTabUrl(documentId),
-    driveFolderId: folderId,
+    docUrl: `https://drive.google.com/drive/folders/${notesFolderId}`,
+    driveFolderId: notesFolderId,
+    dedicatedDocumentId,
+    dedicatedDocUrl: buildGoogleDocTabUrl(dedicatedDocumentId),
     dedicatedTabs: dedicatedTabsMap,
     blocks: blockMap,
     lastSyncedAt: new Date().toISOString(),
@@ -1056,32 +1262,8 @@ function buildFormattedInsertRequests(params: {
     }
   }
 
-  // Group contiguous bullet lines into bullet lists
-  let bStart: number | null = null;
-  let bEnd: number | null = null;
-  const flushBullets = () => {
-    if (bStart !== null && bEnd !== null && bEnd > bStart) {
-      requests.push({
-        createParagraphBullets: {
-          range: { startIndex: bStart, endIndex: bEnd, tabId },
-          bulletPreset: 'BULLET_DISC_CIRCLE_SQUARE',
-        },
-      });
-    }
-    bStart = null;
-    bEnd = null;
-  };
-  for (const lm of lineMetas) {
-    if (lm.isBullet) {
-      if (bStart === null) bStart = lm.start;
-      bEnd = lm.end;
-    } else {
-      flushBullets();
-    }
-  }
-  flushBullets();
-
-  // Apply bold, italic, red foreground color (#DC2626), and hyperlinks
+  // Apply bold, italic, red foreground color (#DC2626), and hyperlinks BEFORE createParagraphBullets
+  // (because createParagraphBullets consumes leading \t characters and shifts following indices!)
   for (const sp of styleSpans) {
     if (sp.end <= sp.start) continue;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1114,6 +1296,35 @@ function buildFormattedInsertRequests(params: {
         },
       });
     }
+  }
+
+  // Group contiguous bullet lines and emit in DESCENDING index order LAST so stripping leading \t never shifts earlier ranges!
+  const bulletRanges: Array<{ startIndex: number; endIndex: number }> = [];
+  let bStart: number | null = null;
+  let bEnd: number | null = null;
+  const flushBullets = () => {
+    if (bStart !== null && bEnd !== null && bEnd > bStart) {
+      bulletRanges.push({ startIndex: bStart, endIndex: bEnd });
+    }
+    bStart = null;
+    bEnd = null;
+  };
+  for (const lm of lineMetas) {
+    if (lm.isBullet) {
+      if (bStart === null) bStart = lm.start;
+      bEnd = lm.end;
+    } else {
+      flushBullets();
+    }
+  }
+  flushBullets();
+  for (let i = bulletRanges.length - 1; i >= 0; i -= 1) {
+    requests.push({
+      createParagraphBullets: {
+        range: { startIndex: bulletRanges[i].startIndex, endIndex: bulletRanges[i].endIndex, tabId },
+        bulletPreset: 'BULLET_DISC_CIRCLE_SQUARE',
+      },
+    });
   }
 
   // Insert inline images in DESCENDING index order so earlier image indices never shift!
@@ -1938,29 +2149,32 @@ function isRedRgbColor(
 }
 
 export interface ParsedGdocSessionSection {
+  documentId: string;
   blockTitle: string;
   weekTitle: string;
   weekNumber: number | null;
   tabId: string;
+  headingId: string;
   tabUrl: string;
   rawHeading: string;
   cleanTitle: string;
   isCompletedFromPrefix: boolean | null;
   symbolPrefix: string;
   fullText: string;
+  richMarkdown: string;
   notebookLmMarkdown: string;
   redHighlights: string[];
 }
 
 /**
- * Reads ALL tabs (Block -> Week subtabs) of Kevin's Master Semester Google Doc,
- * splits every Week subtab into H1 session sections, detects OneNote prefix flips
- * (`**` -> `*`, `++` -> `+`, `==` -> `=`, `^^` -> `^`), and extracts EVERY red-colored
- * or red-highlighted phrase ("Actually Discussed in Class — High Importance")!
+ * Reads ALL tabs of a Google Doc (works for both per-block docs and single master docs),
+ * splits every tab into H1 session sections, preserves <red>...</red>, **bold**, *italic*, [links]
+ * in `richMarkdown`, detects completion flips, and extracts EVERY red-colored / red-highlighted phrase!
  */
 export async function readSemesterDocWithRedHighlights(params: {
   docs: docs_v1.Docs;
   documentId: string;
+  blockLabelOverride?: string;
 }): Promise<{
   sections: ParsedGdocSessionSection[];
   totalTabsRead: number;
@@ -1994,6 +2208,7 @@ export async function readSemesterDocWithRedHighlights(params: {
       isCompletedFromPrefix: boolean | null;
       symbolPrefix: string;
       plainLines: string[];
+      richLines: string[];
       nlmLines: string[];
       redHighlights: string[];
     } | null = null;
@@ -2001,6 +2216,7 @@ export async function readSemesterDocWithRedHighlights(params: {
     const flush = () => {
       if (!current) return;
       const fullText = current.plainLines.join('\n').trim();
+      const richMarkdown = current.richLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
       if (!fullText && !current.rawHeading) return;
       const uniqueRed = Array.from(
         new Set(current.redHighlights.map((r) => r.trim()).filter((r) => r.length >= 3))
@@ -2019,16 +2235,19 @@ export async function readSemesterDocWithRedHighlights(params: {
       nlmHeader.push(...current.nlmLines);
 
       sections.push({
-        blockTitle,
+        documentId: params.documentId,
+        blockTitle: params.blockLabelOverride || blockTitle,
         weekTitle: tabTitle,
         weekNumber,
         tabId,
+        headingId: current.headingId,
         tabUrl: buildGoogleDocTabUrl(params.documentId, tabId, current.headingId || undefined),
         rawHeading: current.rawHeading,
         cleanTitle: current.cleanTitle,
         isCompletedFromPrefix: current.isCompletedFromPrefix,
         symbolPrefix: current.symbolPrefix,
         fullText,
+        richMarkdown: richMarkdown || fullText,
         notebookLmMarkdown: nlmHeader.join('\n').trim(),
         redHighlights: uniqueRed,
       });
@@ -2044,6 +2263,7 @@ export async function readSemesterDocWithRedHighlights(params: {
       const elements = para?.elements || [];
 
       let paraText = '';
+      let richLine = '';
       let paraRedText = '';
       let hasRedRun = false;
 
@@ -2052,16 +2272,34 @@ export async function readSemesterDocWithRedHighlights(params: {
         if (!run?.content) continue;
         const txt = String(run.content);
         paraText += txt;
+        const cleanChunk = txt.replace(/\n/g, '');
+        if (!cleanChunk) continue;
+
         const fgRed = isRedRgbColor(run?.textStyle?.foregroundColor?.color?.rgbColor, 'foreground');
         const bgRed = isRedRgbColor(run?.textStyle?.backgroundColor?.color?.rgbColor, 'background');
-        if ((fgRed || bgRed) && txt.trim()) {
+        const isRed = (fgRed || bgRed) && cleanChunk.trim().length > 0;
+        const isBold = Boolean(run?.textStyle?.bold);
+        const isItalic = Boolean(run?.textStyle?.italic);
+        const linkUrl = String(run?.textStyle?.link?.url || '').trim();
+
+        let piece = cleanChunk;
+        if (linkUrl) piece = `[${piece}](${linkUrl})`;
+        else if (isBold) piece = `**${piece}**`;
+        else if (isItalic) piece = `*${piece}*`;
+
+        if (isRed) {
           hasRedRun = true;
-          paraRedText += txt;
+          paraRedText += cleanChunk;
+          piece = `<red>${piece}</red>`;
         }
+        richLine += piece;
       }
 
       const trimmed = paraText.trim();
-      if (!trimmed) continue;
+      if (!trimmed) {
+        if (current) current.richLines.push('');
+        continue;
+      }
 
       if (namedStyle === 'HEADING_1') {
         inJumpIndex = false;
@@ -2074,6 +2312,7 @@ export async function readSemesterDocWithRedHighlights(params: {
           isCompletedFromPrefix: parsedH.isCompleted,
           symbolPrefix: parsedH.symbol,
           plainLines: [],
+          richLines: [],
           nlmLines: [],
           redHighlights: [],
         };
@@ -2095,6 +2334,7 @@ export async function readSemesterDocWithRedHighlights(params: {
           isCompletedFromPrefix: null,
           symbolPrefix: '',
           plainLines: [],
+          richLines: [],
           nlmLines: [],
           redHighlights: [],
         };
@@ -2110,6 +2350,7 @@ export async function readSemesterDocWithRedHighlights(params: {
           : '';
 
       current.plainLines.push(`${prefix}${trimmed}`);
+      current.richLines.push(`${prefix}${richLine.trim()}`);
       if (hasRedRun) {
         const cleanRed = paraRedText.trim();
         current.redHighlights.push(cleanRed.length >= trimmed.length * 0.65 ? trimmed : cleanRed);

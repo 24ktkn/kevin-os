@@ -256,6 +256,7 @@ export async function POST(req: NextRequest) {
         blockId?: string | null;
         category?: string;
         panoptoUrl?: string;
+        mirrorOnly?: boolean;
       };
       if (!body.storagePath || !body.fileName) {
         return NextResponse.json(
@@ -283,6 +284,54 @@ export async function POST(req: NextRequest) {
       if (!publicUrl) {
         const { data: pub } = sb.storage.from('school-slides').getPublicUrl(body.storagePath);
         publicUrl = pub?.publicUrl || '';
+      }
+
+      if (body.mirrorOnly) {
+        const mirrorExt = getExt(fileName);
+        const mirrorType = inferMaterialType(mirrorExt, category, fileName);
+        let gdriveLink = '';
+        try {
+          const { drive, connected } = await getGoogleDocsAndDriveClients();
+          if (connected && drive) {
+            let termFolder = 'Principles of Medicine';
+            let effectiveCat = category;
+            if (sessionId) {
+              const { data: sessRow } = await sb
+                .from('school_sessions')
+                .select('session_date, title, category')
+                .eq('id', sessionId)
+                .maybeSingle();
+              if (sessRow) {
+                const p = classifySchulichSession(sessRow.session_date, sessRow.title);
+                termFolder =
+                  p.semesterKey === 'fall-2026' ? 'Foundations of Medicine' : 'Principles of Medicine';
+                if (!effectiveCat || effectiveCat === 'lecture') {
+                  effectiveCat = sessRow.category || effectiveCat;
+                }
+              }
+            }
+            const courseFolder = resolveCourseFolderName(effectiveCat, mirrorType, fileName);
+            const mimeByExt: Record<string, string> = {
+              '.pdf': 'application/pdf',
+              '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+              '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+              '.srt': 'text/plain',
+              '.vtt': 'text/vtt',
+              '.txt': 'text/plain',
+            };
+            const up = await uploadBufferToSchulichDrive({
+              drive,
+              folderSegments: ['First Year', termFolder, courseFolder],
+              fileName,
+              mimeType: mimeByExt[mirrorExt] || 'application/octet-stream',
+              buffer,
+            });
+            gdriveLink = up.webViewLink || up.fileId || '';
+          }
+        } catch (driveErr) {
+          console.warn('[Upload] mirrorOnly Drive upload skipped:', driveErr);
+        }
+        return NextResponse.json({ success: true, gdriveLink, publicUrl });
       }
     }
 
