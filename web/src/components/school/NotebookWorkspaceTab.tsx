@@ -66,6 +66,10 @@ const BLOCK_COLORS: Record<string, string> = {
   GI: '#f59e0b',
   GU: '#10b981',
   Review: '#8b5cf6',
+  B1: '#06b6d4',
+  B2: '#8b5cf6',
+  B3: '#ec4899',
+  B4: '#14b8a6',
   FoM: '#6366f1',
   Heme: '#ec4899',
   'I&I': '#14b8a6',
@@ -632,9 +636,13 @@ export default function NotebookWorkspaceTab({
       GI: 3,
       GU: 4,
       Review: 5,
-      FoM: 10,
-      Heme: 11,
-      'I&I': 12,
+      B1: 10,
+      B2: 11,
+      B3: 12,
+      B4: 13,
+      FoM: 14,
+      Heme: 15,
+      'I&I': 16,
     };
 
     const blkMap = new Map<

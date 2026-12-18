@@ -70,6 +70,10 @@ const BLOCK_PILL_COLORS: Record<string, string> = {
   GI: 'bg-amber-500/15 text-amber-300 border-amber-500/35',
   GU: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35',
   Review: 'bg-purple-500/15 text-purple-300 border-purple-500/35',
+  B1: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/35',
+  B2: 'bg-violet-500/15 text-violet-300 border-violet-500/35',
+  B3: 'bg-pink-500/15 text-pink-300 border-pink-500/35',
+  B4: 'bg-teal-500/15 text-teal-300 border-teal-500/35',
   FoM: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/35',
   Heme: 'bg-red-500/15 text-red-300 border-red-500/35',
   'I&I': 'bg-indigo-500/15 text-indigo-300 border-indigo-500/35',
@@ -838,9 +842,13 @@ export default function NotebooksTab({
       GI: 3,
       GU: 4,
       Review: 5,
-      FoM: 10,
-      Heme: 11,
-      'I&I': 12,
+      B1: 10,
+      B2: 11,
+      B3: 12,
+      B4: 13,
+      FoM: 14,
+      Heme: 15,
+      'I&I': 16,
     };
     for (const s of semesterSessions) {
       const code = s.block_short_code || 'Other';

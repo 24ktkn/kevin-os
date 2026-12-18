@@ -32,41 +32,56 @@ export interface SessionCurriculumPlacement {
  * Kevin's Elentra iCal curriculum & Progress Test milestones.
  */
 export const SCHULICH_2026_2027_BLOCKS: SchulichBlockDefinition[] = [
-  // ── FALL 2026 (Foundations of Medicine) ──
+  // ── FALL 2026 (Foundations of Medicine — 4 Blocks, Weeks 1–15 + PT 1–3 & Final Exam) ──
   {
     semesterKey: 'fall-2026',
     academicYearLabel: 'Fall 2026',
-    name: 'Foundations of Medicine',
-    shortCode: 'FoM',
+    name: 'Block 1',
+    shortCode: 'B1',
     folderSubpath: 'First Year\\Foundations of Medicine',
     startDate: '2026-08-31',
-    endDate: '2026-10-25',
+    endDate: '2026-09-27',
     isActiveDefault: false,
     ankiBaseDeck: 'FoM',
     examDates: [
-      { label: 'Foundations Mid-Block Assessments', date: '2026-10-23' },
+      { label: 'Progress Test #1 (PT 1)', date: '2026-09-25' },
     ],
   },
   {
     semesterKey: 'fall-2026',
     academicYearLabel: 'Fall 2026',
-    name: 'Hematology',
-    shortCode: 'Heme',
-    folderSubpath: 'First Year\\Foundations of Medicine\\Hematology',
+    name: 'Block 2',
+    shortCode: 'B2',
+    folderSubpath: 'First Year\\Foundations of Medicine',
+    startDate: '2026-09-28',
+    endDate: '2026-10-25',
+    isActiveDefault: false,
+    ankiBaseDeck: 'FoM',
+    examDates: [
+      { label: 'Progress Test #2 (PT 2)', date: '2026-10-23' },
+    ],
+  },
+  {
+    semesterKey: 'fall-2026',
+    academicYearLabel: 'Fall 2026',
+    name: 'Block 3',
+    shortCode: 'B3',
+    folderSubpath: 'First Year\\Foundations of Medicine',
     startDate: '2026-10-26',
     endDate: '2026-11-22',
     isActiveDefault: false,
     ankiBaseDeck: 'FoM::Hematology',
     examDates: [
+      { label: 'Progress Test #3 (PT 3)', date: '2026-11-20' },
       { label: 'Clinical Skills 1 TOSCE', date: '2026-11-23' },
     ],
   },
   {
     semesterKey: 'fall-2026',
     academicYearLabel: 'Fall 2026',
-    name: 'Infection & Immunity',
-    shortCode: 'I&I',
-    folderSubpath: 'First Year\\Foundations of Medicine\\Infection & Immunity',
+    name: 'Block 4',
+    shortCode: 'B4',
+    folderSubpath: 'First Year\\Foundations of Medicine',
     startDate: '2026-11-23',
     endDate: '2026-12-31',
     isActiveDefault: false,
@@ -457,10 +472,15 @@ export function getBlockReviewTabTitle(blockShortCode: string): string {
       return 'PT 4 Review';
     case 'review':
       return 'Final Exam Review';
+    case 'b1':
     case 'fom':
       return 'PT 1 Review';
-    case 'heme':
+    case 'b2':
       return 'PT 2 Review';
+    case 'b3':
+    case 'heme':
+      return 'PT 3 Review';
+    case 'b4':
     case 'i&i':
       return 'Final Exam Review';
     default:

@@ -289,7 +289,7 @@ export function getSemesterTabBlueprint(semesterKey: 'winter-2027' | 'fall-2026'
       if (!skipMondays.has(cursor) && !usedMondays.has(cursor)) {
         // For Review & Discovery, stop cleanly after Discovery Week 1 (2027-05-31)
         if (semesterKey === 'winter-2027' && cursor > '2027-06-05') break;
-        if (semesterKey === 'fall-2026' && cursor > '2026-12-18') break;
+        if (semesterKey === 'fall-2026' && cursor > '2026-12-13') break;
         usedMondays.add(cursor);
         weekCounter += 1;
         const sun = addDaysIso(cursor, 6);
