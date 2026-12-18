@@ -1873,6 +1873,10 @@ export async function readSessionSectionFromTab(params: {
     const trimmedPlain = plainText.trim();
 
     if (namedStyle === 'HEADING_1') {
+      // Never mistake a numbered Page 1 Quick Jump TOC line for a real lecture section heading!
+      if (/^\d+\.\s+/.test(trimmedPlain) || /^Click any session below/i.test(trimmedPlain)) {
+        continue;
+      }
       if (secStart !== -1) {
         secEnd = Number(el.startIndex || secStart);
         break;
@@ -2302,6 +2306,9 @@ export async function readSemesterDocWithRedHighlights(params: {
       }
 
       if (namedStyle === 'HEADING_1') {
+        if (/^\d+\.\s+/.test(trimmed) || /^Click any session below/i.test(trimmed)) {
+          continue;
+        }
         inJumpIndex = false;
         flush();
         const parsedH = parseOneNoteCompletionFromHeading(trimmed);

@@ -111,7 +111,7 @@ function getEmbeddableFileUrl(mat: SchoolMaterial | null): string {
   if (!mat) return '';
   if (mat.gdrive_file_id) {
     if (/^https?:\/\//i.test(mat.gdrive_file_id)) {
-      const m = mat.gdrive_file_id.match(/drive\.google\.com\/file\/d\/([^/]+)/i);
+      const m = mat.gdrive_file_id.match(/\/d\/([a-zA-Z0-9_-]+)/i);
       return m ? `https://drive.google.com/file/d/${m[1]}/preview` : mat.gdrive_file_id;
     }
     return `https://drive.google.com/file/d/${mat.gdrive_file_id}/preview`;

@@ -9,7 +9,7 @@ function extractDriveFileId(raw: string): string {
   const s = String(raw || '').trim();
   if (!s) return '';
   if (!s.startsWith('http')) return s;
-  const m1 = s.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+  const m1 = s.match(/\/d\/([a-zA-Z0-9_-]+)/);
   if (m1) return m1[1];
   const m2 = s.match(/[?&]id=([a-zA-Z0-9_-]+)/);
   if (m2) return m2[1];
