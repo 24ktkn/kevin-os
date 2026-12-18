@@ -1388,7 +1388,12 @@ export default function NotebooksTab({
                   {activeMasterDoc && (
                     <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono">
                       {activeMasterDoc.mode === 'per_block'
-                        ? `${Object.keys(activeMasterDoc.blocks || {}).length + (activeMasterDoc.dedicatedDocumentId ? 1 : 0)} Block Docs`
+                        ? `${
+                            Object.values(activeMasterDoc.blocks || {}).reduce(
+                              (sum, b) => sum + 1 + (Array.isArray(b.extraDocumentIds) ? b.extraDocumentIds.length : 0),
+                              0
+                            ) + (activeMasterDoc.dedicatedDocumentId ? 1 : 0)
+                          } Block Docs`
                         : `${Object.values(activeMasterDoc.blocks || {}).reduce(
                             (acc, b) => acc + 1 + Object.keys(b.weeks || {}).length,
                             0
@@ -1514,22 +1519,38 @@ export default function NotebooksTab({
                   <ExternalLink className="h-2.5 w-2.5" />
                 </a>
               )}
-              {Object.values(activeMasterDoc.blocks || {}).map((blk) =>
-                blk.docUrl ? (
+              {Object.values(activeMasterDoc.blocks || {}).flatMap((blk) => {
+                const extras = Array.isArray(blk.extraDocumentIds) ? blk.extraDocumentIds.filter(Boolean) : [];
+                const pillClass =
+                  BLOCK_PILL_COLORS[blk.shortCode] || 'bg-zinc-900 text-zinc-200 border-zinc-700';
+                const links: Array<{ key: string; label: string; url: string }> = [];
+                if (blk.docUrl) {
+                  links.push({
+                    key: `${blk.shortCode}-p1`,
+                    label: extras.length > 0 ? `${blk.blockName} (Part 1)` : blk.blockName,
+                    url: blk.docUrl,
+                  });
+                }
+                extras.forEach((eid, idx) => {
+                  links.push({
+                    key: `${blk.shortCode}-p${idx + 2}`,
+                    label: `${blk.blockName} (Part ${idx + 2})`,
+                    url: `https://docs.google.com/document/d/${eid}/edit`,
+                  });
+                });
+                return links.map((lnk) => (
                   <a
-                    key={blk.shortCode}
-                    href={blk.docUrl}
+                    key={lnk.key}
+                    href={lnk.url}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border hover:brightness-125 ${
-                      BLOCK_PILL_COLORS[blk.shortCode] || 'bg-zinc-900 text-zinc-200 border-zinc-700'
-                    }`}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border hover:brightness-125 ${pillClass}`}
                   >
-                    <span>{blk.blockName}</span>
+                    <span>{lnk.label}</span>
                     <ExternalLink className="h-2.5 w-2.5" />
                   </a>
-                ) : null
-              )}
+                ));
+              })}
             </div>
           )}
         </div>

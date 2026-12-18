@@ -8,13 +8,13 @@ import {
   GDOCS_OAUTH_SCOPES,
   ParsedGdocSessionSection,
   SemesterMasterDocConfig,
+  ensureBlockDocCapacityForWeek,
   getAllDocumentIdsForSemester,
   getGoogleDocsAndDriveClients,
   initializeSemesterMasterDoc,
   loadSemesterGdocStore,
   readSemesterDocWithRedHighlights,
   readSessionSectionFromTab,
-  refreshWeekJumpIndexInTab,
   resolveTargetDocAndTab,
   saveSemesterGdocStore,
   updateSessionHeadingBannerInTab,
@@ -238,7 +238,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ success: false, error: 'sessionId is required.' }, { status: 400 });
       }
 
-      const { docs, connected, error } = await getGoogleDocsAndDriveClients();
+      const { docs, drive, connected, error } = await getGoogleDocsAndDriveClients();
       if (!connected || !docs) {
         return NextResponse.json(
           { success: false, needsAuth: true, error: error || 'Connect Google Docs & Drive first.' },
@@ -419,11 +419,37 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
         '',
       ].join('\n');
 
+      // Whole-week seamless auto-split guard: if this Block doc would cross 820k chars,
+      // automatically split on a whole-week boundary (never mid-week!) into Part N before writing!
+      let activeDocId = targetTab.documentId;
+      let activeTabId = targetTab.tabId;
+      let splitNotice = '';
+      if (drive) {
+        try {
+          const cap = await ensureBlockDocCapacityForWeek({
+            docs,
+            drive,
+            semesterKey: targetSem,
+            blockShortCode: placement.blockShortCode,
+            targetWeekNumber: session.week_number || placement.semesterWeekNumber,
+            targetDocumentId: targetTab.documentId,
+            targetTabId: targetTab.tabId,
+            targetTabTitle: targetTab.tabTitle,
+            incomingChars: fullSectionMarkdown.length,
+          });
+          activeDocId = cap.documentId;
+          activeTabId = cap.tabId;
+          if (cap.splitNotice) splitNotice = cap.splitNotice;
+        } catch (capErr) {
+          console.warn('[GDoc AutoSplit] Capacity check skipped:', capErr);
+        }
+      }
+
       // Write (or update in-place) cleanly on its own page with styled chapter banner + Week Quick Jump Index!
       const writeRes = await upsertSessionSectionInTab({
         docs,
-        documentId: targetTab.documentId,
-        tabId: targetTab.tabId,
+        documentId: activeDocId,
+        tabId: activeTabId,
         sessionTitle: session.title,
         weekTitle: targetTab.tabTitle,
         fullSectionMarkdown,
@@ -514,15 +540,16 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
         headingTitle,
         modelUsed,
         ankiAudit: ankiAuditSummary,
+        autoSplitNotice: splitNotice || undefined,
         message: `Wrote "${headingTitle}" into Google Doc (${targetTab.tabTitle})${
           ankiAuditSummary?.success ? ' + staged Anki deck audit in Approval Inbox!' : '!'
-        }`,
+        }${splitNotice ? ` ${splitNotice}` : ''}`,
       });
     }
 
     // 3. Sync Per-Block Google Docs BACK into Kevin-OS (Full Text Edits + Red-Highlight Detection + Vault Re-Index + Completion Flips!)
     if (body.action === 'sync_from_gdoc') {
-      const { docs, connected, error } = await getGoogleDocsAndDriveClients();
+      const { docs, drive, connected, error } = await getGoogleDocsAndDriveClients();
       if (!connected || !docs) {
         return NextResponse.json(
           { success: false, needsAuth: true, error: error || 'Connect Google Docs & Drive first.' },
@@ -764,7 +791,7 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
 
     // 4. Export Clean NotebookLM Markdown Bundle with Explicit Red-Highlight Priority Callouts
     if (body.action === 'export_notebooklm') {
-      const { docs, connected, error } = await getGoogleDocsAndDriveClients();
+      const { docs, drive, connected, error } = await getGoogleDocsAndDriveClients();
       if (!connected || !docs) {
         return NextResponse.json(
           { success: false, needsAuth: true, error: error || 'Connect Google Docs & Drive first.' },
@@ -824,7 +851,7 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
 
     // 5. Pass 2 Post-Edit Smart Diff: Reconcile Edited Notes + RED Highlights against Existing Anki Deck!
     if (body.action === 'audit_anki_from_red') {
-      const { docs, connected, error } = await getGoogleDocsAndDriveClients();
+      const { docs, drive, connected, error } = await getGoogleDocsAndDriveClients();
       if (!connected || !docs) {
         return NextResponse.json(
           { success: false, needsAuth: true, error: error || 'Connect Google Docs & Drive first.' },
@@ -1118,6 +1145,7 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
 
       let gdocSynced = false;
       let gdocError = '';
+      let splitNotice = '';
       let tabUrl = targetTab?.tabUrl || nbRes.data?.md_mirror_path || '';
 
       if (clients.connected && clients.docs && docCfg && targetTab && markdown) {
@@ -1132,10 +1160,33 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
             '',
           ].join('\n');
 
+          let activeDocId = targetTab.documentId;
+          let activeTabId = targetTab.tabId;
+          if (clients.drive) {
+            try {
+              const cap = await ensureBlockDocCapacityForWeek({
+                docs: clients.docs,
+                drive: clients.drive,
+                semesterKey: targetSem,
+                blockShortCode: placement.blockShortCode,
+                targetWeekNumber: session.week_number || placement.semesterWeekNumber,
+                targetDocumentId: targetTab.documentId,
+                targetTabId: targetTab.tabId,
+                targetTabTitle: targetTab.tabTitle,
+                incomingChars: fullSectionMarkdown.length,
+              });
+              activeDocId = cap.documentId;
+              activeTabId = cap.tabId;
+              if (cap.splitNotice) splitNotice = cap.splitNotice;
+            } catch (capErr) {
+              console.warn('[GDoc AutoSplit] Capacity check skipped:', capErr);
+            }
+          }
+
           const upRes = await upsertSessionSectionInTab({
             docs: clients.docs,
-            documentId: targetTab.documentId,
-            tabId: targetTab.tabId,
+            documentId: activeDocId,
+            tabId: activeTabId,
             sessionTitle: session.title,
             weekTitle: targetTab.tabTitle,
             fullSectionMarkdown,
@@ -1226,12 +1277,13 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
         success: true,
         gdocSynced,
         gdocError: gdocError || undefined,
+        autoSplitNotice: splitNotice || undefined,
         tabUrl,
         redHighlightCount: uniqueRed.length,
         embeddedImageCount,
         redHighlights: uniqueRed,
         message: gdocSynced
-          ? `Saved & synced directly to Master Google Doc (${uniqueRed.length} red highlight${uniqueRed.length === 1 ? '' : 's'}${embeddedImageCount > 0 ? ` · ${embeddedImageCount} embedded image${embeddedImageCount === 1 ? '' : 's'}` : ''})!`
+          ? `Saved & synced directly to Block Google Doc (${uniqueRed.length} red highlight${uniqueRed.length === 1 ? '' : 's'}${embeddedImageCount > 0 ? ` · ${embeddedImageCount} embedded image${embeddedImageCount === 1 ? '' : 's'}` : ''})!${splitNotice ? ` ${splitNotice}` : ''}`
           : `Saved to Kevin-OS & Clerkship Vault (${uniqueRed.length} red highlights)${gdocError ? ` · Google Doc warning: ${gdocError}` : ''}.`,
       });
     }

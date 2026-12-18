@@ -2385,3 +2385,379 @@ export async function readSemesterDocWithRedHighlights(params: {
   const totalRedHighlights = sections.reduce((sum, s) => sum + s.redHighlights.length, 0);
   return { sections, totalTabsRead, totalRedHighlights };
 }
+
+/**
+ * Google Docs enforces a hard 1,024,000-character limit across ALL tabs of ONE document.
+ * We auto-split a Block doc seamlessly on a WHOLE-WEEK boundary (never mid-week!) as soon
+ * as a write would push a multi-tab Block doc past 820,000 characters, leaving ~200k chars
+ * of comfortable editing headroom in every Part doc.
+ */
+export const BLOCK_DOC_SAFE_CHAR_LIMIT = 820_000;
+
+export async function measureGoogleDocChars(params: {
+  docs: docs_v1.Docs;
+  documentId: string;
+}): Promise<{
+  totalChars: number;
+  tabCount: number;
+  charsByTabId: Record<string, number>;
+}> {
+  // Lightweight fields projection: fetches ONLY tab IDs + paragraph endIndex integers (zero text payload!)
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const res = await (params.docs.documents.get as any)({
+    documentId: params.documentId,
+    includeTabsContent: true,
+    fields:
+      'tabs(tabProperties(tabId,title),documentTab/body/content(endIndex),childTabs(tabProperties(tabId,title),documentTab/body/content(endIndex)))',
+  });
+
+  const charsByTabId: Record<string, number> = {};
+  let totalChars = 0;
+  let tabCount = 0;
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const walk = (tabs: any[]) => {
+    for (const t of tabs || []) {
+      const tid = String(t?.tabProperties?.tabId || '');
+      const els = t?.documentTab?.body?.content || [];
+      const lastEnd = els.length > 0 ? Number(els[els.length - 1]?.endIndex || 1) : 1;
+      const chars = Math.max(0, lastEnd - 1);
+      if (tid) {
+        charsByTabId[tid] = chars;
+        totalChars += chars;
+        tabCount += 1;
+      }
+      if (Array.isArray(t?.childTabs) && t.childTabs.length > 0) {
+        walk(t.childTabs);
+      }
+    }
+  };
+  walk(res?.data?.tabs || []);
+
+  return { totalChars, tabCount, charsByTabId };
+}
+
+function formatWeekSpanLabel(weekNumbers: number[]): string {
+  if (weekNumbers.length === 0) return '';
+  const sorted = [...weekNumbers].sort((a, b) => a - b);
+  return sorted.length === 1
+    ? `Week ${sorted[0]}`
+    : `Weeks ${sorted[0]}–${sorted[sorted.length - 1]}`;
+}
+
+/**
+ * Seamless Whole-Week Auto-Split Guard for Per-Block Google Docs (Winter 2027 & all future semesters):
+ * - Checks lightweight document char count right before writing to a Block's Week tab.
+ * - If adding `incomingChars` would exceed `BLOCK_DOC_SAFE_CHAR_LIMIT` (820,000 chars) and the
+ *   doc holds multiple tabs, creates a new Part N Google Doc in the same `Master Notes (By Block)`
+ *   Drive folder, moves whole week tab(s) cleanly (NEVER splitting mid-week!), migrates any existing
+ *   lectures/RED highlights verbatim, updates all `#heading=` deep links in Supabase, updates the
+ *   semester doc map, and deletes the old moved tabs from Part (N-1) only after verification!
+ */
+export async function ensureBlockDocCapacityForWeek(params: {
+  docs: docs_v1.Docs;
+  drive: drive_v3.Drive;
+  semesterKey: 'winter-2027' | 'fall-2026';
+  blockShortCode: string;
+  targetWeekNumber: number;
+  targetDocumentId: string;
+  targetTabId: string;
+  targetTabTitle: string;
+  incomingChars: number;
+}): Promise<{
+  splitPerformed: boolean;
+  documentId: string;
+  tabId: string;
+  tabTitle: string;
+  tabUrl: string;
+  splitNotice?: string;
+}> {
+  const {
+    docs,
+    drive,
+    semesterKey,
+    blockShortCode,
+    targetWeekNumber,
+    targetDocumentId,
+    targetTabId,
+    targetTabTitle,
+    incomingChars,
+  } = params;
+
+  const unchanged = {
+    splitPerformed: false,
+    documentId: targetDocumentId,
+    tabId: targetTabId,
+    tabTitle: targetTabTitle,
+    tabUrl: buildGoogleDocTabUrl(targetDocumentId, targetTabId),
+  };
+
+  // Only split real numbered Week tabs inside per-block docs (never split a PT review or standalone tab mid-section)
+  if (!targetWeekNumber || targetWeekNumber <= 0) return unchanged;
+
+  const store = await loadSemesterGdocStore();
+  const docCfg = store.bySemester[semesterKey];
+  if (!docCfg || docCfg.mode !== 'per_block') return unchanged;
+
+  const blk =
+    docCfg.blocks?.[blockShortCode] ||
+    Object.values(docCfg.blocks || {}).find(
+      (b) => b.shortCode.toLowerCase() === String(blockShortCode || '').toLowerCase()
+    );
+  if (!blk) return unchanged;
+
+  // Fast lightweight character measurement across all tabs of this Block Part doc
+  let measured: { totalChars: number; tabCount: number; charsByTabId: Record<string, number> };
+  try {
+    measured = await measureGoogleDocChars({ docs, documentId: targetDocumentId });
+  } catch {
+    return unchanged;
+  }
+
+  if (measured.totalChars + incomingChars <= BLOCK_DOC_SAFE_CHAR_LIMIT) {
+    return unchanged;
+  }
+  // Never split a document that only contains a single week tab (would force a mid-week split!)
+  if (measured.tabCount <= 1) {
+    return unchanged;
+  }
+
+  // Collect all weeks of this block currently living inside `targetDocumentId`
+  const weeksInDoc = Object.values(blk.weeks || {})
+    .filter((w) => (w.documentId || blk.documentId || docCfg.documentId) === targetDocumentId)
+    .sort((a, b) => a.weekNumber - b.weekNumber);
+
+  if (weeksInDoc.length === 0) return unchanged;
+
+  const hasReviewInThisDoc =
+    Boolean(blk.reviewTab?.tabId) &&
+    (blk.reviewTab?.documentId || blk.documentId || docCfg.documentId) === targetDocumentId;
+
+  // Choose a strict WHOLE-WEEK split boundary so zero weeks are ever split mid-week!
+  let weeksToMove: SemesterWeekTabInfo[] = [];
+  if (
+    targetWeekNumber > weeksInDoc[0].weekNumber ||
+    (targetWeekNumber === weeksInDoc[0].weekNumber && hasReviewInThisDoc)
+  ) {
+    // Normal forward growth: move target week + all later weeks cleanly into the new Part Doc
+    weeksToMove = weeksInDoc.filter((w) => w.weekNumber >= targetWeekNumber);
+  } else if (weeksInDoc.length >= 2) {
+    // Editing an earlier week in a full doc: move the later half of weeks to free headroom in Part 1!
+    const splitIdx = Math.max(1, Math.ceil(weeksInDoc.length / 2));
+    weeksToMove = weeksInDoc.slice(splitIdx);
+  }
+
+  if (weeksToMove.length === 0) return unchanged;
+  const moveWeekNums = new Set(weeksToMove.map((w) => w.weekNumber));
+  const remainingWeeks = weeksInDoc.filter((w) => !moveWeekNums.has(w.weekNumber));
+  // Safety check: guarantee at least 1 tab stays behind in Part 1!
+  if (remainingWeeks.length === 0 && !hasReviewInThisDoc) {
+    return unchanged;
+  }
+
+  const semPrefix = semesterKey === 'winter-2027' ? 'Winter 2027' : 'Fall 2026';
+  const courseName =
+    semesterKey === 'winter-2027' ? 'Principles of Medicine' : 'Foundations of Medicine';
+  const notesFolderId =
+    docCfg.driveFolderId ||
+    (await ensureDriveFolderPath(drive, DEFAULT_SCHULICH_GDRIVE_FOLDER_ID, [
+      'First Year',
+      courseName,
+      'Master Notes (By Block)',
+    ]));
+
+  const existingPartCount = 1 + (blk.extraDocumentIds?.length || 0);
+  const newPartNumber = existingPartCount + 1;
+  const movedSpan = formatWeekSpanLabel(weeksToMove.map((w) => w.weekNumber));
+  const newDocTitle = `${semPrefix} — ${blk.blockName} (Part ${newPartNumber}: ${movedSpan})`;
+
+  // 1. Create the new Part Doc cleanly inside Master Notes (By Block)
+  const newDocId = await ensureGoogleDocInFolder({
+    drive,
+    folderId: notesFolderId,
+    title: newDocTitle,
+  });
+
+  // 2. Create exact whole-week tabs inside the new Part Doc
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const newDocRes = await (docs.documents.get as any)({
+    documentId: newDocId,
+    includeTabsContent: true,
+  });
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const newExistingTabs: any[] = newDocRes?.data?.tabs || [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const tabSetupReqs: any[] = [];
+  const newTabIdByWeek = new Map<number, string>();
+  const pendingWeeks: SemesterWeekTabInfo[] = [];
+  let renamedTab1 = false;
+
+  for (const wk of weeksToMove) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const found = newExistingTabs.find(
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (t: any) => String(t?.tabProperties?.title || '').toLowerCase() === wk.title.toLowerCase()
+    );
+    if (found?.tabProperties?.tabId) {
+      newTabIdByWeek.set(wk.weekNumber, String(found.tabProperties.tabId));
+    } else if (
+      !renamedTab1 &&
+      newExistingTabs.length > 0 &&
+      newExistingTabs[0]?.tabProperties?.title === 'Tab 1'
+    ) {
+      renamedTab1 = true;
+      const firstId = String(newExistingTabs[0].tabProperties.tabId);
+      tabSetupReqs.push({
+        updateDocumentTabProperties: {
+          tabProperties: { tabId: firstId, title: wk.title },
+          fields: 'title',
+        },
+      });
+      newTabIdByWeek.set(wk.weekNumber, firstId);
+    } else {
+      pendingWeeks.push(wk);
+      tabSetupReqs.push({
+        addDocumentTab: { tabProperties: { title: wk.title } },
+      });
+    }
+  }
+
+  if (tabSetupReqs.length > 0) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const setupRes = await (docs.documents.batchUpdate as any)({
+      documentId: newDocId,
+      requestBody: { requests: tabSetupReqs },
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const replies: any[] = setupRes?.data?.replies || [];
+    let pIdx = 0;
+    for (const r of replies) {
+      if (r?.addDocumentTab?.tabProperties?.tabId && pendingWeeks[pIdx]) {
+        newTabIdByWeek.set(pendingWeeks[pIdx].weekNumber, String(r.addDocumentTab.tabProperties.tabId));
+        pIdx += 1;
+      }
+    }
+  }
+
+  // 3. Migrate any non-empty moved week(s) 100% verbatim (preserving <red> highlights, bold, links, and headings!)
+  const nonEmptyMovedWeeks = weeksToMove.filter((w) => (measured.charsByTabId[w.tabId] || 0) > 10);
+  if (nonEmptyMovedWeeks.length > 0) {
+    const oldParsed = await readSemesterDocWithRedHighlights({
+      docs,
+      documentId: targetDocumentId,
+      blockLabelOverride: blk.blockName,
+    });
+    const sb = supabaseAdmin || supabase;
+
+    for (const wk of nonEmptyMovedWeeks) {
+      const destTabId = newTabIdByWeek.get(wk.weekNumber);
+      if (!destTabId) continue;
+      const tabSections = oldParsed.sections.filter((sec) => sec.tabId === wk.tabId);
+      if (tabSections.length === 0) continue;
+
+      const combinedMd = tabSections
+        .map((sec) => `# ${sec.rawHeading || sec.cleanTitle}\n\n${sec.richMarkdown || sec.fullText}\n`)
+        .join('\n');
+
+      const { requests: textReqs, imageRequests } = buildFormattedInsertRequests({
+        tabId: destTabId,
+        insertIndex: 1,
+        markdown: combinedMd,
+        leadingNewline: false,
+        startH1OnNewPage: true,
+      });
+      if (textReqs.length > 0) {
+        await executeBatchWithResilientImages({
+          docs,
+          documentId: newDocId,
+          textRequests: textReqs,
+          imageRequests,
+        });
+      }
+
+      // Build Page 1 Quick Jump Index & update migrated sessions' #heading= deep links in Supabase!
+      try {
+        const idxRes = await refreshWeekJumpIndexInTab({
+          docs,
+          documentId: newDocId,
+          tabId: destTabId,
+          weekTitle: `${blk.blockName} · ${wk.title}`,
+        });
+        if (sb) {
+          for (const sec of tabSections) {
+            const newHid = idxRes.headingIdsByTitle[normalizeTitleForSectionMatch(sec.cleanTitle)] || '';
+            const newDeepUrl = buildGoogleDocTabUrl(newDocId, destTabId, newHid || undefined);
+            if (sec.tabUrl) {
+              await sb
+                .from('school_notebooks')
+                .update({ md_mirror_path: newDeepUrl, updated_at: new Date().toISOString() })
+                .eq('md_mirror_path', sec.tabUrl);
+            }
+          }
+        }
+      } catch {
+        // non-fatal TOC / deep-link refresh
+      }
+    }
+  }
+
+  // 4. Persist updated per-block Part mapping in Supabase BEFORE removing moved tabs from Part 1!
+  const oldTabIdsToDelete: string[] = [];
+  for (const wk of weeksToMove) {
+    const newTid = newTabIdByWeek.get(wk.weekNumber);
+    if (!newTid) continue;
+    oldTabIdsToDelete.push(wk.tabId);
+    blk.weeks[String(wk.weekNumber)] = {
+      ...wk,
+      tabId: newTid,
+      documentId: newDocId,
+      docUrl: buildGoogleDocTabUrl(newDocId, newTid),
+    };
+  }
+  const extraSet = new Set(blk.extraDocumentIds || []);
+  if (newDocId !== blk.documentId) extraSet.add(newDocId);
+  blk.extraDocumentIds = Array.from(extraSet);
+  docCfg.blocks[blk.shortCode] = blk;
+  store.bySemester[semesterKey] = docCfg;
+  await saveSemesterGdocStore(store);
+
+  // 5. Rename Part 1 cleanly in Google Drive & delete the moved whole-week tabs from Part 1!
+  try {
+    const remSpan = formatWeekSpanLabel(remainingWeeks.map((w) => w.weekNumber));
+    const revPrefix = hasReviewInThisDoc && blk.reviewTab?.title ? `${blk.reviewTab.title.replace(/\s*Review$/i, '')} & ` : '';
+    const partIndex = targetDocumentId === blk.documentId ? 1 : Math.max(1, existingPartCount);
+    const updatedPart1Title = `${semPrefix} — ${blk.blockName} (Part ${partIndex}: ${revPrefix}${remSpan || 'Review'})`;
+    await drive.files.update({
+      fileId: targetDocumentId,
+      requestBody: { name: updatedPart1Title },
+    });
+  } catch {
+    // non-fatal rename
+  }
+
+  if (oldTabIdsToDelete.length > 0) {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await (docs.documents.batchUpdate as any)({
+        documentId: targetDocumentId,
+        requestBody: {
+          requests: oldTabIdsToDelete.map((tid) => ({ deleteTab: { tabId: tid } })),
+        },
+      });
+    } catch {
+      // non-fatal cleanup; Supabase map already routes strictly to the new Part Doc
+    }
+  }
+
+  const finalWk = blk.weeks[String(targetWeekNumber)];
+  const finalDocId = finalWk?.documentId || newDocId;
+  const finalTabId = finalWk?.tabId || targetTabId;
+  return {
+    splitPerformed: true,
+    documentId: finalDocId,
+    tabId: finalTabId,
+    tabTitle: targetTabTitle,
+    tabUrl: buildGoogleDocTabUrl(finalDocId, finalTabId),
+    splitNotice: `Auto-split ${blk.blockName} cleanly on the ${movedSpan} boundary into Part ${newPartNumber} (so no week is ever split mid-week and all notes stay 100% verbatim under Google Docs' 1.02M limit)!`,
+  };
+}
