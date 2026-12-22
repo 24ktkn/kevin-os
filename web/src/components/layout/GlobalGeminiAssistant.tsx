@@ -452,20 +452,27 @@ export default function GlobalGeminiAssistant({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-[95] flex justify-end bg-black/55 backdrop-blur-[2px]">
-      <div className="flex-1" onClick={onClose} />
+    <div className="fixed inset-0 h-[100dvh] z-[95] flex justify-end bg-black/55 backdrop-blur-[2px] overscroll-contain">
+      <div className="hidden sm:block sm:flex-1" onClick={onClose} />
       <aside
-        className={`w-full max-w-md bg-[#0F1018] border-l h-full flex flex-col shadow-2xl transition-colors duration-200 ${
+        className={`w-full sm:max-w-md bg-[#0F1018] sm:border-l h-[100dvh] max-h-[100dvh] flex flex-col shadow-2xl transition-colors duration-200 overflow-hidden ${
           isVault ? 'border-emerald-500/40' : 'border-zinc-800'
         }`}
+        style={{
+          paddingLeft: 'env(safe-area-inset-left, 0px)',
+          paddingRight: 'env(safe-area-inset-right, 0px)',
+        }}
       >
-        {/* Header */}
+        {/* Header (clears iPhone Dynamic Island / Status Bar & stays pinned above keyboard!) */}
         <div
-          className={`px-4 pt-3.5 pb-3 border-b transition-colors duration-200 space-y-2.5 ${
+          className={`shrink-0 px-4 pb-3 border-b transition-colors duration-200 space-y-2.5 ${
             isVault
               ? 'bg-[#091412] border-emerald-500/30'
               : 'bg-[#0B0C12] border-zinc-800'
           }`}
+          style={{
+            paddingTop: 'max(0.875rem, calc(env(safe-area-inset-top, 0px) + 0.5rem))',
+          }}
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -505,24 +512,32 @@ export default function GlobalGeminiAssistant({
               </div>
             </div>
 
-            <div className="flex items-center gap-1 shrink-0">
+            <div className="flex items-center gap-1.5 shrink-0">
               {messages.length > 0 && (
                 <button
                   type="button"
                   onClick={() => setThreads((prev) => ({ ...prev, [mode]: [] }))}
-                  className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                  className="p-2 rounded-xl text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 border border-transparent hover:border-zinc-700 cursor-pointer"
                   title={`Clear ${isVault ? 'School Vault' : 'OS Assistant'} conversation`}
+                  aria-label="Clear conversation"
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
+                  <Trash2 className="h-4 w-4" />
                 </button>
               )}
               <button
                 type="button"
-                onClick={onClose}
-                className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 cursor-pointer"
+                onClick={() => {
+                  if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+                    document.activeElement.blur();
+                  }
+                  onClose();
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-2 sm:px-2 sm:py-1.5 rounded-xl bg-zinc-800/90 hover:bg-zinc-700 active:bg-zinc-600 border border-zinc-600/80 text-white text-xs font-semibold shadow-sm cursor-pointer touch-manipulation"
                 aria-label="Close Gemini Assistant"
+                title="Close Assistant (Esc)"
               >
-                <X className="h-4 w-4" />
+                <X className="h-4 w-4 shrink-0" />
+                <span className="sm:hidden">Close</span>
               </button>
             </div>
           </div>
@@ -905,17 +920,20 @@ export default function GlobalGeminiAssistant({
           </div>
         )}
 
-        {/* Input */}
+        {/* Input (16px font on mobile prevents iOS Safari auto-zoom; respects Home Indicator safe area) */}
         <form
           onSubmit={(e) => {
             e.preventDefault();
             void sendMessage();
           }}
-          className={`p-3 border-t flex items-center gap-2 transition-colors duration-200 ${
+          className={`shrink-0 px-3 pt-3 border-t flex items-center gap-2 transition-colors duration-200 ${
             isVault
               ? 'bg-[#091412] border-emerald-500/30'
               : 'bg-[#0B0C12] border-zinc-800'
           }`}
+          style={{
+            paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom, 0px))',
+          }}
         >
           <input
             ref={fileInputRef}
@@ -959,7 +977,7 @@ export default function GlobalGeminiAssistant({
                 ? '🔒 Ask strictly from your Master Google Doc & Vault...'
                 : '⚡ Ask, paste/snap a photo, or tell me to do something...'
             }
-            className={`flex-1 bg-[#131521] border rounded-xl px-3 py-2 text-xs text-white focus:outline-none transition ${
+            className={`flex-1 min-w-0 bg-[#131521] border rounded-xl px-3 py-2 text-[16px] sm:text-xs text-white focus:outline-none transition ${
               isVault
                 ? 'border-emerald-800/80 focus:border-emerald-400'
                 : 'border-zinc-800 focus:border-cyan-500'
