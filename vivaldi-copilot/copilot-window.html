@@ -37,13 +37,14 @@
 
       <!-- Preset Selector -->
       <section class="preset-row" role="tablist">
-        <button class="preset-btn active" data-preset="elentra">🎓 Elentra Files</button>
-        <button class="preset-btn" data-preset="shopping">🛒 Deals &amp; Coupons</button>
-        <button class="preset-btn" data-preset="download">📁 Collect &amp; File</button>
+        <button class="preset-btn active" data-preset="general">🤖 General</button>
+        <button class="preset-btn" data-preset="elentra">🎓 Elentra</button>
+        <button class="preset-btn" data-preset="shopping">🛒 Deals</button>
+        <button class="preset-btn" data-preset="download">📁 File</button>
       </section>
 
       <!-- Download Auto-Filer Config (Shown for Elentra & Collect/File presets) -->
-      <section id="autoFileCard" class="card compact-card">
+      <section id="autoFileCard" class="card compact-card hidden">
         <div class="row-between">
           <label class="toggle-label">
             <input type="checkbox" id="autoFileEnabled" checked />
@@ -88,20 +89,20 @@
       <!-- Goal Prompt & Launch Bar -->
       <section class="card">
         <div class="row-between">
-          <label for="goalInput" class="section-label">WHAT SHOULD CO-PILOT DO?</label>
+          <label for="goalInput" class="section-label">ASK OR CONTROL THIS TAB (ENTER TO RUN)</label>
           <span id="statusBadge" class="status-badge status-idle">IDLE</span>
         </div>
         <textarea
           id="goalInput"
           class="textarea"
           rows="3"
-          placeholder="e.g. Open the Lecture Slides tab in this Elentra module and download the PDF slides and handout (skip optional readings)."
+          placeholder="Ask anything or tell Co-Pilot what to do on this tab (e.g. 'Click the 2nd YouTube video', 'Scroll Reddit & summarize top comments', 'Find specs on this page')..."
         ></textarea>
 
         <div id="exampleChips" class="chip-row"></div>
 
         <div class="action-row">
-          <button id="startBtn" class="btn btn-primary flex-1">▶ Start Live Co-Pilot</button>
+          <button id="startBtn" class="btn btn-primary flex-1">▶ Send / Act Live</button>
           <button id="researchDealsBtn" class="btn btn-cyan hidden" title="Fast Canadian retailer & coupon game plan before browsing live">
             🔍 Research Deals
           </button>

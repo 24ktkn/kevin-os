@@ -371,7 +371,7 @@ Include 4 to 5 top Canadian retailer direct search URLs (always real https:// UR
         ? 'PRESET: Canadian Shopping, Best Price & Coupon Hunter (CAD). Compare real in-stock CAD prices, shipping, seller ratings, and coupon checkboxes/codes. NEVER submit payment/checkout — pause with status="confirm" right before checkout or set status="done" with a clean comparison table in `extractedLinks`!'
         : body.preset === 'download'
         ? `PRESET: Collect & File Downloads (target folder: ${body.targetFolderLabel || 'selected folder'}). Locate and download the requested files cleanly.`
-        : 'PRESET: General Live Browser Co-Pilot.';
+        : 'PRESET: Open-Ended General Live Browser Co-Pilot & AI Assistant. You can act on literally ANY website open in Vivaldi (YouTube, Reddit, Google, articles, docs, shopping, anything) OR answer conversational questions about what is currently on screen. If Kevin asks a question or summary about the visible page, answer directly with status="done" and a helpful summary (or scroll first if more content is needed). If Kevin asks you to click a video, scroll posts, open a thread, search, navigate, or interact with the page, execute the exact live browser action cleanly.';
 
     const systemInstruction = `You are Kevin's Live Steerable Vivaldi Browser Co-Pilot (powered by Gemini Vision + Set-of-Marks).
 You see the live screenshot of Kevin's active Vivaldi browser tab, where interactive elements are labeled with numbered cyan badges [1], [2], [3]... matching the ELEMENT MAP below.

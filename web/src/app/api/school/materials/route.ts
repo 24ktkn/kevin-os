@@ -580,6 +580,78 @@ export async function POST(req: NextRequest) {
   }
 }
 
+export async function PATCH(req: NextRequest) {
+  try {
+    const sb = supabaseAdmin || supabase;
+    if (!sb) {
+      return NextResponse.json({ success: false, error: 'Supabase not configured' }, { status: 500 });
+    }
+
+    const body = (await req.json().catch(() => ({}))) as {
+      id?: string;
+      targetSessionId?: string;
+    };
+
+    const id = String(body.id || '').trim();
+    const targetSessionId = String(body.targetSessionId || '').trim();
+    if (!id || !targetSessionId) {
+      return NextResponse.json(
+        { success: false, error: 'Both material id and targetSessionId are required.' },
+        { status: 400 }
+      );
+    }
+
+    const { data: targetSession, error: sessErr } = await sb
+      .from('school_sessions')
+      .select('id, block_id, title, week_number')
+      .eq('id', targetSessionId)
+      .maybeSingle();
+
+    if (sessErr || !targetSession) {
+      return NextResponse.json(
+        { success: false, error: sessErr?.message || 'Target lecture/module session not found.' },
+        { status: 404 }
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const { data: updated, error: updErr } = await sb
+      .from('school_materials')
+      .update({
+        session_id: targetSession.id,
+        block_id: targetSession.block_id || null,
+        updated_at: nowIso,
+      })
+      .eq('id', id)
+      .select('id, session_id, block_id, file_name')
+      .single();
+
+    if (updErr) {
+      return NextResponse.json({ success: false, error: updErr.message }, { status: 500 });
+    }
+
+    // Keep Clerkship Vault chunks & Study Studio in sync with the new lecture assignment
+    await sb
+      .from('school_knowledge_chunks')
+      .update({
+        session_id: targetSession.id,
+        block_id: targetSession.block_id || null,
+      })
+      .eq('source_id', id);
+
+    return NextResponse.json({
+      success: true,
+      material: updated,
+      targetSession,
+    });
+  } catch (err: unknown) {
+    return NextResponse.json(
+      { success: false, error: err instanceof Error ? err.message : 'Failed to reassign material' },
+      { status: 500 }
+    );
+  }
+}
+
 export async function DELETE(req: NextRequest) {
   try {
     const sb = supabaseAdmin || supabase;

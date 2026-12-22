@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
+  ArrowLeftRight,
   BookOpen,
   Brain,
   CheckCircle2,
@@ -42,6 +43,7 @@ import {
   getSessionCategoryMeta,
 } from '@/lib/schulich-curriculum';
 import type { SemesterMasterDocConfig } from '@/lib/google-docs-school';
+import ReassignMaterialModal from './ReassignMaterialModal';
 
 interface NotebooksTabProps {
   initialSearch?: string;
@@ -217,6 +219,7 @@ export default function NotebooksTab({
 
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [reassignMaterial, setReassignMaterial] = useState<SchoolMaterial | null>(null);
 
   const loadGdocStatus = useCallback(async () => {
     try {
@@ -2294,6 +2297,15 @@ export default function NotebooksTab({
                               </button>
                             )}
                             <button
+                              type="button"
+                              onClick={() => setReassignMaterial(mat)}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold bg-amber-500/15 text-amber-200 border border-amber-500/35 hover:bg-amber-500/25 transition cursor-pointer"
+                              title="Move/reassign this file to a different lecture or module card"
+                            >
+                              <ArrowLeftRight className="h-3 w-3" />
+                              <span>Move</span>
+                            </button>
+                            <button
                               onClick={() => void handleDeleteMaterial(mat.id)}
                               disabled={deletingMatId === mat.id}
                               className="p-1.5 rounded-lg text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 transition cursor-pointer"
@@ -3003,6 +3015,38 @@ export default function NotebooksTab({
           </div>
         </div>
       )}
+
+      {/* Reassign / Move File to Another Lecture or Module Modal */}
+      <ReassignMaterialModal
+        material={reassignMaterial}
+        currentSession={selectedSession}
+        sessions={sessions}
+        onClose={() => setReassignMaterial(null)}
+        onMoved={(targetSess) => {
+          const movedId = reassignMaterial?.id;
+          const movedName = reassignMaterial?.file_name || 'File';
+          if (movedId) {
+            setMaterials((prev) => prev.filter((m) => m.id !== movedId));
+            if (previewMaterialId === movedId) setPreviewMaterialId(null);
+            setSessions((prev) =>
+              prev.map((s) => {
+                if (selectedSession && s.id === selectedSession.id) {
+                  return { ...s, material_count: Math.max(0, (s.material_count || 1) - 1) };
+                }
+                if (s.id === targetSess.id) {
+                  return { ...s, material_count: (s.material_count || 0) + 1 };
+                }
+                return s;
+              })
+            );
+          }
+          setStatusMsg(
+            `Moved "${movedName}" → ${targetSess.block_short_code || ''} ${
+              targetSess.week_number ? `Wk ${targetSess.week_number}` : ''
+            } · ${targetSess.title}`
+          );
+        }}
+      />
 
       {/* Zoomed Slide Lightbox */}
       {zoomedSlide && (

@@ -2,6 +2,11 @@ const KEVIN_OS_API = 'https://kevin-os-xr4m.vercel.app';
 const DESKTOP_BRIDGE_URL = 'http://127.0.0.1:43127';
 
 const PRESET_EXAMPLES = {
+  general: [
+    'Summarize what is on this page right now',
+    'Scroll down and summarize the top posts or comments here',
+    'Click the first video or main result on this page',
+  ],
   elentra: [
     'Download the Lecture Slides PDF and Handout from this Elentra module (skip optional readings)',
     'Open the DSSG Case of the Week and download all case PDFs/Word docs',
@@ -75,7 +80,7 @@ const els = {
   steerSendBtn: document.getElementById('steerSendBtn'),
 };
 
-let currentPreset = 'elentra';
+let currentPreset = 'general';
 let availableFolders = [];
 let allSessions = [];
 let bridgeOnline = false;
@@ -113,7 +118,7 @@ function getSelectedAutoFileConfig() {
   const sessMatch = allSessions.find((s) => s.id === sessId);
 
   return {
-    enabled: Boolean(els.autoFileEnabled.checked && currentPreset !== 'shopping'),
+    enabled: Boolean(els.autoFileEnabled.checked && (currentPreset === 'elentra' || currentPreset === 'download')),
     targetFolderPath,
     targetFolderLabel,
     folderCategory,
@@ -129,7 +134,7 @@ function pushAutoFileConfig() {
 }
 
 function renderExampleChips() {
-  const list = PRESET_EXAMPLES[currentPreset] || PRESET_EXAMPLES.elentra;
+  const list = PRESET_EXAMPLES[currentPreset] || PRESET_EXAMPLES.general;
   els.exampleChips.innerHTML = '';
   for (const text of list) {
     const btn = document.createElement('button');
@@ -149,10 +154,14 @@ function setPreset(preset) {
   currentPreset = preset;
   els.presetBtns.forEach((b) => b.classList.toggle('active', b.dataset.preset === preset));
   els.researchDealsBtn.classList.toggle('hidden', preset !== 'shopping');
-  els.autoFileCard.classList.toggle('hidden', preset === 'shopping');
+  const showAutoFile = preset === 'elentra' || preset === 'download';
+  els.autoFileCard.classList.toggle('hidden', !showAutoFile);
   els.schoolSyncRow.classList.toggle('hidden', preset !== 'elentra');
 
-  if (preset === 'shopping') {
+  if (preset === 'general') {
+    els.goalInput.placeholder =
+      'Ask anything or tell Co-Pilot what to do on this tab (e.g. "Click the 2nd YouTube video", "Scroll Reddit & summarize top comments", "What is this page saying?")...';
+  } else if (preset === 'shopping') {
     els.goalInput.placeholder =
       'Enter what you want to buy or compare (e.g. "Walking pad with incline under $300 CAD" or "Sony WH-1000XM5 Canada deals + coupons")...';
   } else if (preset === 'download') {
@@ -594,7 +603,7 @@ els.openFolderBtn.addEventListener('click', () => {
   });
 });
 
-els.startBtn.addEventListener('click', () => {
+function launchGoalFromInput() {
   const goal = els.goalInput.value.trim();
   if (!goal) {
     els.goalInput.focus();
@@ -606,6 +615,14 @@ els.startBtn.addEventListener('click', () => {
     preset: currentPreset,
     autoFileConfig: getSelectedAutoFileConfig(),
   }).then((r) => renderState(r?.state));
+}
+
+els.startBtn.addEventListener('click', launchGoalFromInput);
+els.goalInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    if (!els.startBtn.disabled) launchGoalFromInput();
+  }
 });
 
 els.researchDealsBtn.addEventListener('click', () => void runShoppingResearch());
@@ -636,7 +653,7 @@ chrome.runtime.onMessage.addListener((msg) => {
 });
 
 // Initialize
-setPreset('elentra');
+setPreset('general');
 void checkDesktopBridge();
 void loadSchoolSessions();
 void rpc({ type: 'COPILOT_GET_STATE' }).then((r) => renderState(r?.state));

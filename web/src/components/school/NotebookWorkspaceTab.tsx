@@ -53,6 +53,7 @@ import type {
   TranscriptSegment,
 } from '@/types/school';
 import type { WorkspaceSearchHit } from '@/app/api/school/workspace/search/route';
+import ReassignMaterialModal from './ReassignMaterialModal';
 
 interface NotebookWorkspaceTabProps {
   initialSessionId?: string;
@@ -404,6 +405,7 @@ export default function NotebookWorkspaceTab({
   const [slideZoom, setSlideZoom] = useState<number>(100);
   const [inResourceFilter, setInResourceFilter] = useState('');
   const [uploadingFile, setUploadingFile] = useState(false);
+  const [reassignMaterial, setReassignMaterial] = useState<SchoolMaterial | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const slideRefs = useRef<Record<number, HTMLDivElement | null>>({});
 
@@ -2224,6 +2226,15 @@ export default function NotebookWorkspaceTab({
                       <FileText className="h-3 w-3" />
                       <span>Import Text</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => setReassignMaterial(activeMaterial)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/28 border border-amber-400/40 text-[10px] font-semibold text-amber-200 cursor-pointer"
+                      title="Move/reassign this file to a different lecture or module card"
+                    >
+                      <ArrowLeftRight className="h-3 w-3" />
+                      <span>Move</span>
+                    </button>
                   </>
                 )}
 
@@ -3777,6 +3788,43 @@ export default function NotebookWorkspaceTab({
           </form>
         </div>
       )}
+
+      {/* Reassign / Move File to Another Lecture or Module Modal */}
+      <ReassignMaterialModal
+        material={reassignMaterial}
+        currentSession={selectedSession}
+        sessions={sessions}
+        onClose={() => setReassignMaterial(null)}
+        onMoved={(targetSess) => {
+          const movedId = reassignMaterial?.id;
+          const movedName = reassignMaterial?.file_name || 'File';
+          if (movedId) {
+            setMaterials((prev) => {
+              const remaining = prev.filter((m) => m.id !== movedId);
+              if (activeMaterialId === movedId) {
+                setActiveMaterialId(remaining[0]?.id || '');
+              }
+              return remaining;
+            });
+            setSessions((prev) =>
+              prev.map((s) => {
+                if (selectedSession && s.id === selectedSession.id) {
+                  return { ...s, material_count: Math.max(0, (s.material_count || 1) - 1) };
+                }
+                if (s.id === targetSess.id) {
+                  return { ...s, material_count: (s.material_count || 0) + 1 };
+                }
+                return s;
+              })
+            );
+          }
+          setWorkspaceStatus(
+            `Moved "${movedName}" → ${targetSess.block_short_code || ''} ${
+              targetSess.week_number ? `Wk ${targetSess.week_number}` : ''
+            } · ${targetSess.title}`
+          );
+        }}
+      />
 
       {/* Full-Size Embedded Note Image Lightbox */}
       {zoomedNoteImage && (

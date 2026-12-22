@@ -15,7 +15,7 @@ const state = {
   targetTabTitle: '',
   targetTabUrl: '',
   goal: '',
-  preset: 'elentra', // elentra | shopping | download | general
+  preset: 'general', // general | elentra | shopping | download
   stepCount: 0,
   lastIntent: '',
   lastThought: '',
