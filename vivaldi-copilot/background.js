@@ -516,14 +516,18 @@ async function runLoop() {
         break;
       }
 
-      // Check Done
+      // Check Done (defensively run any trailing actions first so downloads are never skipped)
       if (decision.status === 'done') {
+        let trailingSummary = 'Completed';
+        if (Array.isArray(decision.actions) && decision.actions.length > 0) {
+          trailingSummary = await executePlannedActions(tab.id, decision.actions, decision.intent);
+        }
         state.status = 'done';
         state.summary = decision.summary || decision.intent || 'Task complete!';
         state.history.push({
           step: stepNumber,
           intent: decision.intent || 'Done',
-          actionSummary: 'Completed',
+          actionSummary: trailingSummary,
           result: state.summary.slice(0, 140),
           steeringNote: appliedSteering.join(' | ') || undefined,
         });

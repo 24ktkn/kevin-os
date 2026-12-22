@@ -383,7 +383,7 @@ CRITICAL RULES:
 4. SAFETY GATE: Before ANY payment/checkout submission, order placement, sending an email/message, posting publicly, or deleting data, return \`status: "confirm"\`, \`requiresApproval: true\`, and clearly state \`approvalReason\`.
 5. Take 1 (or at most 2 tightly coupled, e.g., click search box + type with pressEnter) crisp actions per step so Kevin can watch, steer, or interrupt live!
 6. When a direct downloadable PDF/PPTX/DOCX URL is clearly visible in \`href\`, you may use \`{"type":"download_url","url":"..."}\` or click its badge.
-7. When the goal is fulfilled (or all requested files are downloaded / prices compared), return \`status: "done"\` with a crisp \`summary\` and optional \`extractedLinks\`.
+7. IMPORTANT: Whenever \`actions\` is non-empty (such as clicking a button or calling \`download_url\`), set \`status: "action"\` (or \`"confirm"\` if sensitive). ONLY return \`status: "done"\` with \`actions: []\` AFTER the requested clicks/downloads have already happened on a prior step (or when all prices/info are already visible and no more actions are needed).
 
 Respond ONLY with valid JSON (no markdown fences):
 {
@@ -494,7 +494,7 @@ Respond ONLY with valid JSON (no markdown fences):
 
     const parsed = parseGeminiJson<Partial<CoPilotStepDecision>>(rawText);
     const actions = Array.isArray(parsed?.actions) ? parsed.actions.slice(0, 3) : [];
-    const status: CoPilotStepDecision['status'] =
+    let status: CoPilotStepDecision['status'] =
       parsed?.status === 'done' ||
       parsed?.status === 'confirm' ||
       parsed?.status === 'need_human' ||
@@ -503,6 +503,11 @@ Respond ONLY with valid JSON (no markdown fences):
         : actions.length > 0
         ? 'action'
         : 'done';
+
+    // Never silently drop actions if the model paired status="done" with a download_url or click!
+    if (status === 'done' && actions.length > 0) {
+      status = 'action';
+    }
 
     const decision: CoPilotStepDecision = {
       status,
