@@ -332,9 +332,12 @@ export default function NotebookWorkspaceTab({
   const [sessions, setSessions] = useState<SchoolSession[]>([]);
   const [blocks, setBlocks] = useState<SchoolBlock[]>([]);
   const [semesterView, setSemesterView] = useState<'winter-2027' | 'fall-2026'>('winter-2027');
-  const [collapsedBlocks, setCollapsedBlocks] = useState<Record<string, boolean>>({});
-  const [collapsedWeeks, setCollapsedWeeks] = useState<Record<string, boolean>>({});
+  // Default ALL blocks & weeks COLLAPSED — only the active current week (and its parent block) opens automatically!
+  const [expandedBlocks, setExpandedBlocks] = useState<Record<string, boolean>>({});
+  const [expandedWeeks, setExpandedWeeks] = useState<Record<string, boolean>>({});
+  const lastInitializedSemesterRef = useRef<string>('');
   const [collapsedDedicated, setCollapsedDedicated] = useState<Record<string, boolean>>({
+    nicoles_notes: true,
     clinical_skills: true,
     anatomy: true,
     isgl: true,
@@ -464,6 +467,15 @@ export default function NotebookWorkspaceTab({
       opts?: { targetMaterialId?: string; targetSlideNumber?: number }
     ) => {
       setSelectedSession(sess);
+      if (sess.block_short_code) {
+        setExpandedBlocks((prev) => ({ ...prev, [sess.block_short_code!]: true }));
+        if ((sess.week_number || 0) > 0) {
+          setExpandedWeeks((prev) => ({
+            ...prev,
+            [`${sess.block_short_code}|W${sess.week_number}`]: true,
+          }));
+        }
+      }
       setWorkspaceError(null);
       setWorkspaceStatus(null);
       setInResourceFilter('');
@@ -538,28 +550,6 @@ export default function NotebookWorkspaceTab({
     },
     []
   );
-
-  // Auto-select initialSessionId or first session with materials/notes
-  useEffect(() => {
-    if (sessions.length === 0) return;
-    if (initialSessionId) {
-      const match = sessions.find((s) => s.id === initialSessionId);
-      if (match && selectedSession?.id !== match.id) {
-        if (match.semester_key === 'fall-2026') setSemesterView('fall-2026');
-        else setSemesterView('winter-2027');
-        void selectSession(match);
-        return;
-      }
-    }
-    if (!selectedSession) {
-      const inSem = sessions.filter((s) => s.semester_key === semesterView);
-      const best =
-        inSem.find((s) => (s.material_count || 0) > 0 || s.status_flags?.notes_ready) ||
-        inSem[0] ||
-        sessions[0];
-      if (best) void selectSession(best);
-    }
-  }, [initialSessionId, sessions, selectedSession, semesterView, selectSession]);
 
   // Listen for Capture Window live updates so newly downloaded slides pop into the Resource pane immediately!
   useEffect(() => {
@@ -683,7 +673,7 @@ export default function NotebookWorkspaceTab({
         order: number;
         reviewTitle: string;
         reviewItems: SchoolSession[];
-        weeks: Map<number, { weekNumber: number; weekRange: string; items: SchoolSession[] }>;
+        weeks: Map<number, { weekNumber: number; weekRange: string; weekMonday: string; items: SchoolSession[] }>;
       }
     >();
 
@@ -713,8 +703,15 @@ export default function NotebookWorkspaceTab({
       const wkNum = s.week_number || 1;
       let wk = blk.weeks.get(wkNum);
       if (!wk) {
-        wk = { weekNumber: wkNum, weekRange: s.week_range_label || '', items: [] };
+        wk = {
+          weekNumber: wkNum,
+          weekRange: s.week_range_label || '',
+          weekMonday: s.week_monday || (s.session_date ? String(s.session_date).slice(0, 10) : ''),
+          items: [],
+        };
         blk.weeks.set(wkNum, wk);
+      } else if (!wk.weekMonday && (s.week_monday || s.session_date)) {
+        wk.weekMonday = s.week_monday || String(s.session_date).slice(0, 10);
       }
       wk.items.push(s);
     }
@@ -731,6 +728,127 @@ export default function NotebookWorkspaceTab({
         weeksList: Array.from(b.weeks.values()).sort((a, b2) => a.weekNumber - b2.weekNumber),
       }));
   }, [filteredSemesterSessions]);
+
+  // Determine the single "current week" (and its parent block) for the active semester based on today's date
+  const currentTarget = useMemo(() => {
+    if (oneNoteTree.length === 0) return null;
+    const now = new Date();
+    const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
+      now.getDate()
+    ).padStart(2, '0')}`;
+
+    const addDays = (isoDate: string, days: number) => {
+      const m = isoDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (!m) return isoDate;
+      const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + days);
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    };
+
+    const allWeeks: Array<{ blockCode: string; weekNumber: number; start: string; end: string }> = [];
+    for (const blk of oneNoteTree) {
+      for (const wk of blk.weeksList) {
+        const start = wk.weekMonday || '';
+        const end = start ? addDays(start, 6) : '';
+        allWeeks.push({ blockCode: blk.code, weekNumber: wk.weekNumber, start, end });
+      }
+    }
+    if (allWeeks.length === 0) {
+      return { blockCode: oneNoteTree[0].code, weekNumber: 1, weekKey: `${oneNoteTree[0].code}|W1` };
+    }
+
+    // 1. Exact week containing today's date
+    const activeToday = allWeeks.find((w) => w.start && w.end && todayStr >= w.start && todayStr <= w.end);
+    if (activeToday) {
+      return {
+        blockCode: activeToday.blockCode,
+        weekNumber: activeToday.weekNumber,
+        weekKey: `${activeToday.blockCode}|W${activeToday.weekNumber}`,
+      };
+    }
+
+    // 2. If today is before the semester starts (or during a break week), open the next upcoming week (e.g. Week 1)
+    const nextUpcoming = allWeeks.find((w) => w.start && w.start > todayStr);
+    if (nextUpcoming) {
+      return {
+        blockCode: nextUpcoming.blockCode,
+        weekNumber: nextUpcoming.weekNumber,
+        weekKey: `${nextUpcoming.blockCode}|W${nextUpcoming.weekNumber}`,
+      };
+    }
+
+    // 3. If the entire semester is in the past (e.g. browsing Fall 2026), open its final week
+    const latest = allWeeks[allWeeks.length - 1];
+    return {
+      blockCode: latest.blockCode,
+      weekNumber: latest.weekNumber,
+      weekKey: `${latest.blockCode}|W${latest.weekNumber}`,
+    };
+  }, [oneNoteTree]);
+
+  // Auto-collapse everything except the current week + its parent block when a semester loads or switches
+  useEffect(() => {
+    if (!currentTarget || hasActiveFilters) return;
+    if (lastInitializedSemesterRef.current === semesterView) return;
+    lastInitializedSemesterRef.current = semesterView;
+
+    // If an explicit initialSessionId was passed for this semester, open its block/week instead
+    const initialMatch = initialSessionId
+      ? semesterSessions.find((s) => s.id === initialSessionId)
+      : null;
+    if (initialMatch && initialMatch.block_short_code && (initialMatch.week_number || 0) > 0) {
+      const bCode = initialMatch.block_short_code;
+      const wKey = `${bCode}|W${initialMatch.week_number}`;
+      setExpandedBlocks({ [bCode]: true });
+      setExpandedWeeks({ [wKey]: true });
+      return;
+    }
+
+    setExpandedBlocks({ [currentTarget.blockCode]: true });
+    setExpandedWeeks({ [currentTarget.weekKey]: true });
+  }, [currentTarget, hasActiveFilters, semesterView, initialSessionId, semesterSessions]);
+
+  const snapToCurrentWeekOnly = useCallback(() => {
+    if (!currentTarget) return;
+    setExpandedBlocks({ [currentTarget.blockCode]: true });
+    setExpandedWeeks({ [currentTarget.weekKey]: true });
+    setCollapsedDedicated({
+      nicoles_notes: true,
+      clinical_skills: true,
+      anatomy: true,
+      isgl: true,
+    });
+  }, [currentTarget]);
+
+  // Auto-select initialSessionId or first session in the active current week
+  useEffect(() => {
+    if (sessions.length === 0) return;
+    if (initialSessionId) {
+      const match = sessions.find((s) => s.id === initialSessionId);
+      if (match && selectedSession?.id !== match.id) {
+        if (match.semester_key === 'fall-2026') setSemesterView('fall-2026');
+        else setSemesterView('winter-2027');
+        void selectSession(match);
+        return;
+      }
+    }
+    if (!selectedSession) {
+      const inSem = sessions.filter((s) => s.semester_key === semesterView);
+      const inCurrentWk = currentTarget
+        ? inSem.filter(
+            (s) =>
+              s.block_short_code === currentTarget.blockCode &&
+              (s.week_number || 1) === currentTarget.weekNumber
+          )
+        : [];
+      const best =
+        inCurrentWk.find((s) => (s.material_count || 0) > 0 || s.status_flags?.notes_ready) ||
+        inCurrentWk[0] ||
+        inSem.find((s) => (s.material_count || 0) > 0 || s.status_flags?.notes_ready) ||
+        inSem[0] ||
+        sessions[0];
+      if (best) void selectSession(best);
+    }
+  }, [initialSessionId, sessions, selectedSession, semesterView, selectSession, currentTarget]);
 
   // OneNote Exact + Gemini AI Search
   const runWorkspaceSearch = useCallback(
@@ -1158,8 +1276,8 @@ export default function NotebookWorkspaceTab({
         throw new Error(data.error || 'Could not add lecture/assignment.');
       }
       setAddModalOpen(false);
-      setCollapsedBlocks((prev) => ({ ...prev, [addBlockCode]: false }));
-      setCollapsedWeeks((prev) => ({ ...prev, [`${addBlockCode}|W${addWeekNumber}`]: false }));
+      setExpandedBlocks((prev) => ({ ...prev, [addBlockCode]: true }));
+      setExpandedWeeks((prev) => ({ ...prev, [`${addBlockCode}|W${addWeekNumber}`]: true }));
       const listRes = await fetch('/api/school/sessions?semester=all', { cache: 'no-store' });
       const listJson = await listRes.json();
       if (listJson.success && Array.isArray(listJson.sessions)) {
@@ -2713,6 +2831,14 @@ export default function NotebookWorkspaceTab({
                   </button>
                   <button
                     type="button"
+                    onClick={snapToCurrentWeekOnly}
+                    className="px-1.5 py-0.5 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[10px] font-semibold text-zinc-300 hover:text-cyan-200 cursor-pointer"
+                    title="Collapse all other blocks & weeks and show only your current week"
+                  >
+                    Wk {currentTarget?.weekNumber ?? 1}
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => void loadSessions()}
                     className="p-0.5 hover:text-white cursor-pointer"
                     title="Refresh notebooks"
@@ -3045,15 +3171,15 @@ export default function NotebookWorkspaceTab({
 
                   {/* Block -> [PT / Exam Review + Weeks] Hierarchy */}
                   {oneNoteTree.map((blk) => {
-                    const isBlkCollapsed = !hasActiveFilters && Boolean(collapsedBlocks[blk.code]);
+                    const isBlkCollapsed = !hasActiveFilters && !expandedBlocks[blk.code];
                     const revKey = `${blk.code}|PT_REVIEW`;
-                    const isRevCollapsed = !hasActiveFilters && Boolean(collapsedWeeks[revKey]);
+                    const isRevCollapsed = !hasActiveFilters && !expandedWeeks[revKey];
                     return (
                       <div key={blk.code} className="rounded-xl bg-[#0B0C12] border border-zinc-800/70 overflow-hidden">
                         <button
                           type="button"
                           onClick={() =>
-                            setCollapsedBlocks((prev) => ({ ...prev, [blk.code]: !prev[blk.code] }))
+                            setExpandedBlocks((prev) => ({ ...prev, [blk.code]: !prev[blk.code] }))
                           }
                           className="w-full px-2.5 py-2 bg-[#141520] hover:bg-[#191B29] flex items-center gap-2 text-left cursor-pointer relative"
                         >
@@ -3078,7 +3204,7 @@ export default function NotebookWorkspaceTab({
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    setCollapsedWeeks((prev) => ({ ...prev, [revKey]: !prev[revKey] }))
+                                    setExpandedWeeks((prev) => ({ ...prev, [revKey]: !prev[revKey] }))
                                   }
                                   className="w-full px-1.5 py-1 rounded hover:bg-amber-500/10 flex items-center justify-between text-[11px] font-bold text-amber-200 cursor-pointer"
                                 >
@@ -3155,14 +3281,15 @@ export default function NotebookWorkspaceTab({
 
                             {blk.weeksList.map((wk) => {
                             const wkKey = `${blk.code}|W${wk.weekNumber}`;
-                            const isWkCollapsed = !hasActiveFilters && Boolean(collapsedWeeks[wkKey]);
+                            const isWkCollapsed = !hasActiveFilters && !expandedWeeks[wkKey];
+                            const isCurrentWeek = currentTarget?.weekKey === wkKey;
                             return (
                               <div key={wkKey}>
                                 <div className="w-full px-2 py-1 rounded-lg hover:bg-zinc-900 flex items-center justify-between gap-1 text-[11px] font-semibold text-zinc-300">
                                   <button
                                     type="button"
                                     onClick={() =>
-                                      setCollapsedWeeks((prev) => ({ ...prev, [wkKey]: !prev[wkKey] }))
+                                      setExpandedWeeks((prev) => ({ ...prev, [wkKey]: !prev[wkKey] }))
                                     }
                                     className="flex items-center gap-1.5 flex-1 text-left cursor-pointer"
                                   >
@@ -3172,6 +3299,11 @@ export default function NotebookWorkspaceTab({
                                       <ChevronDown className="h-3 w-3 text-cyan-400" />
                                     )}
                                     <span>Week {wk.weekNumber}</span>
+                                    {isCurrentWeek && (
+                                      <span className="text-[9px] px-1.5 py-0.2 rounded-full bg-cyan-500/20 border border-cyan-400/45 text-cyan-200 font-bold">
+                                        Current
+                                      </span>
+                                    )}
                                   </button>
                                   <div className="flex items-center gap-1 shrink-0">
                                     <span className="text-[10px] text-zinc-500 font-mono">
