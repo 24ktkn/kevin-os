@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Kevin-OS Live Co-Pilot</title>
+    <link rel="stylesheet" href="copilot-window.css" />
+  </head>
+  <body>
+    <div class="app">
+      <!-- Top Header -->
+      <header class="header">
+        <div class="brand">
+          <img src="icons/icon32.png" alt="Kevin-OS" class="brand-icon" />
+          <div>
+            <div class="brand-title">Kevin-OS Live Co-Pilot</div>
+            <div class="brand-sub">Vivaldi Native · Gemini Vision + Computer Use</div>
+          </div>
+        </div>
+        <button id="bridgePill" class="pill pill-muted" title="Click to re-check Kevin-OS Desktop local bridge (127.0.0.1:43127)">
+          <span class="dot"></span>
+          <span id="bridgeText">Checking Bridge...</span>
+        </button>
+      </header>
+
+      <!-- Active Vivaldi Target Tab Bar -->
+      <section class="card target-bar">
+        <div class="target-info">
+          <div class="target-label">CONTROLLED VIVALDI TAB</div>
+          <div id="targetTitle" class="target-title">No tab selected</div>
+          <div id="targetUrl" class="target-url">Click "Pick Tab" to lock onto your active Vivaldi tab</div>
+        </div>
+        <button id="pickTabBtn" class="btn btn-ghost btn-sm" title="Lock onto the currently active Vivaldi tab">
+          🎯 Pick Tab
+        </button>
+      </section>
+
+      <!-- Preset Selector -->
+      <section class="preset-row" role="tablist">
+        <button class="preset-btn active" data-preset="elentra">🎓 Elentra Files</button>
+        <button class="preset-btn" data-preset="shopping">🛒 Deals &amp; Coupons</button>
+        <button class="preset-btn" data-preset="download">📁 Collect &amp; File</button>
+      </section>
+
+      <!-- Download Auto-Filer Config (Shown for Elentra & Collect/File presets) -->
+      <section id="autoFileCard" class="card compact-card">
+        <div class="row-between">
+          <label class="toggle-label">
+            <input type="checkbox" id="autoFileEnabled" checked />
+            <span>Auto-file Vivaldi downloads to folder</span>
+          </label>
+          <button id="openFolderBtn" class="btn-link" title="Open target folder in Windows Explorer">📂 Open</button>
+        </div>
+
+        <div id="autoFileFields" class="stack-sm">
+          <div class="field-row">
+            <select id="folderSelect" class="select">
+              <option value="">Loading OneDrive folders from Desktop Bridge...</option>
+            </select>
+          </div>
+          <input
+            id="customFolderInput"
+            class="input hidden"
+            type="text"
+            placeholder="Paste Windows folder path, e.g. C:\Users\Kevin\Desktop\MyFolder"
+          />
+
+          <div id="schoolSyncRow" class="stack-xs">
+            <label class="toggle-label sub-toggle">
+              <input type="checkbox" id="ingestKevinOs" checked />
+              <span>Mirror to Google Drive &amp; index into Kevin-OS Vault</span>
+            </label>
+            <div class="field-row">
+              <input
+                id="sessionFilterInput"
+                class="input input-sm"
+                type="text"
+                placeholder="Optional: attach to lecture card (search week/title)..."
+              />
+            </div>
+            <select id="sessionSelect" class="select select-sm">
+              <option value="">(Auto-match lecture card by file name)</option>
+            </select>
+          </div>
+        </div>
+      </section>
+
+      <!-- Goal Prompt & Launch Bar -->
+      <section class="card">
+        <div class="row-between">
+          <label for="goalInput" class="section-label">WHAT SHOULD CO-PILOT DO?</label>
+          <span id="statusBadge" class="status-badge status-idle">IDLE</span>
+        </div>
+        <textarea
+          id="goalInput"
+          class="textarea"
+          rows="3"
+          placeholder="e.g. Open the Lecture Slides tab in this Elentra module and download the PDF slides and handout (skip optional readings)."
+        ></textarea>
+
+        <div id="exampleChips" class="chip-row"></div>
+
+        <div class="action-row">
+          <button id="startBtn" class="btn btn-primary flex-1">▶ Start Live Co-Pilot</button>
+          <button id="researchDealsBtn" class="btn btn-cyan hidden" title="Fast Canadian retailer & coupon game plan before browsing live">
+            🔍 Research Deals
+          </button>
+        </div>
+      </section>
+
+      <!-- Live Controls (Running / Paused / Confirm / Need Human) -->
+      <section id="flightDeck" class="card flight-deck hidden">
+        <div class="flight-header">
+          <div>
+            <div class="flight-step" id="flightStep">Step 0</div>
+            <div class="flight-intent" id="flightIntent">Preparing...</div>
+            <div class="flight-meta" id="flightMeta"></div>
+          </div>
+        </div>
+
+        <!-- Safety Approval Gate -->
+        <div id="approvalBanner" class="alert alert-amber hidden">
+          <div class="alert-title">⚠️ Safety Approval Needed</div>
+          <div id="approvalReason" class="alert-body"></div>
+          <div class="alert-actions">
+            <button id="approveBtn" class="btn btn-emerald btn-sm">✅ Approve &amp; Continue</button>
+            <button id="skipApprovalBtn" class="btn btn-ghost btn-sm">✖ Skip &amp; Steer</button>
+          </div>
+        </div>
+
+        <!-- Human Turn (CAPTCHA / 2FA / Login) -->
+        <div id="humanBanner" class="alert alert-rose hidden">
+          <div class="alert-title">✋ Your Turn in Vivaldi</div>
+          <div id="humanReason" class="alert-body"></div>
+          <div class="alert-actions">
+            <button id="humanResumeBtn" class="btn btn-primary btn-sm">▶ Done — Resume Co-Pilot</button>
+          </div>
+        </div>
+
+        <!-- Error Banner -->
+        <div id="errorBanner" class="alert alert-rose hidden">
+          <div class="alert-title">Error</div>
+          <div id="errorBody" class="alert-body"></div>
+        </div>
+
+        <div class="controls-row">
+          <button id="pauseBtn" class="btn btn-amber btn-sm flex-1">⏸ Pause / Take Over</button>
+          <button id="resumeBtn" class="btn btn-emerald btn-sm flex-1 hidden">▶ Resume</button>
+          <button id="stopBtn" class="btn btn-danger btn-sm">🛑 Stop</button>
+        </div>
+      </section>
+
+      <!-- Scrollable Output Feed -->
+      <main class="feed">
+        <!-- Shopping Research Results -->
+        <section id="researchCard" class="card hidden">
+          <div class="row-between">
+            <div class="section-label">🛒 CANADIAN DEAL &amp; COUPON PLAN</div>
+            <button id="clearResearchBtn" class="btn-link">Hide</button>
+          </div>
+          <div id="researchSummary" class="summary-text"></div>
+          <div id="researchRetailers" class="list-stack"></div>
+          <div id="researchCoupons" class="coupon-row"></div>
+        </section>
+
+        <!-- Final Summary Card -->
+        <section id="summaryCard" class="card summary-card hidden">
+          <div class="section-label">✅ CO-PILOT SUMMARY</div>
+          <div id="summaryText" class="summary-text"></div>
+        </section>
+
+        <!-- Extracted Comparison Links / Deals -->
+        <section id="linksCard" class="card hidden">
+          <div class="section-label">🔗 COMPARED LINKS &amp; PRICES</div>
+          <div id="linksList" class="list-stack"></div>
+        </section>
+
+        <!-- Auto-Filed Downloads -->
+        <section id="downloadsCard" class="card hidden">
+          <div class="section-label">📁 DOWNLOADED &amp; FILED</div>
+          <div id="downloadsList" class="list-stack"></div>
+        </section>
+
+        <!-- Step-by-Step Activity Timeline -->
+        <section id="historyCard" class="card hidden">
+          <div class="section-label">🧭 LIVE ACTION TIMELINE</div>
+          <div id="historyList" class="timeline"></div>
+        </section>
+      </main>
+
+      <!-- Always-On Mid-Flight Live Steering Bar -->
+      <footer class="steer-bar">
+        <div id="steerQueueBadge" class="steer-queue hidden"></div>
+        <div class="steer-input-row">
+          <input
+            id="steerInput"
+            class="input steer-input"
+            type="text"
+            placeholder="Steer live mid-flight (e.g. 'Click Lecture tab, not Readings')..."
+          />
+          <button id="micBtn" class="btn btn-ghost btn-icon" title="Hold or click to speak a live correction">🎙️</button>
+          <button id="steerSendBtn" class="btn btn-cyan btn-sm">Steer ⚡</button>
+        </div>
+      </footer>
+    </div>
+
+    <script src="copilot-window.js"></script>
+  </body>
+</html>

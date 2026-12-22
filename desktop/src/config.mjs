@@ -7,7 +7,23 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const DESKTOP_ROOT = path.resolve(__dirname, '..');
-export const REPO_ROOT = path.resolve(DESKTOP_ROOT, '..');
+
+function resolveRepoRoot() {
+  const candidates = [
+    path.resolve(DESKTOP_ROOT, '..'),
+    // When packaged inside desktop/dist/win-unpacked/resources/app.asar/src
+    path.resolve(process.execPath, '..', '..', '..', '..'),
+    path.join(os.homedir(), 'Desktop', 'kevin-os'),
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'web', '.env.local')) || fs.existsSync(path.join(dir, 'desktop', 'package.json'))) {
+      return dir;
+    }
+  }
+  return path.resolve(DESKTOP_ROOT, '..');
+}
+
+export const REPO_ROOT = resolveRepoRoot();
 
 function loadEnvFile(filePath) {
   const env = {};
@@ -33,7 +49,7 @@ function loadEnvFile(filePath) {
 }
 
 const webEnv = loadEnvFile(path.join(REPO_ROOT, 'web', '.env.local'));
-const desktopEnv = loadEnvFile(path.join(DESKTOP_ROOT, '.env'));
+const desktopEnv = loadEnvFile(path.join(REPO_ROOT, 'desktop', '.env'));
 const bridgeEnv = loadEnvFile(path.join(REPO_ROOT, 'anki-bridge', '.env'));
 
 export function getConfig(key, fallback = '') {

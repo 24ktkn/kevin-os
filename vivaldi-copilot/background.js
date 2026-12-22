@@ -1,0 +1,904 @@
+const KEVIN_OS_API = 'https://kevin-os-xr4m.vercel.app';
+const DESKTOP_BRIDGE_URL = 'http://127.0.0.1:43127';
+const MAX_STEPS_PER_RUN = 25;
+
+let copilotWindowId = null;
+let debuggerAttachedTabId = null;
+let loopRunning = false;
+let currentStepElements = [];
+let currentViewport = { width: 1280, height: 800 };
+
+const state = {
+  status: 'idle', // idle | running | paused | confirm | need_human | done | error
+  targetTabId: null,
+  targetWindowId: null,
+  targetTabTitle: '',
+  targetTabUrl: '',
+  goal: '',
+  preset: 'elentra', // elentra | shopping | download | general
+  stepCount: 0,
+  lastIntent: '',
+  lastThought: '',
+  lastModel: '',
+  lastEngine: '',
+  errorMessage: '',
+  summary: '',
+  pendingDecision: null,
+  needHumanReason: '',
+  history: [],
+  steeringQueue: [],
+  extractedLinks: [],
+  filedDownloads: [],
+  downloadedFileNames: [],
+  autoFileConfig: {
+    enabled: true,
+    targetFolderPath: '',
+    targetFolderLabel: 'Lecture Slides (Winter 2027)',
+    folderCategory: 'lecture',
+    semesterTerm: 'winter-2027',
+    sessionId: '',
+    sessionTitle: '',
+    ingestToKevinOs: true,
+  },
+};
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function broadcastState() {
+  const snapshot = {
+    ...state,
+    steeringQueueCount: state.steeringQueue.length,
+  };
+  chrome.runtime.sendMessage({ type: 'COPILOT_STATE', state: snapshot }).catch(() => {
+    // Co-Pilot window may not be listening yet
+  });
+}
+
+async function ensureOverlay(tabId) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ['content-overlay.js'],
+    });
+  } catch (err) {
+    throw new Error(`Cannot inject into this page (${err?.message || 'restricted URL'}). Navigate to a normal webpage first.`);
+  }
+}
+
+async function execInPage(tabId, fn, args = []) {
+  const results = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: fn,
+    args,
+  });
+  return results?.[0]?.result;
+}
+
+async function updatePageBanner(tabId, mode, text) {
+  if (!tabId) return;
+  try {
+    await ensureOverlay(tabId);
+    await execInPage(
+      tabId,
+      (m, t) => {
+        if (m === 'clear') window.__kevinOsCopilot?.clearBanner();
+        else window.__kevinOsCopilot?.setBanner(m, t);
+      },
+      [mode, text || '']
+    );
+  } catch {
+    // ignore on chrome:// or vivaldi:// internal pages
+  }
+}
+
+async function attachDebugger(tabId) {
+  if (debuggerAttachedTabId === tabId) return;
+  if (debuggerAttachedTabId !== null && debuggerAttachedTabId !== tabId) {
+    await detachDebugger();
+  }
+  await chrome.debugger.attach({ tabId }, '1.3');
+  debuggerAttachedTabId = tabId;
+}
+
+async function detachDebugger() {
+  if (debuggerAttachedTabId === null) return;
+  const tabId = debuggerAttachedTabId;
+  debuggerAttachedTabId = null;
+  try {
+    await chrome.debugger.detach({ tabId });
+  } catch {
+    // already detached
+  }
+}
+
+async function sendCdp(tabId, method, params = {}) {
+  await attachDebugger(tabId);
+  return chrome.debugger.sendCommand({ tabId }, method, params);
+}
+
+async function cdpClick(tabId, x, y, label) {
+  const px = Math.max(1, Math.round(x));
+  const py = Math.max(1, Math.round(y));
+  try {
+    await execInPage(
+      tabId,
+      (cx, cy, lbl) => window.__kevinOsCopilot?.showClickRing(cx, cy, lbl),
+      [px, py, label || 'Clicking...']
+    );
+  } catch {
+    // ignore visual indicator failure
+  }
+  await sleep(240);
+  await sendCdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: px, y: py, buttons: 0 });
+  await sleep(40);
+  await sendCdp(tabId, 'Input.dispatchMouseEvent', {
+    type: 'mousePressed',
+    x: px,
+    y: py,
+    button: 'left',
+    buttons: 1,
+    clickCount: 1,
+  });
+  await sleep(45);
+  await sendCdp(tabId, 'Input.dispatchMouseEvent', {
+    type: 'mouseReleased',
+    x: px,
+    y: py,
+    button: 'left',
+    buttons: 0,
+    clickCount: 1,
+  });
+}
+
+const KEY_CODE_MAP = {
+  Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 },
+  Tab: { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 },
+  Escape: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 },
+  Backspace: { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 },
+  PageDown: { key: 'PageDown', code: 'PageDown', windowsVirtualKeyCode: 34 },
+  PageUp: { key: 'PageUp', code: 'PageUp', windowsVirtualKeyCode: 33 },
+  ArrowDown: { key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 },
+  ArrowUp: { key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 },
+};
+
+async function cdpKey(tabId, keyName, modifiers = 0) {
+  const def = KEY_CODE_MAP[keyName] || { key: keyName, code: keyName, windowsVirtualKeyCode: 0 };
+  await sendCdp(tabId, 'Input.dispatchKeyEvent', {
+    type: 'rawKeyDown',
+    key: def.key,
+    code: def.code,
+    windowsVirtualKeyCode: def.windowsVirtualKeyCode,
+    nativeVirtualKeyCode: def.windowsVirtualKeyCode,
+    modifiers,
+  });
+  if (keyName === 'Enter') {
+    await sendCdp(tabId, 'Input.dispatchKeyEvent', { type: 'char', text: '\r' });
+  }
+  await sendCdp(tabId, 'Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    key: def.key,
+    code: def.code,
+    windowsVirtualKeyCode: def.windowsVirtualKeyCode,
+    nativeVirtualKeyCode: def.windowsVirtualKeyCode,
+    modifiers,
+  });
+}
+
+async function cdpSelectAllAndClear(tabId) {
+  // Ctrl+A (modifiers: 2 = Ctrl) then Backspace
+  await sendCdp(tabId, 'Input.dispatchKeyEvent', {
+    type: 'rawKeyDown',
+    key: 'a',
+    code: 'KeyA',
+    windowsVirtualKeyCode: 65,
+    modifiers: 2,
+  });
+  await sendCdp(tabId, 'Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    key: 'a',
+    code: 'KeyA',
+    windowsVirtualKeyCode: 65,
+    modifiers: 2,
+  });
+  await sleep(40);
+  await cdpKey(tabId, 'Backspace');
+}
+
+async function waitForTabLoad(tabId, timeoutMs = 8000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (state.status !== 'running') return;
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (tab.status === 'complete') {
+        await sleep(350);
+        return;
+      }
+    } catch {
+      return;
+    }
+    await sleep(250);
+  }
+}
+
+async function refreshTargetTabMeta() {
+  if (!state.targetTabId) return null;
+  try {
+    const tab = await chrome.tabs.get(state.targetTabId);
+    state.targetTabTitle = tab.title || '';
+    state.targetTabUrl = tab.url || '';
+    state.targetWindowId = tab.windowId;
+    return tab;
+  } catch {
+    state.targetTabId = null;
+    state.targetTabTitle = '';
+    state.targetTabUrl = '';
+    return null;
+  }
+}
+
+async function pickActiveBrowserTab() {
+  const wins = await chrome.windows.getAll({ populate: true, windowTypes: ['normal'] });
+  const focused = wins.find((w) => w.focused) || wins[0];
+  if (!focused || !focused.tabs) return null;
+  const activeTab = focused.tabs.find((t) => t.active) || focused.tabs[0];
+  if (!activeTab || !activeTab.id) return null;
+  state.targetTabId = activeTab.id;
+  state.targetWindowId = activeTab.windowId;
+  state.targetTabTitle = activeTab.title || '';
+  state.targetTabUrl = activeTab.url || '';
+  broadcastState();
+  return activeTab;
+}
+
+async function captureAnnotatedTab(tabId) {
+  const tab = await chrome.tabs.get(tabId);
+  const url = tab.url || '';
+  const isScriptable = /^https?:\/\//i.test(url);
+
+  let somData = {
+    elements: [],
+    viewport: { width: 1280, height: 800 },
+    url,
+    title: tab.title || '',
+  };
+
+  if (isScriptable) {
+    await ensureOverlay(tabId);
+    const tagged = await execInPage(tabId, () => window.__kevinOsCopilot?.tagElements());
+    if (tagged && Array.isArray(tagged.elements)) {
+      somData = tagged;
+    }
+    // Brief single frame so browser paints badges before screenshot
+    await sleep(75);
+  }
+
+  let screenshotBase64 = '';
+  try {
+    // Make sure the target tab is active inside its Vivaldi window for visible capture
+    await chrome.tabs.update(tabId, { active: true });
+    await sleep(60);
+    screenshotBase64 = await chrome.tabs.captureVisibleTab(tab.windowId, {
+      format: 'jpeg',
+      quality: 72,
+    });
+  } finally {
+    if (isScriptable) {
+      await execInPage(tabId, () => window.__kevinOsCopilot?.clearTags()).catch(() => {});
+    }
+  }
+
+  currentStepElements = somData.elements || [];
+  currentViewport = somData.viewport || { width: 1280, height: 800 };
+
+  return {
+    screenshotBase64,
+    elements: currentStepElements,
+    viewport: currentViewport,
+    url: somData.url || url,
+    title: somData.title || tab.title || '',
+  };
+}
+
+async function executePlannedActions(tabId, actions, intentLabel) {
+  const summaries = [];
+  for (const act of actions) {
+    if (state.status !== 'running') break;
+
+    if (act.type === 'click_element') {
+      const el = currentStepElements.find((e) => Number(e.id) === Number(act.elementId));
+      if (!el) {
+        summaries.push(`Element [${act.elementId}] not found`);
+        continue;
+      }
+      await cdpClick(tabId, el.x, el.y, intentLabel || `Click [${el.id}] ${el.text || ''}`);
+      summaries.push(`Clicked [${el.id}] "${(el.text || el.tag).slice(0, 32)}"`);
+      await sleep(500);
+    } else if (act.type === 'click_xy') {
+      const rawX = Number(act.x ?? 500);
+      const rawY = Number(act.y ?? 500);
+      const useNorm = act.normalized !== false && rawX <= 1000 && rawY <= 1000;
+      const x = useNorm ? (rawX / 1000) * currentViewport.width : rawX;
+      const y = useNorm ? (rawY / 1000) * currentViewport.height : rawY;
+      await cdpClick(tabId, x, y, intentLabel || 'Click target');
+      summaries.push(`Clicked (${Math.round(x)}, ${Math.round(y)})`);
+      await sleep(500);
+    } else if (act.type === 'type') {
+      if (act.elementId !== undefined && act.elementId !== null) {
+        const el = currentStepElements.find((e) => Number(e.id) === Number(act.elementId));
+        if (el) {
+          await cdpClick(tabId, el.x, el.y, `Focus input [${el.id}]`);
+          await sleep(120);
+        }
+      }
+      if (act.clearFirst) {
+        await cdpSelectAllAndClear(tabId);
+        await sleep(60);
+      }
+      const txt = String(act.text || '');
+      if (txt) {
+        await sendCdp(tabId, 'Input.insertText', { text: txt });
+        await sleep(80);
+      }
+      if (act.pressEnter) {
+        await cdpKey(tabId, 'Enter');
+        await sleep(600);
+      }
+      summaries.push(`Typed "${txt.slice(0, 36)}"${act.pressEnter ? ' + Enter' : ''}`);
+    } else if (act.type === 'key') {
+      await cdpKey(tabId, String(act.key || 'Enter'));
+      summaries.push(`Pressed ${act.key || 'Enter'}`);
+      await sleep(300);
+    } else if (act.type === 'scroll') {
+      const dy = Number(act.deltaY ?? 600);
+      await sendCdp(tabId, 'Input.dispatchMouseEvent', {
+        type: 'mouseWheel',
+        x: Math.round(currentViewport.width / 2),
+        y: Math.round(currentViewport.height / 2),
+        deltaX: 0,
+        deltaY: dy,
+      });
+      summaries.push(`Scrolled ${dy > 0 ? 'down' : 'up'} ${Math.abs(dy)}px`);
+      await sleep(450);
+    } else if (act.type === 'navigate' && act.url) {
+      const url = String(act.url).trim();
+      if (/^https?:\/\//i.test(url)) {
+        await chrome.tabs.update(tabId, { url });
+        summaries.push(`Navigated to ${url.slice(0, 50)}`);
+        await waitForTabLoad(tabId, 9000);
+      }
+    } else if (act.type === 'open_tab' && act.url) {
+      const url = String(act.url).trim();
+      if (/^https?:\/\//i.test(url)) {
+        const created = await chrome.tabs.create({
+          windowId: state.targetWindowId || undefined,
+          url,
+          active: true,
+        });
+        if (created?.id) {
+          await detachDebugger();
+          state.targetTabId = created.id;
+          state.targetWindowId = created.windowId;
+          tabId = created.id;
+          summaries.push(`Opened tab ${url.slice(0, 48)}`);
+          await waitForTabLoad(tabId, 9000);
+        }
+      }
+    } else if (act.type === 'go_back') {
+      await chrome.tabs.goBack(tabId);
+      summaries.push('Went back');
+      await waitForTabLoad(tabId, 6000);
+    } else if (act.type === 'download_url' && act.url) {
+      const url = String(act.url).trim();
+      if (/^https?:\/\//i.test(url)) {
+        await chrome.downloads.download({ url, conflictAction: 'uniquify' });
+        summaries.push(`Triggered download ${url.slice(0, 48)}`);
+        await sleep(800);
+      }
+    } else if (act.type === 'wait') {
+      const ms = Math.min(4000, Math.max(300, Number(act.ms || 1200)));
+      await sleep(ms);
+      summaries.push(`Waited ${ms}ms`);
+    }
+  }
+  return summaries.join(' · ') || 'No-op';
+}
+
+async function runLoop() {
+  if (loopRunning) return;
+  loopRunning = true;
+
+  try {
+    while (state.status === 'running') {
+      if (state.stepCount >= MAX_STEPS_PER_RUN) {
+        state.status = 'paused';
+        state.needHumanReason = `Reached ${MAX_STEPS_PER_RUN} steps — review progress and click Resume to continue.`;
+        await updatePageBanner(state.targetTabId, 'paused', 'Reached step cap — click Resume in Co-Pilot');
+        broadcastState();
+        break;
+      }
+
+      const tab = await refreshTargetTabMeta();
+      if (!tab || !tab.id) {
+        state.status = 'error';
+        state.errorMessage = 'Target Vivaldi tab was closed. Pick an active tab and try again.';
+        broadcastState();
+        break;
+      }
+
+      const stepNumber = state.stepCount + 1;
+      // Drain any queued live user steering notes for this step!
+      const appliedSteering = state.steeringQueue.splice(0, state.steeringQueue.length);
+
+      state.lastIntent =
+        appliedSteering.length > 0
+          ? `Applying your correction: "${appliedSteering[appliedSteering.length - 1]}"...`
+          : `Observing page (Step ${stepNumber})...`;
+      await updatePageBanner(tab.id, 'running', `Step ${stepNumber}: ${state.lastIntent}`);
+      broadcastState();
+
+      // 1. Capture live screenshot + Set-of-Marks badges
+      const obs = await captureAnnotatedTab(tab.id);
+      if (state.status !== 'running') break;
+
+      // 2. Ask Kevin-OS Computer Use Vision Planner for next action
+      const resp = await fetch(`${KEVIN_OS_API}/api/ai/computer-use`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'step',
+          goal: state.goal,
+          preset: state.preset,
+          url: obs.url,
+          pageTitle: obs.title,
+          viewport: obs.viewport,
+          screenshotBase64: obs.screenshotBase64,
+          screenshotMimeType: 'image/jpeg',
+          elements: obs.elements,
+          history: state.history.slice(-10),
+          steeringNotes: appliedSteering,
+          downloadedFiles: state.downloadedFileNames,
+          targetFolderLabel: state.autoFileConfig.targetFolderLabel,
+        }),
+      });
+
+      if (state.status !== 'running') break;
+
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data?.success || !data?.decision) {
+        throw new Error(data?.error || `Co-Pilot API HTTP ${resp.status}`);
+      }
+
+      const decision = data.decision;
+      state.stepCount = stepNumber;
+      state.lastIntent = decision.intent || 'Next step';
+      state.lastThought = decision.thought || '';
+      state.lastModel = decision.modelUsed || '';
+      state.lastEngine = decision.engine || '';
+
+      if (Array.isArray(decision.extractedLinks) && decision.extractedLinks.length > 0) {
+        for (const item of decision.extractedLinks) {
+          const exists = state.extractedLinks.some((x) => x.url && x.url === item.url && x.label === item.label);
+          if (!exists) state.extractedLinks.push(item);
+        }
+      }
+
+      // Check Safety Approval Gate
+      if (decision.status === 'confirm' || decision.requiresApproval) {
+        state.status = 'confirm';
+        state.pendingDecision = decision;
+        state.history.push({
+          step: stepNumber,
+          intent: decision.intent,
+          actionSummary: `Paused for approval: ${decision.approvalReason || 'Sensitive action'}`,
+          steeringNote: appliedSteering.join(' | ') || undefined,
+        });
+        await updatePageBanner(tab.id, 'confirm', `Approval required: ${decision.intent}`);
+        broadcastState();
+        break;
+      }
+
+      // Check Human Needed (CAPTCHA / 2FA / Login)
+      if (decision.status === 'need_human') {
+        state.status = 'need_human';
+        state.needHumanReason =
+          decision.summary || decision.thought || decision.intent || 'Please complete login/2FA/CAPTCHA in Vivaldi, then click Resume.';
+        state.history.push({
+          step: stepNumber,
+          intent: decision.intent,
+          actionSummary: `Waiting for Kevin: ${state.needHumanReason}`,
+          steeringNote: appliedSteering.join(' | ') || undefined,
+        });
+        await updatePageBanner(tab.id, 'need_human', 'Your turn in Vivaldi — click Resume when ready');
+        broadcastState();
+        break;
+      }
+
+      // Check Done
+      if (decision.status === 'done') {
+        state.status = 'done';
+        state.summary = decision.summary || decision.intent || 'Task complete!';
+        state.history.push({
+          step: stepNumber,
+          intent: decision.intent || 'Done',
+          actionSummary: 'Completed',
+          result: state.summary.slice(0, 140),
+          steeringNote: appliedSteering.join(' | ') || undefined,
+        });
+        await updatePageBanner(tab.id, 'clear');
+        await detachDebugger();
+        broadcastState();
+        break;
+      }
+
+      // 3. Execute live action(s) in Vivaldi
+      await updatePageBanner(tab.id, 'running', `Step ${stepNumber}: ${decision.intent}`);
+      broadcastState();
+      const actionSummary = await executePlannedActions(tab.id, decision.actions || [], decision.intent);
+
+      state.history.push({
+        step: stepNumber,
+        intent: decision.intent,
+        actionSummary,
+        result: 'OK',
+        steeringNote: appliedSteering.join(' | ') || undefined,
+      });
+      broadcastState();
+
+      // Short breathing pause so page settles & Kevin can interrupt/steer cleanly
+      await sleep(700);
+    }
+  } catch (err) {
+    state.status = 'error';
+    state.errorMessage = err instanceof Error ? err.message : String(err);
+    await updatePageBanner(state.targetTabId, 'paused', `Error: ${state.errorMessage.slice(0, 50)}`);
+    broadcastState();
+  } finally {
+    loopRunning = false;
+    if (state.status === 'idle' || state.status === 'done') {
+      await detachDebugger();
+    }
+  }
+}
+
+// ============================================================================
+// AUTOMATIC DOWNLOAD AUTO-FILER -> KEVIN-OS DESKTOP BRIDGE (127.0.0.1:43127)
+// ============================================================================
+chrome.downloads.onChanged.addListener(async (delta) => {
+  if (!delta?.state || delta.state.current !== 'complete') return;
+  try {
+    const items = await chrome.downloads.search({ id: delta.id });
+    const item = items?.[0];
+    if (!item || !item.filename) return;
+
+    const baseName = item.filename.split(/[\\/]/).pop() || item.filename;
+    if (!state.downloadedFileNames.includes(baseName)) {
+      state.downloadedFileNames.push(baseName);
+    }
+
+    // Only auto-file while Co-Pilot is open or active so everyday Vivaldi downloads stay untouched
+    const copilotActiveOrOpen =
+      copilotWindowId !== null ||
+      ['running', 'paused', 'confirm', 'need_human'].includes(state.status);
+    const cfg = state.autoFileConfig;
+    if (!copilotActiveOrOpen || !cfg.enabled || !cfg.targetFolderPath) {
+      if (copilotActiveOrOpen) {
+        state.filedDownloads.unshift({
+          fileName: baseName,
+          destPath: item.filename,
+          folderLabel: 'Downloads (kept)',
+          gdriveLinked: false,
+          status: 'downloaded',
+          ts: Date.now(),
+        });
+        broadcastState();
+      }
+      return;
+    }
+
+    const res = await fetch(`${DESKTOP_BRIDGE_URL}/file-download`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourcePath: item.filename,
+        targetFolderPath: cfg.targetFolderPath,
+        folderCategory: cfg.folderCategory,
+        semesterTerm: cfg.semesterTerm,
+        sessionId: cfg.sessionId || null,
+        sessionTitle: cfg.sessionTitle || null,
+        ingestToKevinOs: Boolean(cfg.ingestToKevinOs),
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) {
+      state.filedDownloads.unshift({
+        fileName: data.fileName || baseName,
+        destPath: data.destPath || item.filename,
+        folderLabel: cfg.targetFolderLabel || cfg.targetFolderPath,
+        gdriveLinked: Boolean(data.gdriveLinked),
+        ingested: Boolean(data.ingested),
+        slideCount: data.slideCount || 0,
+        status: 'filed',
+        ts: Date.now(),
+      });
+    } else {
+      state.filedDownloads.unshift({
+        fileName: baseName,
+        destPath: item.filename,
+        folderLabel: 'Downloads (Desktop bridge warning)',
+        error: data?.error || `HTTP ${res.status}`,
+        status: 'warning',
+        ts: Date.now(),
+      });
+    }
+    broadcastState();
+  } catch (err) {
+    // Desktop companion offline — file stays safely in Downloads
+    broadcastState();
+  }
+});
+
+// If user clicks "Cancel" on Chrome/Vivaldi's yellow debugger banner, pause cleanly
+chrome.debugger.onDetach.addListener((source) => {
+  if (source.tabId === debuggerAttachedTabId) {
+    debuggerAttachedTabId = null;
+    if (state.status === 'running') {
+      state.status = 'paused';
+      state.needHumanReason = 'Browser control paused — click Resume whenever ready.';
+      broadcastState();
+    }
+  }
+});
+
+// Track new tabs opened by clicking a target="_blank" link while Co-Pilot is running
+chrome.tabs.onCreated.addListener((tab) => {
+  if (state.status === 'running' && tab.openerTabId && tab.openerTabId === state.targetTabId && tab.id) {
+    void detachDebugger().then(() => {
+      state.targetTabId = tab.id;
+      state.targetWindowId = tab.windowId;
+      state.targetTabTitle = tab.title || 'New tab';
+      state.targetTabUrl = tab.pendingUrl || tab.url || '';
+      broadcastState();
+    });
+  }
+});
+
+// Open or focus the floating Vivaldi Co-Pilot Control Window
+async function openCopilotWindow() {
+  const activeTab = await pickActiveBrowserTab();
+
+  if (copilotWindowId !== null) {
+    try {
+      await chrome.windows.update(copilotWindowId, { focused: true });
+      broadcastState();
+      return;
+    } catch {
+      copilotWindowId = null;
+    }
+  }
+
+  let left = 900;
+  let top = 60;
+  let height = 840;
+  try {
+    if (activeTab?.windowId) {
+      const hostWin = await chrome.windows.get(activeTab.windowId);
+      if (typeof hostWin.left === 'number' && typeof hostWin.width === 'number') {
+        left = Math.max(40, hostWin.left + hostWin.width - 450);
+      }
+      if (typeof hostWin.top === 'number') top = Math.max(20, hostWin.top + 48);
+      if (typeof hostWin.height === 'number') height = Math.min(920, Math.max(680, hostWin.height - 80));
+    }
+  } catch {
+    // fallback default coordinates
+  }
+
+  const created = await chrome.windows.create({
+    url: chrome.runtime.getURL('copilot-window.html'),
+    type: 'popup',
+    width: 440,
+    height,
+    left,
+    top,
+    focused: true,
+  });
+  copilotWindowId = created?.id ?? null;
+}
+
+chrome.action.onClicked.addListener(() => {
+  void openCopilotWindow();
+});
+
+chrome.windows.onRemoved.addListener((winId) => {
+  if (winId === copilotWindowId) {
+    copilotWindowId = null;
+  }
+});
+
+// Message RPC from copilot-window.js & content-overlay.js
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  (async () => {
+    if (!msg || !msg.type) {
+      sendResponse({ ok: false });
+      return;
+    }
+
+    if (msg.type === 'COPILOT_GET_STATE') {
+      if (!state.targetTabId) await pickActiveBrowserTab();
+      else await refreshTargetTabMeta();
+      sendResponse({ ok: true, state });
+      return;
+    }
+
+    if (msg.type === 'COPILOT_PICK_ACTIVE_TAB') {
+      const tab = await pickActiveBrowserTab();
+      sendResponse({ ok: Boolean(tab), state });
+      return;
+    }
+
+    if (msg.type === 'COPILOT_UPDATE_AUTOFILE') {
+      state.autoFileConfig = { ...state.autoFileConfig, ...(msg.config || {}) };
+      broadcastState();
+      sendResponse({ ok: true, state });
+      return;
+    }
+
+    if (msg.type === 'COPILOT_START') {
+      if (!state.targetTabId) await pickActiveBrowserTab();
+      state.goal = String(msg.goal || '').trim();
+      state.preset = msg.preset || state.preset;
+      if (msg.autoFileConfig) {
+        state.autoFileConfig = { ...state.autoFileConfig, ...msg.autoFileConfig };
+      }
+      state.status = 'running';
+      state.stepCount = 0;
+      state.errorMessage = '';
+      state.summary = '';
+      state.needHumanReason = '';
+      state.pendingDecision = null;
+      state.history = [];
+      state.steeringQueue = [];
+      state.extractedLinks = [];
+      state.downloadedFileNames = [];
+      broadcastState();
+      void runLoop();
+      sendResponse({ ok: true, state });
+      return;
+    }
+
+    if (msg.type === 'COPILOT_STEER') {
+      const note = String(msg.note || '').trim();
+      if (note) {
+        state.steeringQueue.push(note);
+        state.history.push({
+          step: state.stepCount,
+          intent: 'User live correction',
+          actionSummary: `Queued steering: "${note}"`,
+          steeringNote: note,
+        });
+        // If user submits steering while paused/waiting on approval, resume immediately!
+        if (msg.resumeIfPaused && (state.status === 'paused' || state.status === 'confirm' || state.status === 'need_human')) {
+          state.pendingDecision = null;
+          state.needHumanReason = '';
+          state.status = 'running';
+          broadcastState();
+          void runLoop();
+        } else {
+          broadcastState();
+        }
+      }
+      sendResponse({ ok: true, state });
+      return;
+    }
+
+    if (msg.type === 'COPILOT_PAUSE' || msg.type === 'COPILOT_PAUSE_FROM_PAGE') {
+      if (state.status === 'running') {
+        state.status = 'paused';
+        await updatePageBanner(state.targetTabId, 'paused', 'Paused — take over in Vivaldi or send steering');
+        broadcastState();
+      }
+      sendResponse({ ok: true, state });
+      return;
+    }
+
+    if (msg.type === 'COPILOT_RESUME') {
+      if (state.status === 'paused' || state.status === 'need_human' || state.status === 'error') {
+        state.status = 'running';
+        state.errorMessage = '';
+        state.needHumanReason = '';
+        state.pendingDecision = null;
+        broadcastState();
+        void runLoop();
+      }
+      sendResponse({ ok: true, state });
+      return;
+    }
+
+    if (msg.type === 'COPILOT_APPROVE') {
+      if (state.status === 'confirm' && state.pendingDecision && state.targetTabId) {
+        const decision = state.pendingDecision;
+        state.pendingDecision = null;
+        state.status = 'running';
+        broadcastState();
+        try {
+          const actionSummary = await executePlannedActions(
+            state.targetTabId,
+            decision.actions || [],
+            `Approved: ${decision.intent}`
+          );
+          state.history.push({
+            step: state.stepCount,
+            intent: `Approved: ${decision.intent}`,
+            actionSummary,
+            result: 'Approved by Kevin',
+          });
+          broadcastState();
+          void runLoop();
+        } catch (err) {
+          state.status = 'error';
+          state.errorMessage = err instanceof Error ? err.message : String(err);
+          broadcastState();
+        }
+      }
+      sendResponse({ ok: true, state });
+      return;
+    }
+
+    if (msg.type === 'COPILOT_SKIP_APPROVAL') {
+      if (state.status === 'confirm') {
+        state.pendingDecision = null;
+        state.status = 'paused';
+        state.history.push({
+          step: state.stepCount,
+          intent: 'Skipped sensitive action',
+          actionSummary: 'Blocked by Kevin — waiting for steering or manual action',
+        });
+        await updatePageBanner(state.targetTabId, 'paused', 'Action skipped — steer or take over');
+        broadcastState();
+      }
+      sendResponse({ ok: true, state });
+      return;
+    }
+
+    if (msg.type === 'COPILOT_STOP') {
+      const prevTab = state.targetTabId;
+      state.status = 'idle';
+      state.pendingDecision = null;
+      state.needHumanReason = '';
+      state.steeringQueue = [];
+      await updatePageBanner(prevTab, 'clear');
+      await detachDebugger();
+      broadcastState();
+      sendResponse({ ok: true, state });
+      return;
+    }
+
+    if (msg.type === 'COPILOT_OPEN_URL') {
+      const url = String(msg.url || '').trim();
+      if (/^https?:\/\//i.test(url)) {
+        if (state.targetTabId && !msg.newTab) {
+          await chrome.tabs.update(state.targetTabId, { url, active: true });
+        } else {
+          const tab = await chrome.tabs.create({
+            windowId: state.targetWindowId || undefined,
+            url,
+            active: true,
+          });
+          if (tab?.id) {
+            state.targetTabId = tab.id;
+            state.targetWindowId = tab.windowId;
+          }
+        }
+        await refreshTargetTabMeta();
+        broadcastState();
+      }
+      sendResponse({ ok: true, state });
+      return;
+    }
+
+    sendResponse({ ok: false, error: 'Unknown message type' });
+  })();
+  return true;
+});

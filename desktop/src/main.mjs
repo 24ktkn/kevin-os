@@ -16,6 +16,7 @@ import {
 } from './elentra-panopto-puller.mjs';
 import { renderPdfSlidesToJpegs } from './pdf-renderer.mjs';
 import { InteractiveModuleCaptureManager } from './module-capture-window.mjs';
+import { LocalCoPilotBridge } from './copilot-bridge.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -44,6 +45,17 @@ const captureManager = new InteractiveModuleCaptureManager(renderPdfSlidesToJpeg
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('elentra:capture-update', ev);
   }
+});
+
+const copilotBridge = new LocalCoPilotBridge({
+  pdfRendererFn: renderPdfSlidesToJpegs,
+  getStatusFn: () => ({
+    ankiConnected: ankiWorker.connected,
+    watcherActive: folderWatcher.active,
+  }),
+  onActivity: () => {
+    refreshTrayMenu();
+  },
 });
 
 async function reportDesktopHeartbeat() {
@@ -80,6 +92,7 @@ function refreshTrayMenu() {
     { label: `AnkiConnect: ${ankiWorker.connected ? 'Connected ✓' : 'Waiting for Anki...'}`, enabled: false },
     { label: `Elentra SSO: ${elentraPuller.ssoStatus}`, enabled: false },
     { label: `OneDrive Watcher: ${folderWatcher.active ? 'Live ✓' : 'Paused'}`, enabled: false },
+    { label: `Vivaldi Co-Pilot Bridge: ${copilotBridge.listening ? 'Live (127.0.0.1:43127) ✓' : 'Starting...'}`, enabled: false },
     { type: 'separator' },
     {
       label: 'Open Med School Command Center',
@@ -364,6 +377,7 @@ if (!gotLock) {
     createMainWindow();
     ankiWorker.start();
     folderWatcher.start();
+    copilotBridge.start();
     await elentraPuller.checkSsoStatus();
     void reportDesktopHeartbeat();
 
@@ -383,6 +397,7 @@ if (!gotLock) {
   app.on('before-quit', () => {
     isQuitting = true;
     closeFloatingTimerWindow();
+    copilotBridge.stop();
     ankiWorker.stop();
     folderWatcher.stop();
     void flushSchulichSessionCookies();

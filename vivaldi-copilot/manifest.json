@@ -1,0 +1,41 @@
+{
+  "manifest_version": 3,
+  "name": "Kevin-OS Live Co-Pilot (Vivaldi)",
+  "version": "1.0.0",
+  "description": "Live steerable Gemini Vision & Computer Use Co-Pilot inside your real Vivaldi browser — Elentra file collection, Canadian deal & coupon hunting, and automatic OneDrive + Google Drive filing.",
+  "icons": {
+    "32": "icons/icon32.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "Open Kevin-OS Live Co-Pilot (Alt+Shift+K)",
+    "default_icon": {
+      "32": "icons/icon32.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "permissions": [
+    "activeTab",
+    "tabs",
+    "scripting",
+    "debugger",
+    "downloads",
+    "storage",
+    "windows"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+K"
+      },
+      "description": "Open Kevin-OS Live Co-Pilot"
+    }
+  }
+}
