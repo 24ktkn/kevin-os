@@ -78,7 +78,7 @@ Return ONLY a raw JSON object with this exact schema:
         jsonMode: true,
       }),
       new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('Weekly review AI timed out')), 14_000)
+        setTimeout(() => reject(new Error('Weekly review AI timed out')), 24_000)
       ),
     ]);
     const parsed = parseGeminiJson<{

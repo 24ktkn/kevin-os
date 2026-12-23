@@ -18,9 +18,13 @@ export interface NtfyPushResult {
 }
 
 export async function generateCoachNoteWithAI(brief: MorningBriefPayload): Promise<string> {
+  const classPhrase =
+    brief.classesToday.length > 0
+      ? `around your ${brief.classesToday.length} class${brief.classesToday.length === 1 ? '' : 'es'} today`
+      : 'on your open schedule today';
   const fallback = brief.taper.inTaperMode
-    ? `Exam Taper Mode is active (${brief.taper.nextMajorExam} in ${brief.taper.daysUntil}d). Protect your ${brief.anki?.dueRemaining || 0} Anki reviews (~${brief.anki?.estimatedMins || 0}m) first around your ${brief.classesToday.length} class(es) today.`
-    : `Readiness is ${brief.readiness?.score ?? '—'}/100 (${brief.readiness?.sleepDuration || 'sleep N/A'}). Knock out ${brief.anki?.dueRemaining || 0} Anki due cards (~${brief.anki?.estimatedMins || 0}m) and ${brief.tasksTodayCount} planned task(s) around ${brief.classesToday.length} class(es).`;
+    ? `Exam Taper Mode is active (${brief.taper.nextMajorExam} in ${brief.taper.daysUntil}d). Protect your ${brief.anki?.dueRemaining || 0} Anki reviews (~${brief.anki?.estimatedMins || 0}m) first ${classPhrase}.`
+    : `Readiness is ${brief.readiness?.score ?? '—'}/100 (${brief.readiness?.sleepDuration || 'sleep N/A'}). Knock out ${brief.anki?.dueRemaining || 0} Anki due cards (~${brief.anki?.estimatedMins || 0}m) and ${brief.tasksTodayCount} planned task${brief.tasksTodayCount === 1 ? '' : 's'} ${classPhrase}.`;
 
   const prompt = `You are Kevin-OS Morning Coach for Kevin Nguyen (Schulich medical student).
 Write a crisp, motivating 2-to-3 sentence morning game plan based on today's exact numbers (no bullet spam, no greetings fluff):
@@ -47,7 +51,7 @@ Write a crisp, motivating 2-to-3 sentence morning game plan based on today's exa
         temperature: 0.35,
       }),
       new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('Morning coach AI timed out')), 12_000)
+        setTimeout(() => reject(new Error('Morning coach AI timed out')), 22_000)
       ),
     ]);
     const text = res.text?.trim();
