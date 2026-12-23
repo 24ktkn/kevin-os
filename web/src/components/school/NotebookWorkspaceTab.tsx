@@ -32,6 +32,7 @@ import {
   Search,
   Sparkles,
   Tag,
+  Trash2,
   Upload,
   Video,
   X,
@@ -405,6 +406,8 @@ export default function NotebookWorkspaceTab({
   const [slideZoom, setSlideZoom] = useState<number>(100);
   const [inResourceFilter, setInResourceFilter] = useState('');
   const [uploadingFile, setUploadingFile] = useState(false);
+  const [deletingMaterialId, setDeletingMaterialId] = useState<string | null>(null);
+  const [excludedPrewriteIds, setExcludedPrewriteIds] = useState<string[]>([]);
   const [reassignMaterial, setReassignMaterial] = useState<SchoolMaterial | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const slideRefs = useRef<Record<number, HTMLDivElement | null>>({});
@@ -481,6 +484,7 @@ export default function NotebookWorkspaceTab({
       setWorkspaceError(null);
       setWorkspaceStatus(null);
       setInResourceFilter('');
+      setExcludedPrewriteIds([]);
       setLoadingNotes(true);
 
       try {
@@ -1065,6 +1069,7 @@ export default function NotebookWorkspaceTab({
           action: 'write_session_notes',
           sessionId: selectedSession.id,
           runAnkiAudit: selectedSession.category === 'module',
+          excludeMaterialIds: excludedPrewriteIds,
         }),
       });
       const data = await res.json();
@@ -1076,6 +1081,53 @@ export default function NotebookWorkspaceTab({
       }
     } finally {
       setPrewritingNotes(false);
+    }
+  };
+
+  const toggleExcludeFromPrewrite = (matId: string) => {
+    setExcludedPrewriteIds((prev) =>
+      prev.includes(matId) ? prev.filter((id) => id !== matId) : [...prev, matId]
+    );
+  };
+
+  const handleDeleteMaterial = async (mat: SchoolMaterial) => {
+    if (!selectedSession || deletingMaterialId) return;
+    const confirmed = window.confirm(
+      `Remove "${mat.file_name}" from "${selectedSession.title}"?\n\nThis unlinks it from this lecture (and excludes it from Pre-Write & Vault) without deleting your local OneDrive file.`
+    );
+    if (!confirmed) return;
+
+    setDeletingMaterialId(mat.id);
+    setWorkspaceError(null);
+    setWorkspaceStatus(null);
+    try {
+      const res = await fetch(`/api/school/materials?id=${encodeURIComponent(mat.id)}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || 'Could not remove file.');
+      }
+      setMaterials((prev) => {
+        const remaining = prev.filter((m) => m.id !== mat.id);
+        if (activeMaterialId === mat.id) {
+          setActiveMaterialId(remaining[0]?.id || '');
+        }
+        return remaining;
+      });
+      setExcludedPrewriteIds((prev) => prev.filter((id) => id !== mat.id));
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === selectedSession.id
+            ? { ...s, material_count: Math.max(0, (s.material_count || 1) - 1) }
+            : s
+        )
+      );
+      setWorkspaceStatus(`Removed "${mat.file_name}" from this lecture.`);
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : 'Failed to remove file.');
+    } finally {
+      setDeletingMaterialId(null);
     }
   };
 
@@ -2063,34 +2115,59 @@ export default function NotebookWorkspaceTab({
               ) : (
                 materials.map((m) => {
                   const isAct = activeMaterial?.id === m.id;
+                  const isExcluded = excludedPrewriteIds.includes(m.id);
                   return (
-                    <button
+                    <div
                       key={m.id}
-                      type="button"
-                      onClick={() => {
-                        setActiveMaterialId(m.id);
-                        const hasSlides = Array.isArray(m.slides_json) && m.slides_json.length > 0;
-                        setResourceViewMode(hasSlides ? 'slides' : getEmbeddableFileUrl(m) ? 'embed' : 'slides');
-                      }}
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium whitespace-nowrap border transition cursor-pointer ${
+                      className={`group inline-flex items-center rounded-lg border transition shrink-0 ${
                         isAct
                           ? 'bg-cyan-500/20 border-cyan-500/45 text-white'
                           : 'bg-[#0B0C12] border-zinc-800 text-zinc-400 hover:text-zinc-200'
-                      }`}
+                      } ${isExcluded ? 'opacity-65 border-dashed border-amber-500/45' : ''}`}
                     >
-                      {m.file_type === 'pptx' ? (
-                        <FileSpreadsheet className="h-3 w-3 text-amber-300" />
-                      ) : m.file_type === 'transcript_srt' || m.file_type === 'transcript_txt' ? (
-                        <Video className="h-3 w-3 text-violet-300" />
-                      ) : (
-                        <FileText
-                          className={`h-3 w-3 ${
-                            m.file_type === 'reading' ? 'text-amber-300' : 'text-cyan-300'
-                          }`}
-                        />
-                      )}
-                      <span className="max-w-[160px] truncate">{m.file_name}</span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveMaterialId(m.id);
+                          const hasSlides = Array.isArray(m.slides_json) && m.slides_json.length > 0;
+                          setResourceViewMode(hasSlides ? 'slides' : getEmbeddableFileUrl(m) ? 'embed' : 'slides');
+                        }}
+                        className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer"
+                        title={
+                          isExcluded
+                            ? `${m.file_name} (Excluded from Pre-Write)`
+                            : m.file_name
+                        }
+                      >
+                        {m.file_type === 'pptx' ? (
+                          <FileSpreadsheet className="h-3 w-3 text-amber-300" />
+                        ) : m.file_type === 'transcript_srt' || m.file_type === 'transcript_txt' ? (
+                          <Video className="h-3 w-3 text-violet-300" />
+                        ) : (
+                          <FileText
+                            className={`h-3 w-3 ${
+                              m.file_type === 'reading' ? 'text-amber-300' : 'text-cyan-300'
+                            }`}
+                          />
+                        )}
+                        <span className={`max-w-[150px] truncate ${isExcluded ? 'line-through' : ''}`}>
+                          {m.file_name}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingMaterialId === m.id}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleDeleteMaterial(m);
+                        }}
+                        className="pr-1.5 pl-0.5 py-1 text-zinc-500 hover:text-rose-400 disabled:opacity-40 cursor-pointer"
+                        title={`Remove "${m.file_name}" from this lecture`}
+                        aria-label={`Remove ${m.file_name}`}
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
                   );
                 })
               )}
@@ -2228,12 +2305,40 @@ export default function NotebookWorkspaceTab({
                     </button>
                     <button
                       type="button"
+                      onClick={() => toggleExcludeFromPrewrite(activeMaterial.id)}
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[10px] font-semibold cursor-pointer ${
+                        excludedPrewriteIds.includes(activeMaterial.id)
+                          ? 'bg-zinc-900 border-amber-500/45 text-amber-300 hover:bg-amber-500/15'
+                          : 'bg-emerald-500/12 border-emerald-500/35 text-emerald-200 hover:bg-emerald-500/22'
+                      }`}
+                      title={
+                        excludedPrewriteIds.includes(activeMaterial.id)
+                          ? 'Currently SKIPPED during Pre-Write — click to re-include'
+                          : 'Included in Pre-Write — click to keep attached while skipping it when pre-writing notes'
+                      }
+                    >
+                      <span>
+                        {excludedPrewriteIds.includes(activeMaterial.id) ? '⊘ Skip Pre-Write' : '✓ In Pre-Write'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setReassignMaterial(activeMaterial)}
                       className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/28 border border-amber-400/40 text-[10px] font-semibold text-amber-200 cursor-pointer"
                       title="Move/reassign this file to a different lecture or module card"
                     >
                       <ArrowLeftRight className="h-3 w-3" />
                       <span>Move</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deletingMaterialId === activeMaterial.id}
+                      onClick={() => void handleDeleteMaterial(activeMaterial)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/28 border border-rose-500/40 text-[10px] font-semibold text-rose-200 disabled:opacity-40 cursor-pointer"
+                      title="Remove this file from the lecture (does not delete your local OneDrive file)"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      <span>{deletingMaterialId === activeMaterial.id ? 'Removing...' : 'Remove'}</span>
                     </button>
                   </>
                 )}

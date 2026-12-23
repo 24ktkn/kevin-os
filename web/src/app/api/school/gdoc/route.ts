@@ -188,6 +188,7 @@ export async function POST(req: NextRequest) {
       runAnkiAudit?: boolean;
       deckFilter?: string;
       overrideModel?: string;
+      excludeMaterialIds?: string[];
       // export_notebooklm filters
       blockName?: string;
       weekNumber?: number;
@@ -289,7 +290,13 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const materials = matsRes.data || [];
+      const allMaterials = matsRes.data || [];
+      const excludeSet = new Set(
+        Array.isArray(body.excludeMaterialIds)
+          ? body.excludeMaterialIds.map((id) => String(id || '').trim()).filter(Boolean)
+          : []
+      );
+      const materials = excludeSet.size > 0 ? allMaterials.filter((m) => !excludeSet.has(m.id)) : allMaterials;
       const isCompleted = Boolean(session.status_flags?.completed);
       const headingTitle = formatOneNoteHeadingTitle(session.title, session.category, isCompleted);
 
