@@ -1,0 +1,36 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "src/app/api/schedules/morning-brief/route.ts": {
+      "experimentalTriggers": [
+        {
+          "type": "schedule/v1beta"
+        }
+      ]
+    },
+    "src/app/api/schedules/health-reconcile/route.ts": {
+      "experimentalTriggers": [
+        {
+          "type": "schedule/v1beta"
+        }
+      ]
+    }
+  },
+  "schedules": {
+    "morning-brief": {
+      "schedule": "30 7 * * *",
+      "timezone": "America/New_York",
+      "function": "api/schedules/morning-brief"
+    },
+    "health-reconcile-morning": {
+      "schedule": "15 7 * * *",
+      "timezone": "America/New_York",
+      "function": "api/schedules/health-reconcile"
+    },
+    "health-reconcile-evening": {
+      "schedule": "30 22 * * *",
+      "timezone": "America/New_York",
+      "function": "api/schedules/health-reconcile"
+    }
+  }
+}

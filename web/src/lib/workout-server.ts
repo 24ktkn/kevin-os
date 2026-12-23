@@ -170,7 +170,7 @@ export async function loadBiometricsContext(sb: SupabaseClient): Promise<{
     const { data: bioRows } = await sb
       .from('biometrics')
       .select(
-        'date, sleep_hours, deep_sleep_mins, rem_sleep_mins, hrv, rhr, spo2_pct, steps, workout_duration, workout_calories'
+        'date, sleep_hours, deep_sleep_mins, rem_sleep_mins, sleep_efficiency, hrv, rhr, spo2_pct, skin_temp_delta_c, steps, workout_duration, workout_calories'
       )
       .order('date', { ascending: false })
       .limit(16);
@@ -196,11 +196,16 @@ export async function loadBiometricsContext(sb: SupabaseClient): Promise<{
       rows.map((r) => ({
         date: String(r.date || ''),
         sleep_hours: r.sleep_hours !== null ? Number(r.sleep_hours) : null,
+        deep_sleep_mins: r.deep_sleep_mins !== null && r.deep_sleep_mins !== undefined ? Number(r.deep_sleep_mins) : null,
+        rem_sleep_mins: r.rem_sleep_mins !== null && r.rem_sleep_mins !== undefined ? Number(r.rem_sleep_mins) : null,
+        sleep_efficiency: r.sleep_efficiency !== null && r.sleep_efficiency !== undefined ? Number(r.sleep_efficiency) : null,
         hrv: r.hrv !== null ? Number(r.hrv) : null,
         rhr: r.rhr !== null ? Number(r.rhr) : null,
         steps: r.steps !== null ? Number(r.steps) : null,
         workout_duration: r.workout_duration !== null ? Number(r.workout_duration) : null,
         workout_calories: r.workout_calories !== null ? Number(r.workout_calories) : null,
+        spo2_pct: r.spo2_pct !== null && r.spo2_pct !== undefined ? Number(r.spo2_pct) : null,
+        skin_temp_delta_c: r.skin_temp_delta_c !== null && r.skin_temp_delta_c !== undefined ? Number(r.skin_temp_delta_c) : null,
       }))
     );
 

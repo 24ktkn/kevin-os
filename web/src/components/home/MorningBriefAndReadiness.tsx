@@ -1,12 +1,14 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import Link from 'next/link';
 import {
+  AlertCircle,
   ArrowRight,
   BarChart3,
   Bell,
   Check,
+  CheckCircle2,
   Flame,
   RefreshCw,
   Send,
@@ -22,8 +24,40 @@ interface MorningBriefAndReadinessProps {
   readiness?: ReadinessResult | null;
 }
 
+function formatShortDateLabel(isoDate?: string | null): string | null {
+  if (!isoDate) return null;
+  try {
+    const d = new Date(`${isoDate}T12:00:00`);
+    if (isNaN(d.getTime())) return isoDate;
+    return d.toLocaleDateString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      timeZone: 'America/New_York',
+    });
+  } catch {
+    return isoDate;
+  }
+}
+
+function formatPushedTime(iso?: string | null): string | null {
+  if (!iso) return null;
+  try {
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return null;
+    return d.toLocaleTimeString('en-US', {
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+      timeZone: 'America/New_York',
+    });
+  } catch {
+    return null;
+  }
+}
+
 export default function MorningBriefAndReadiness({ readiness }: MorningBriefAndReadinessProps) {
   const [brief, setBrief] = useState<MorningBriefPayload | null>(null);
+  const [briefError, setBriefError] = useState<string | null>(null);
   const [loadingBrief, setLoadingBrief] = useState(true);
   const [refreshingBrief, setRefreshingBrief] = useState(false);
 
@@ -34,16 +68,30 @@ export default function MorningBriefAndReadiness({ readiness }: MorningBriefAndR
   const [savingSettings, setSavingSettings] = useState(false);
   const [testingPush, setTestingPush] = useState(false);
   const [setupMsg, setSetupMsg] = useState<string | null>(null);
+  const lastReadinessSyncKeyRef = useRef<string>('');
 
   const loadBrief = useCallback(async (refresh = false) => {
     if (refresh) setRefreshingBrief(true);
     else setLoadingBrief(true);
+    setBriefError(null);
     try {
       const [briefRes, settingsRes] = await Promise.all([
-        fetch(`/api/brief/morning${refresh ? '?refresh=true' : ''}`).then((r) => r.json()).catch(() => null),
+        fetch(`/api/brief/morning${refresh ? '?refresh=true' : ''}`)
+          .then(async (r) => {
+            const json = await r.json().catch(() => null);
+            return { ok: r.ok, status: r.status, json };
+          })
+          .catch(() => null),
         fetch('/api/settings').then((r) => r.json()).catch(() => null),
       ]);
-      if (briefRes?.success && briefRes.brief) setBrief(briefRes.brief);
+      if (briefRes?.json?.success && briefRes.json.brief) {
+        setBrief(briefRes.json.brief);
+      } else {
+        setBriefError(
+          briefRes?.json?.error ||
+            (briefRes ? `Morning brief returned HTTP ${briefRes.status}` : 'Could not reach morning brief API.')
+        );
+      }
       if (settingsRes?.success && settingsRes.settings) {
         setNtfyTopic(settingsRes.settings.ntfy_topic || '');
         setWakeCutoff(settingsRes.settings.wake_cutoff_time || '06:00');
@@ -60,6 +108,21 @@ export default function MorningBriefAndReadiness({ readiness }: MorningBriefAndR
     }, 0);
     return () => clearTimeout(t);
   }, [loadBrief]);
+
+  // Keep Morning Brief automatically aligned when fresh Google Health biometrics arrive on Home
+  useEffect(() => {
+    if (loadingBrief || refreshingBrief || !brief || !readiness?.dataDate || readiness.score <= 0) {
+      return;
+    }
+    const sig = `${readiness.dataDate}|${readiness.score}`;
+    const mismatch =
+      brief.readiness?.dataDate !== readiness.dataDate ||
+      brief.readiness?.score !== readiness.score;
+    if (mismatch && lastReadinessSyncKeyRef.current !== sig) {
+      lastReadinessSyncKeyRef.current = sig;
+      void loadBrief(true);
+    }
+  }, [brief, readiness, loadingBrief, refreshingBrief, loadBrief]);
 
   const handleSaveSettings = async () => {
     setSavingSettings(true);
@@ -93,7 +156,7 @@ export default function MorningBriefAndReadiness({ readiness }: MorningBriefAndR
     setTestingPush(true);
     setSetupMsg(null);
     try {
-      // Save topic first so cron uses it at 7:30 AM tomorrow too
+      // Save topic first so 7:30 AM schedule uses it tomorrow too
       await fetch('/api/settings', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -119,6 +182,8 @@ export default function MorningBriefAndReadiness({ readiness }: MorningBriefAndR
 
   const score = readiness?.score ?? brief?.readiness?.score ?? 0;
   const tier = readiness?.tier ?? brief?.readiness?.tier ?? 'Good';
+  const dataDateLabel = formatShortDateLabel(readiness?.dataDate ?? brief?.readiness?.dataDate);
+  const pushedTimeLabel = formatPushedTime(brief?.pushedAt);
   const ringColor =
     score >= 85 ? '#34d399' : score >= 70 ? '#22d3ee' : score >= 55 ? '#fbbf24' : '#fb7185';
   const radius = 36;
@@ -177,18 +242,23 @@ export default function MorningBriefAndReadiness({ readiness }: MorningBriefAndR
               <span className="text-xs font-bold uppercase tracking-wider text-cyan-300">
                 Daily Readiness Score
               </span>
-              {readiness?.baselines?.avgHrv14d && (
-                <span className="text-[10px] font-mono text-zinc-500">
-                  14d HRV {readiness.baselines.avgHrv14d}ms
-                </span>
-              )}
+              <div className="flex items-center gap-1.5 text-[10px] font-mono text-zinc-500">
+                {dataDateLabel && (
+                  <span className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-400">
+                    {dataDateLabel}
+                  </span>
+                )}
+                {readiness?.baselines?.avgHrv14d && (
+                  <span>14d HRV {readiness.baselines.avgHrv14d}ms</span>
+                )}
+              </div>
             </div>
             <div className="text-sm font-semibold text-white">
               {readiness?.headline || 'Calculating Readiness...'}
             </div>
             <p className="text-[11px] text-zinc-400 leading-relaxed line-clamp-2">
               {readiness?.recommendation ||
-                'Derived from Sleep, HRV vs 14d baseline, RHR deviation, and training load.'}
+                'Derived from Sleep stages & balance, HRV vs 14d baseline, RHR/temp vitals, and training load.'}
             </p>
             {readiness && readiness.score > 0 && (
               <div className="flex flex-wrap gap-1.5 pt-0.5 text-[10px] font-mono text-zinc-400">
@@ -219,9 +289,16 @@ export default function MorningBriefAndReadiness({ readiness }: MorningBriefAndR
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-sm font-bold text-white">7:30 AM Morning Brief</h2>
-                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
-                    {ntfyTopic ? `ntfy: ${ntfyTopic}` : 'ntfy.sh ready'}
-                  </span>
+                  {brief?.pushedViaNtfy ? (
+                    <span className="inline-flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                      <CheckCircle2 className="h-2.5 w-2.5" />
+                      {pushedTimeLabel ? `Pushed ${pushedTimeLabel}` : 'Pushed today'}
+                    </span>
+                  ) : (
+                    <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                      {ntfyTopic ? `ntfy: ${ntfyTopic} · pending` : 'ntfy.sh not set'}
+                    </span>
+                  )}
                 </div>
                 <p className="text-[11px] text-zinc-400">
                   {brief?.headline || 'Daily readiness, Schulich classes & Anki game plan'}
@@ -262,6 +339,11 @@ export default function MorningBriefAndReadiness({ readiness }: MorningBriefAndR
 
           {loadingBrief ? (
             <div className="text-xs text-zinc-500 py-2">Loading today&apos;s morning brief...</div>
+          ) : briefError ? (
+            <div className="flex items-center gap-2 text-xs text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg px-2.5 py-2">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              <span>{briefError}</span>
+            </div>
           ) : (
             <div className="space-y-2">
               <p className="text-xs text-zinc-200 leading-relaxed">

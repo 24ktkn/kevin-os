@@ -130,14 +130,16 @@ export async function GET(req: NextRequest) {
           const workoutDur = parseFloat(String(target.workout_duration || '0')) || 0;
 
           // Compute Daily Readiness Score (0-100) using rolling 14-day personal biometrics baseline
-          const { data: recent15 } = await sb
+          const { data: recent16 } = await sb
             .from('biometrics')
-            .select('date, sleep_hours, hrv, rhr, steps, workout_duration, workout_calories')
+            .select(
+              'date, sleep_hours, deep_sleep_mins, rem_sleep_mins, sleep_efficiency, hrv, rhr, steps, workout_duration, workout_calories, spo2_pct, skin_temp_delta_c'
+            )
             .lte('date', rawDateStr)
             .order('date', { ascending: false })
-            .limit(15);
+            .limit(16);
 
-          const readiness = computeDailyReadiness(recent15 || [target]);
+          const readiness = computeDailyReadiness(recent16 || [target]);
 
           return NextResponse.json({
             success: true,

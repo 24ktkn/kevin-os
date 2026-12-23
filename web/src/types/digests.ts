@@ -11,6 +11,8 @@ export interface MorningBriefPayload {
     hrv: number;
     rhr: number;
     wakeTime: string;
+    dataDate?: string | null;
+    biometricsUpdatedAt?: string | null;
   } | null;
   anki: {
     dueRemaining: number;

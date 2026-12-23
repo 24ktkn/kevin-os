@@ -4,12 +4,11 @@ import { addDaysToDateStr, getTodayDateStr } from '@/lib/date-utils';
 import { computeDailyReadiness } from '@/lib/readiness';
 import { getDetectedElentraExams } from '@/lib/elentra-exams';
 import { isMissingAnkiTableError } from '@/lib/anki-utils';
+import { parseGeminiJson, runGeminiInteraction } from '@/lib/gemini-client';
 import { WeeklyExecutiveReview } from '@/types/digests';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
-
-const GEMINI_MODELS = ['gemini-flash-lite-latest', 'gemini-2.5-flash', 'gemini-flash-latest'];
 
 function computeGrade(score: number): WeeklyExecutiveReview['overallGrade'] {
   if (score >= 92) return 'A+';
@@ -70,48 +69,40 @@ Return ONLY a raw JSON object with this exact schema:
   "nextWeekAdjustments": ["3 concrete, actionable moves for next week"]
 }`;
 
-  for (const model of GEMINI_MODELS) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10_000);
-    try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: {
-              temperature: 0.3,
-              responseMimeType: 'application/json',
-            },
-          }),
-          signal: controller.signal,
-        }
-      );
-      if (!res.ok) continue;
-      const data = await res.json();
-      const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-      const cleaned = raw.replace(/```json\s*/g, '').replace(/```\s*/g, '').trim();
-      const parsed = JSON.parse(cleaned);
-      if (parsed?.headline && parsed?.executiveSummary) {
-        return {
-          headline: String(parsed.headline),
-          executiveSummary: String(parsed.executiveSummary),
-          wins: Array.isArray(parsed.wins) ? parsed.wins.map(String).slice(0, 4) : fallback.wins,
-          watchouts: Array.isArray(parsed.watchouts)
-            ? parsed.watchouts.map(String).slice(0, 3)
-            : fallback.watchouts,
-          nextWeekAdjustments: Array.isArray(parsed.nextWeekAdjustments)
-            ? parsed.nextWeekAdjustments.map(String).slice(0, 4)
-            : fallback.nextWeekAdjustments,
-        };
-      }
-    } catch {
-      // next model
-    } finally {
-      clearTimeout(timer);
+  try {
+    const aiRes = await Promise.race([
+      runGeminiInteraction({
+        tier: 'in_app',
+        input: prompt,
+        temperature: 0.3,
+        jsonMode: true,
+      }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Weekly review AI timed out')), 14_000)
+      ),
+    ]);
+    const parsed = parseGeminiJson<{
+      headline?: string;
+      executiveSummary?: string;
+      wins?: unknown[];
+      watchouts?: unknown[];
+      nextWeekAdjustments?: unknown[];
+    }>(aiRes.text);
+    if (parsed?.headline && parsed?.executiveSummary) {
+      return {
+        headline: String(parsed.headline),
+        executiveSummary: String(parsed.executiveSummary),
+        wins: Array.isArray(parsed.wins) ? parsed.wins.map(String).slice(0, 4) : fallback.wins,
+        watchouts: Array.isArray(parsed.watchouts)
+          ? parsed.watchouts.map(String).slice(0, 3)
+          : fallback.watchouts,
+        nextWeekAdjustments: Array.isArray(parsed.nextWeekAdjustments)
+          ? parsed.nextWeekAdjustments.map(String).slice(0, 4)
+          : fallback.nextWeekAdjustments,
+      };
     }
+  } catch {
+    // fall back deterministically
   }
   return fallback;
 }
@@ -156,10 +147,12 @@ async function generateWeeklyReview(weekEnd: string): Promise<WeeklyExecutiveRev
     sb
       ? sb
           .from('biometrics')
-          .select('date, sleep_hours, hrv, rhr, steps, bodyweight, workout_duration, workout_calories')
+          .select(
+            'date, sleep_hours, deep_sleep_mins, rem_sleep_mins, sleep_efficiency, hrv, rhr, steps, bodyweight, workout_duration, workout_calories, spo2_pct, skin_temp_delta_c'
+          )
           .lte('date', weekEnd)
           .order('date', { ascending: false })
-          .limit(21)
+          .limit(22)
       : Promise.resolve({ data: [] }),
     sb
       ? sb
@@ -228,12 +221,17 @@ async function generateWeeklyReview(weekEnd: string): Promise<WeeklyExecutiveRev
   const allBioNewestFirst = (bioRes?.data || []) as Array<{
     date: string;
     sleep_hours?: number | null;
+    deep_sleep_mins?: number | null;
+    rem_sleep_mins?: number | null;
+    sleep_efficiency?: number | null;
     hrv?: number | null;
     rhr?: number | null;
     steps?: number | null;
     bodyweight?: number | null;
     workout_duration?: number | null;
     workout_calories?: number | null;
+    spo2_pct?: number | null;
+    skin_temp_delta_c?: number | null;
   }>;
   const weekBio = allBioNewestFirst.filter((b) => b.date >= weekStart && b.date <= weekEnd);
   const avgNum = (vals: number[]) =>
