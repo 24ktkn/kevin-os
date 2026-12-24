@@ -8,6 +8,7 @@ import {
   GDOCS_OAUTH_SCOPES,
   ParsedGdocSessionSection,
   SemesterMasterDocConfig,
+  deleteSessionSectionFromTab,
   ensureBlockDocCapacityForWeek,
   getAllDocumentIdsForSemester,
   getGoogleDocsAndDriveClients,
@@ -179,12 +180,14 @@ export async function POST(req: NextRequest) {
         | 'audit_anki_from_red'
         | 'pull_session_section'
         | 'save_workspace_notes'
-        | 'sync_session_heading';
+        | 'sync_session_heading'
+        | 'delete_session_notes';
       semesterKey?: 'winter-2027' | 'fall-2026' | 'all';
       blockShortCode?: string;
       existingDocumentId?: string;
       sessionId?: string;
       customMarkdown?: string;
+      customInstructions?: string;
       runAnkiAudit?: boolean;
       deckFilter?: string;
       overrideModel?: string;
@@ -321,16 +324,19 @@ export async function POST(req: NextRequest) {
       let modelUsed = body.customMarkdown ? 'antigravity-frontier' : 'gemini-4-hydrogen';
 
       if (!noteBodyMarkdown) {
-        // Cleanly separate Core Slides/Notes, Embedded Module Web Text, Panopto Transcripts, and Supplemental Readings!
+        // Cleanly separate Core Slides/Notes, Embedded Module Web Text, Panopto Transcripts, Supplemental Readings,
+        // AND build a verified catalog of rendered slide figure imageUrls so Gemini can embed key visuals inline!
         const slideBlocks: string[] = [];
         const moduleTextBlocks: string[] = [];
         const transcriptBlocks: string[] = [];
         const readingBlocks: string[] = [];
+        const visualFigureCatalog: Array<{ slideNumber: number; fileName: string; hint: string; imageUrl: string; isDiagram: boolean }> = [];
+        const validSlideImageUrls = new Set<string>();
 
         for (const m of materials) {
           if (m.file_type === 'module_txt') {
             if (m.extracted_text) {
-              moduleTextBlocks.push(`=== Embedded Module Content (${m.file_name}) ===\n${String(m.extracted_text).slice(0, 14000)}`);
+              moduleTextBlocks.push(`=== Embedded Module Content (${m.file_name}) ===\n${String(m.extracted_text).slice(0, 18000)}`);
             }
           } else if (m.file_type === 'reading') {
             const readingText =
@@ -339,71 +345,124 @@ export async function POST(req: NextRequest) {
                 ? (m.slides_json as SlideAsset[]).map((sl) => sl.text).join('\n')
                 : '');
             if (readingText) {
-              readingBlocks.push(`=== Supplemental Reading / Case (${m.file_name}) ===\n${String(readingText).slice(0, 8000)}`);
+              readingBlocks.push(`=== Supplemental Reading / Case (${m.file_name}) ===\n${String(readingText).slice(0, 10000)}`);
             }
           } else if (Array.isArray(m.slides_json) && m.slides_json.length > 0) {
             slideBlocks.push(`=== Slide Deck: ${m.file_name} ===`);
-            for (const sl of (m.slides_json as SlideAsset[]).slice(0, 80)) {
+            for (const sl of (m.slides_json as SlideAsset[]).slice(0, 90)) {
               slideBlocks.push(
                 `[Slide ${sl.slideNumber}] ${sl.text}${sl.ocrText ? ` | Diagram OCR: ${sl.ocrText}` : ''}`
               );
+              if (sl.imageUrl && /^https?:\/\//i.test(sl.imageUrl)) {
+                validSlideImageUrls.add(sl.imageUrl);
+                const cleanHint = String(sl.text || sl.caption || `Slide ${sl.slideNumber}`)
+                  .replace(/\s+/g, ' ')
+                  .trim()
+                  .slice(0, 110);
+                // Skip obvious title / conflict-of-interest / contact slides when suggesting diagrams
+                if (!/conflict of interest|disclosure|e-?mail|questions\??$/i.test(cleanHint)) {
+                  visualFigureCatalog.push({
+                    slideNumber: sl.slideNumber,
+                    fileName: m.file_name,
+                    hint: cleanHint,
+                    imageUrl: sl.imageUrl,
+                    isDiagram: Boolean(sl.isDiagram),
+                  });
+                }
+              }
             }
           } else if (m.extracted_text && m.file_type !== 'transcript_srt' && m.file_type !== 'transcript_txt') {
-            slideBlocks.push(`=== ${m.file_name} ===\n${String(m.extracted_text).slice(0, 18000)}`);
+            slideBlocks.push(`=== Companion Notes / Handout: ${m.file_name} ===\n${String(m.extracted_text).slice(0, 24000)}`);
           }
 
           if (Array.isArray(m.transcript_segments) && m.transcript_segments.length > 0) {
-            for (const seg of (m.transcript_segments as TranscriptSegment[]).slice(0, 75)) {
+            for (const seg of (m.transcript_segments as TranscriptSegment[]).slice(0, 140)) {
               transcriptBlocks.push(`[${seg.timeStr}] ${seg.text}`);
             }
           } else if (m.file_type === 'transcript_txt' && m.extracted_text) {
-            transcriptBlocks.push(String(m.extracted_text).slice(0, 14000));
+            transcriptBlocks.push(String(m.extracted_text).slice(0, 22000));
           }
         }
 
         const isGroupAssignment = session.category === 'dssg' || session.category === 'isgl';
         const combinedPrimaryParts = [
-          slideBlocks.length > 0 ? slideBlocks.join('\n').slice(0, 32000) : '',
-          moduleTextBlocks.length > 0 ? moduleTextBlocks.join('\n\n').slice(0, 10000) : '',
+          slideBlocks.length > 0 ? slideBlocks.join('\n').slice(0, 44000) : '',
+          moduleTextBlocks.length > 0 ? moduleTextBlocks.join('\n\n').slice(0, 14000) : '',
         ].filter(Boolean);
 
         const sourceContext =
           combinedPrimaryParts.length > 0
             ? combinedPrimaryParts.join('\n\n')
-            : `No slide file uploaded yet — draft concise high-yield Canadian medical school (Schulich UWO / MCC) prep notes directly targeting the session title "${session.title}" in ${placement.blockName}. Mark any facts needing slide confirmation with [Verify on slides].`;
+            : `No slide file uploaded yet — draft thorough high-yield Canadian medical school (Schulich UWO / MCC) prep notes directly targeting the session title "${session.title}" in ${placement.blockName}. Mark any facts needing slide confirmation with [Verify on slides].`;
 
         const supplementalContext =
           readingBlocks.length > 0
-            ? `\nSUPPLEMENTAL READINGS / CASE REPORTS (secondary context — prioritize lecture slides, module text & Panopto transcript for core examinable content):\n${readingBlocks.join('\n\n').slice(0, 10000)}`
+            ? `\nSUPPLEMENTAL READINGS / CASE REPORTS (secondary context — prioritize lecture slides, companion handouts, module text & Panopto transcript for core examinable content):\n${readingBlocks.join('\n\n').slice(0, 10000)}`
             : '';
 
+        const visualCatalogContext =
+          visualFigureCatalog.length > 0
+            ? `\nAVAILABLE VISUAL SLIDE FIGURES (real uploaded slide images — embed 3 to 6 of the highest-yield diagram/chart/waveform/anatomy slides inline using EXACT markdown \`![Slide N: Clear Descriptive Caption](EXACT_URL)\`):\n${visualFigureCatalog
+                .slice(0, 28)
+                .map(
+                  (v) =>
+                    `- [Slide ${v.slideNumber}]${v.isDiagram ? ' (DIAGRAM/FIGURE)' : ''} "${v.hint}" -> ${v.imageUrl}`
+                )
+                .join('\n')}`
+            : '';
+
+        const extraSteering = body.customInstructions?.trim()
+          ? `\nKEVIN'S SPECIFIC REWRITE INSTRUCTIONS (FOLLOW CLOSELY):\n${body.customInstructions.trim()}\n`
+          : '';
+
         const prompt = isGroupAssignment
-          ? `You are writing Kevin Nguyen's ${session.category.toUpperCase()} study prep (Schulich Medicine UWO, ${placement.blockName}, Week ${session.week_number || placement.semesterWeekNumber}) directly into his Google Doc.
+          ? `You are writing Kevin Nguyen's comprehensive ${session.category.toUpperCase()} study prep (Schulich Medicine UWO, ${placement.blockName}, Week ${session.week_number || placement.semesterWeekNumber}) modeled after Maggie's Med Notes clarity + Kevin's structured Schulich template.
 
 SESSION: ${session.title}
 MATERIALS / CASE PROMPT:
-${sourceContext}${supplementalContext}
+${sourceContext}${supplementalContext}${visualCatalogContext}${extraSteering}
 
-FORMAT RULES (STRICT — MATCHES KEVIN'S ONENOTE + GOOGLE DOCS WORKFLOW):
-1. Do NOT output an H1 (#) title (already added above). Start with ## Headings per question/learning objective.
-2. Use crisp bulleted form with **bolded key terms**, mechanisms, Canadian guidelines (CCS/CTS/CAG/CUA/MCC), differentials, and management steps.
-3. Include slide citations ([Slide N]) where present and cite reputable clinical sources (e.g. UpToDate / CCS / StatPearls / MCC objectives) as markdown links when known, or clear reference labels (NEVER fabricate broken URLs).
-4. Keep prose tight and clean in black text — Kevin will highlight what was actually discussed in small group in RED during class!
-5. Output pure Markdown only (no JSON, no code fences).`
-          : `You are pre-writing Kevin Nguyen's slide-aligned medical school notes (Schulich Medicine UWO, ${placement.blockName}, Week ${session.week_number || placement.semesterWeekNumber}) so he can copy-paste them directly beside each slide in OneNote!
+STYLE & FORMAT RULES (MAGGIE'S MED NOTES + KEVIN'S TEMPLATE):
+1. Do NOT output an H1 (#) title (already added above). Start with a \`> [!check] Objectives\` callout listing the session objectives/questions.
+2. Write **deep, explanatory, mechanism-first notes** (NOT shallow one-line summaries): clear narrative sentences explaining the clinical/physiological *why*, paired with structured nested bullets, **bolded key terms**, exact numeric thresholds, Canadian guidelines (CCS/CTS/CAG/CUA/MCC), differentials, and management steps.
+3. Use Maggie-style callout boxes where genuinely impactful:
+   - \`> [!tip] Key Distinctions\` for comparisons & mental models
+   - \`> [!warning] Red Flags / Critical Pitfalls\` for high-stakes clinical dangers
+   - \`> [!info] Clinical Relevance\` for real-world clinical takeaways
+4. Include at least 1–2 **Markdown comparison tables** (\`| Column | Column |\`) for differentials, workup, or management comparisons, and embed 1–3 relevant slide figures from AVAILABLE VISUAL SLIDE FIGURES if present (NEVER invent image URLs).
+5. Include \`[Slide N]\` citations where relevant. Keep body text black (NO \`<red>\` tags — Kevin marks discussed-in-class points RED himself!).
+6. Output pure Markdown only (no JSON, no wrapping code fences).`
+          : `You are writing Kevin Nguyen's gold-standard medical school notes (Schulich Medicine UWO, ${placement.blockName}, Week ${session.week_number || placement.semesterWeekNumber}) directly modeling **Maggie's Med Notes** depth, clarity, callout boxes, and visual supports combined with **Kevin's personal slide/transcript template**.
 
 SESSION: ${session.title} (${session.category})
-PRIMARY SLIDES, NOTES & EMBEDDED MODULE CONTENT:
+PRIMARY SLIDES, PROFESSOR HANDOUT NOTES & EMBEDDED MODULE CONTENT:
 ${sourceContext}
-${transcriptBlocks.length > 0 ? `\nPANOPTO SPOKEN TRANSCRIPT:\n${transcriptBlocks.join('\n').slice(0, 16000)}` : ''}${supplementalContext}
+${transcriptBlocks.length > 0 ? `\nPANOPTO SPOKEN TRANSCRIPT (MINING THIS CAREFULLY IS ESSENTIAL — capture spoken explanations, clinical warnings, examples, numbers, and professor emphasis!):\n${transcriptBlocks.join('\n').slice(0, 24000)}` : ''}${supplementalContext}${visualCatalogContext}${extraSteering}
 
-FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
-1. Do NOT output an H1 (#) title (added automatically).
-2. Start with a brief **## Objectives & Big Picture** (3–5 crisp bullets).
-3. Then write **slide-by-slide aligned notes** using clear **## [Slide X] Topic Heading** (or logical topic headings matching the slide flow) with compact explanatory sentences + concise nested bullets and **bolded key terms** — matching clean scannable OneNote study notes (zero fluff, high-yield mechanisms, lab thresholds, drug classes, red flags, embedded module self-check takeaways, and Panopto [mm:ss] pearls if transcript provided).
-4. If supplemental readings/case reports were attached, include at most a short **## Supplemental Case / Reading Pearls** note at the bottom (never mistake a case report for the core lecture slides!).
-5. End with **## Quick High-Yield Summary & Don't Confuse** (3–5 rapid-review pearls).
-6. Output pure Markdown only (no JSON, no code fences).`;
+CRITICAL DEPTH & STYLE RULES (EMULATE MAGGIE'S MED NOTES + KEVIN'S TEMPLATE):
+1. **NO ROTE SUMMARIZATION — PRESERVE FULL TEACHABLE DETAIL:**
+   - Do NOT write terse, stripped-down slide outlines. Explain mechanisms clearly in readable prose sentences paired with crisp nested mechanism bullets (showing exact causal chains like \`Na+/K+ pump removes 3 Na+ for 2 K+ -> net loss of 1 positive charge\`).
+   - Capture ALL specific details from BOTH the slides, companion professor Word/PDF handouts, AND the Panopto spoken transcript — exact numeric values (mV, mEq/L, seconds, bpm, ratios, refractory durations), ion channels, anatomical pathways, clinical analogies/examples (e.g., heart transplants lacking re-innervation, pacemaker lead insertion via subclavian vein + ICD capabilities), and subtle professor pearls!
+   - Preserve inline \`[Slide N]\` citations naturally inside sentences/headings so Kevin can jump straight to that exact slide, and cite \`[mm:ss]\` when quoting a standout spoken Panopto pearl.
+2. **EXACT MAGGIE'S MED NOTES STRUCTURE & CALLOUT BOXES:**
+   - Do NOT output an H1 (#) title (added automatically).
+   - Start IMMEDIATELY with an Objectives callout box:
+     \`> [!check] Objectives\`
+     \`> - ...\` (listing every learning objective from the slides/module).
+   - Right after Objectives (when comparing systems or introducing a big-picture contrast), include a \`> [!tip] Key Distinctions / Big Picture\` callout synthesizing the overarching mental model!
+   - Organize the body into clear logical conceptual sections (\`## Major Topic\`, \`### Subtopic\`, and \`#### Named Phase / Component\` — e.g. \`#### Phase 0 = Depolarization\`, \`#### Primary Pacemaker (Sinoatrial Node)\`) following the lecture/slide flow.
+   - Use \`> [!warning] ...\` callouts for high-stakes patient safety warnings or classic exam traps emphasized by the lecturer (e.g. \`> [!warning] BE CAREFUL WITH POTASSIUM\`).
+   - Use \`> [!info] Clinical Relevance\` callouts for clinical applications from slides, companion handouts, or Panopto (e.g., local anesthetics, artificial pacemakers, transplant physiology).
+3. **MANDATORY VISUAL SUPPORTS (INLINE SLIDE FIGURES + COMPARISON TABLES):**
+   - **Embedded Slide Diagrams / Figures:** From AVAILABLE VISUAL SLIDE FIGURES above, embed **3 to 6 of the highest-yield diagram, graph, waveform, table, or anatomy slides** right under the exact section they illustrate, each on its own line:
+     \`![Slide N: Clear Descriptive Title](EXACT_URL_FROM_CATALOG)\`
+     *(STRICT: ONLY use exact verbatim URLs from AVAILABLE VISUAL SLIDE FIGURES. NEVER invent, shorten, or guess a URL. Skip title/disclosure/email slides.)*
+   - **Markdown Comparison Tables / Charts:** Include **1 to 3 clean Markdown tables** (\`| Feature | ... | ... |\`) to summarize multi-phase mechanisms, ion channels, anatomical/conduction sequences, or key comparisons (e.g. Cardiac vs. Skeletal Muscle Action Potentials, Phases 0–4 Ion Channels, Conduction Pathway Timing & Intrinsic Rates).
+4. **KEVIN'S TEMPLATE CLOSING SECTIONS:**
+   - If the module/slides include embedded self-check or practice questions, add \`## Module Self-Check Questions & Rationales\` with each question, correct answer, and brief explanation of *why*.
+   - If supplemental readings/case reports were attached (and not excluded), add a concise \`## Supplemental Case / Reading Takeaways\` section at the end.
+   - Finish with a crisp \`## Quick High-Yield Review & Don't Confuse\` summary table or bulleted checklist.
+5. Keep body text clean black Markdown (do NOT add \`<red>\` tags — Kevin adds red highlights himself when reviewing in class). Output pure Markdown only (no JSON, no wrapping code fences).`;
 
         const aiRes = await runGeminiInteraction({
           tier: 'heavy',
@@ -412,7 +471,19 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
           temperature: 0.2,
           enableGoogleSearch: isGroupAssignment,
         });
-        noteBodyMarkdown = aiRes.text.trim();
+        // Strip any accidentally fabricated image URLs that weren't in our verified slide image catalog
+        noteBodyMarkdown = aiRes.text
+          .trim()
+          .replace(/^```(?:markdown|md)?\s*\n?/i, '')
+          .replace(/\n?```\s*$/i, '')
+          .split('\n')
+          .filter((line) => {
+            const mImg = line.trim().match(/^!\[[^\]]*\]\((https?:\/\/[^\s)]+)\)$/);
+            if (!mImg) return true;
+            return validSlideImageUrls.has(mImg[1]);
+          })
+          .join('\n')
+          .trim();
         modelUsed = aiRes.modelUsed;
       }
 
@@ -551,6 +622,87 @@ FORMAT RULES (EXACT ONENOTE SIDE-BY-SIDE LAYOUT):
         message: `Wrote "${headingTitle}" into Google Doc (${targetTab.tabTitle})${
           ankiAuditSummary?.success ? ' + staged Anki deck audit in Approval Inbox!' : '!'
         }${splitNotice ? ` ${splitNotice}` : ''}`,
+      });
+    }
+
+    // 2B. Delete a Session's Pre-Written Note cleanly from BOTH Google Docs AND Kevin-OS (so Kevin can rewrite fresh!)
+    if (body.action === 'delete_session_notes') {
+      if (!body.sessionId) {
+        return NextResponse.json({ success: false, error: 'sessionId is required.' }, { status: 400 });
+      }
+
+      const [sessRes, nbRes, store] = await Promise.all([
+        sb.from('school_sessions').select('*').eq('id', body.sessionId).maybeSingle(),
+        sb.from('school_notebooks').select('id').eq('session_id', body.sessionId).maybeSingle(),
+        loadSemesterGdocStore(),
+      ]);
+
+      const session = sessRes.data;
+      if (!session) {
+        return NextResponse.json({ success: false, error: 'Session not found.' }, { status: 404 });
+      }
+
+      let deletedFromGdoc = false;
+      try {
+        const { docs, connected } = await getGoogleDocsAndDriveClients();
+        const placement = classifySchulichSession(session.session_date, session.title);
+        const targetSem: 'winter-2027' | 'fall-2026' =
+          placement.semesterKey === 'fall-2026' ? 'fall-2026' : 'winter-2027';
+        const docCfg = store.bySemester[targetSem];
+        if (connected && docs && docCfg) {
+          const targetTab = resolveTabForSession(
+            docCfg,
+            placement.blockShortCode,
+            session.week_number || placement.semesterWeekNumber,
+            session
+          );
+          if (targetTab) {
+            const delRes = await deleteSessionSectionFromTab({
+              docs,
+              documentId: targetTab.documentId,
+              tabId: targetTab.tabId,
+              sessionTitle: session.title,
+              weekTitle: targetTab.tabTitle,
+            });
+            deletedFromGdoc = delRes.deleted;
+          }
+        }
+      } catch (gErr) {
+        console.warn('[GDoc Delete] Non-fatal Google Docs delete warning:', gErr);
+      }
+
+      if (nbRes.data?.id) {
+        await sb
+          .from('school_knowledge_chunks')
+          .delete()
+          .eq('source_id', nbRes.data.id)
+          .eq('source_type', 'notebook');
+        await sb.from('school_notebooks').delete().eq('id', nbRes.data.id);
+      } else {
+        await sb
+          .from('school_knowledge_chunks')
+          .delete()
+          .eq('session_id', session.id)
+          .eq('source_type', 'notebook');
+      }
+
+      await sb
+        .from('school_sessions')
+        .update({
+          status_flags: {
+            ...(session.status_flags || {}),
+            notes_ready: false,
+          },
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', session.id);
+
+      return NextResponse.json({
+        success: true,
+        deletedFromGdoc,
+        message: deletedFromGdoc
+          ? `Deleted pre-written note for "${session.title}" from Kevin-OS & your Master Google Doc — ready to Pre-Write fresh!`
+          : `Cleared note for "${session.title}" from Kevin-OS — ready to Pre-Write fresh!`,
       });
     }
 

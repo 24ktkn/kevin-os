@@ -140,8 +140,11 @@ function renderHighlightedSnippet(text: string, query: string): React.ReactNode 
 }
 
 /**
- * Renders Kevin's Google Doc notes with live <red>...</red> red-text styling,
- * clickable [Slide N] jump chips, AND inline embedded photos / screenshots / slide pages!
+ * Renders Kevin's Google Doc notes in Maggie's Med Notes aesthetic:
+ * - Obsidian/Maggie callout boxes (> [!check], > [!tip], > [!warning], > [!info])
+ * - Responsive Markdown comparison tables (| Col | Col |)
+ * - H1..H4/H6 headings, nested bullets, <red>...</red> highlights, <mark> highlights
+ * - Clickable [Slide N] jump chips & inline embedded slide diagrams / photos!
  */
 function renderAnnotatedNotesPreview(
   md: string,
@@ -153,7 +156,7 @@ function renderAnnotatedNotesPreview(
 
   const renderInline = (raw: string, keyPfx: string): React.ReactNode => {
     const tokens = raw.split(
-      /(<red>[\s\S]+?<\/red>|\*\*[^*]+\*\*|\*[^*]+\*|\[Slide\s+\d+\]|\[[^\]]+\]\(https?:\/\/[^)]+\))/gi
+      /(<red>[\s\S]+?<\/red>|<mark[^>]*>[\s\S]+?<\/mark>|\*\*[^*]+\*\*|\*[^*]+\*|\[Slide\s+\d+\]|\[[^\]]+\]\(https?:\/\/[^)]+\))/gi
     );
     return tokens.map((tok, idx) => {
       if (/^<red>[\s\S]+<\/red>$/i.test(tok)) {
@@ -165,6 +168,24 @@ function renderAnnotatedNotesPreview(
             title="Marked RED — Discussed in Class (Priority #1)"
           >
             {renderInline(inner, `${keyPfx}-r-${idx}`)}
+          </span>
+        );
+      }
+      if (/^<mark[^>]*>[\s\S]+<\/mark>$/i.test(tok)) {
+        const inner = tok.replace(/^<mark[^>]*>|<\/mark>$/gi, '');
+        const isRedMark = /hltr-red/i.test(tok);
+        const isGreenMark = /hltr-green/i.test(tok);
+        const isBlueMark = /hltr-blue/i.test(tok);
+        const cls = isRedMark
+          ? 'bg-rose-500/20 text-rose-200 px-1 rounded'
+          : isGreenMark
+          ? 'bg-emerald-500/20 text-emerald-200 px-1 rounded'
+          : isBlueMark
+          ? 'bg-cyan-500/20 text-cyan-200 px-1 rounded'
+          : 'bg-amber-400/25 text-amber-100 px-1 rounded';
+        return (
+          <span key={`${keyPfx}-${idx}`} className={cls}>
+            {renderInline(inner, `${keyPfx}-m-${idx}`)}
           </span>
         );
       }
@@ -215,106 +236,316 @@ function renderAnnotatedNotesPreview(
     });
   };
 
-  return (
-    <div className="space-y-1.5">
-      {lines.map((line, i) => {
-        const trimmed = line.trim();
-        if (!trimmed) return <div key={i} className="h-2" />;
-
-        // Embedded image line: ![Caption](https://...)
-        const imgMatch = trimmed.match(/^!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)$/);
-        if (imgMatch) {
-          const alt = imgMatch[1].trim() || 'Embedded Image';
-          const url = imgMatch[2];
-          return (
-            <div
-              key={i}
-              className="my-2.5 rounded-xl bg-[#13141F] border border-zinc-800/90 overflow-hidden shadow-md group"
+  const renderEmbeddedImage = (alt: string, url: string, trimmedRaw: string, key: string) => (
+    <div
+      key={key}
+      className="my-2.5 rounded-xl bg-[#13141F] border border-zinc-800/90 overflow-hidden shadow-md group"
+    >
+      <div className="px-3 py-1.5 bg-[#171826] border-b border-zinc-800/80 flex items-center justify-between gap-2 text-[10px]">
+        <span className="text-cyan-300 font-semibold truncate flex items-center gap-1.5">
+          <ImageIcon className="h-3 w-3 shrink-0" />
+          <span className="truncate">{alt}</span>
+        </span>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {onZoomImage && (
+            <button
+              type="button"
+              onClick={() => onZoomImage({ url, alt })}
+              className="text-zinc-400 hover:text-white cursor-pointer"
+              title="Expand full-size"
             >
-              <div className="px-3 py-1.5 bg-[#171826] border-b border-zinc-800/80 flex items-center justify-between gap-2 text-[10px]">
-                <span className="text-cyan-300 font-semibold truncate flex items-center gap-1.5">
-                  <ImageIcon className="h-3 w-3 shrink-0" />
-                  <span className="truncate">{alt}</span>
-                </span>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {onZoomImage && (
-                    <button
-                      type="button"
-                      onClick={() => onZoomImage({ url, alt })}
-                      className="text-zinc-400 hover:text-white cursor-pointer"
-                      title="Expand full-size"
-                    >
-                      Zoom
-                    </button>
-                  )}
-                  {onRemoveImageLine && (
-                    <button
-                      type="button"
-                      onClick={() => onRemoveImageLine(trimmed)}
-                      className="text-rose-400/80 hover:text-rose-200 cursor-pointer"
-                      title="Remove this image from note"
-                    >
-                      × Remove
-                    </button>
-                  )}
-                </div>
-              </div>
-              <div className="bg-white/95 p-1 flex justify-center">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src={url}
-                  alt={alt}
-                  onClick={() => onZoomImage?.({ url, alt })}
-                  className="max-h-[420px] w-auto max-w-full rounded object-contain cursor-zoom-in"
-                  loading="lazy"
-                />
-              </div>
-            </div>
-          );
-        }
-
-        if (trimmed.startsWith('### ')) {
-          return (
-            <h4 key={i} className="text-xs font-bold text-indigo-200 pt-2">
-              {renderInline(trimmed.slice(4), `l-${i}`)}
-            </h4>
-          );
-        }
-        if (trimmed.startsWith('## ')) {
-          return (
-            <h3 key={i} className="text-sm font-bold text-cyan-200 pt-3 pb-1 border-b border-zinc-800/80">
-              {renderInline(trimmed.slice(3), `l-${i}`)}
-            </h3>
-          );
-        }
-        if (trimmed.startsWith('# ')) {
-          return (
-            <h2 key={i} className="text-base font-bold text-white pt-1">
-              {renderInline(trimmed.slice(2), `l-${i}`)}
-            </h2>
-          );
-        }
-        if (/^[-*•]\s+/.test(trimmed)) {
-          const indent = line.length - line.trimStart().length;
-          return (
-            <div
-              key={i}
-              className="flex items-start gap-2 text-xs text-zinc-200 leading-relaxed"
-              style={{ paddingLeft: `${Math.min(40, Math.floor(indent / 2) * 14)}px` }}
+              Zoom
+            </button>
+          )}
+          {onRemoveImageLine && (
+            <button
+              type="button"
+              onClick={() => onRemoveImageLine(trimmedRaw)}
+              className="text-rose-400/80 hover:text-rose-200 cursor-pointer"
+              title="Remove this image from note"
             >
-              <span className="text-cyan-400 mt-0.5">•</span>
-              <span>{renderInline(trimmed.replace(/^[-*•]\s+/, ''), `l-${i}`)}</span>
-            </div>
-          );
-        }
-        return (
-          <p key={i} className="text-xs text-zinc-200 leading-relaxed">
-            {renderInline(trimmed, `l-${i}`)}
-          </p>
-        );
-      })}
+              × Remove
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="bg-white/95 p-1 flex justify-center">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img
+          src={url}
+          alt={alt}
+          onClick={() => onZoomImage?.({ url, alt })}
+          className="max-h-[420px] w-auto max-w-full rounded object-contain cursor-zoom-in"
+          loading="lazy"
+        />
+      </div>
     </div>
   );
+
+  const CALLOUT_STYLES: Record<string, { icon: string; box: string; title: string; label: string }> = {
+    check: {
+      icon: '✅',
+      label: 'Objectives',
+      box: 'bg-emerald-500/8 border-emerald-500/35 border-l-emerald-400',
+      title: 'text-emerald-200',
+    },
+    tip: {
+      icon: '💡',
+      label: 'Key Distinction',
+      box: 'bg-cyan-500/8 border-cyan-500/35 border-l-cyan-400',
+      title: 'text-cyan-200',
+    },
+    warning: {
+      icon: '⚠️',
+      label: 'Clinical Warning',
+      box: 'bg-amber-500/10 border-amber-500/40 border-l-rose-400',
+      title: 'text-amber-200',
+    },
+    info: {
+      icon: '🩺',
+      label: 'Clinical Relevance',
+      box: 'bg-indigo-500/10 border-indigo-500/35 border-l-indigo-400',
+      title: 'text-indigo-200',
+    },
+  };
+
+  const blocks: React.ReactNode[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      blocks.push(<div key={`sp-${i}`} className="h-1.5" />);
+      i += 1;
+      continue;
+    }
+
+    // 1. Obsidian / Maggie-style Callout Block (> [!tip] Title ... > body)
+    const calloutStart = trimmed.match(
+      /^>\s*\[!(check|tip|warning|caution|important|info|note|clinical|danger)\]\s*(.*)$/i
+    );
+    if (calloutStart) {
+      const rawKind = calloutStart[1].toLowerCase();
+      const kind =
+        rawKind === 'caution' || rawKind === 'danger' || rawKind === 'important'
+          ? 'warning'
+          : rawKind === 'note' || rawKind === 'clinical'
+          ? 'info'
+          : rawKind;
+      const st = CALLOUT_STYLES[kind] || CALLOUT_STYLES.info;
+      const title = (calloutStart[2] || st.label).trim();
+      const startIdx = i;
+      const bodyLines: string[] = [];
+      i += 1;
+      while (i < lines.length && lines[i].trim().startsWith('>')) {
+        bodyLines.push(lines[i].trim().replace(/^>\s?/, ''));
+        i += 1;
+      }
+
+      blocks.push(
+        <div
+          key={`co-${startIdx}`}
+          className={`my-2 rounded-xl border border-l-4 px-3.5 py-2.5 space-y-1.5 ${st.box}`}
+        >
+          <div className={`text-xs font-bold flex items-center gap-1.5 ${st.title}`}>
+            <span>{st.icon}</span>
+            <span>{renderInline(title, `co-t-${startIdx}`)}</span>
+          </div>
+          <div className="space-y-1">
+            {bodyLines.map((bl, bi) => {
+              const bt = bl.trim();
+              if (!bt) return <div key={bi} className="h-1" />;
+              const bImg = bt.match(/^!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)$/);
+              if (bImg) {
+                return renderEmbeddedImage(bImg[1].trim() || 'Figure', bImg[2], bt, `co-img-${startIdx}-${bi}`);
+              }
+              if (/^#{1,6}\s+/.test(bt)) {
+                return (
+                  <div key={bi} className="text-[11px] font-bold text-white pt-1">
+                    {renderInline(bt.replace(/^#{1,6}\s+/, ''), `co-h-${startIdx}-${bi}`)}
+                  </div>
+                );
+              }
+              if (/^[-*•]\s+/.test(bt)) {
+                return (
+                  <div key={bi} className="flex items-start gap-2 text-xs text-zinc-200 leading-relaxed">
+                    <span className="text-cyan-400 mt-0.5">•</span>
+                    <span>{renderInline(bt.replace(/^[-*•]\s+/, ''), `co-b-${startIdx}-${bi}`)}</span>
+                  </div>
+                );
+              }
+              return (
+                <p key={bi} className="text-xs text-zinc-200 leading-relaxed">
+                  {renderInline(bt, `co-p-${startIdx}-${bi}`)}
+                </p>
+              );
+            })}
+          </div>
+        </div>
+      );
+      continue;
+    }
+
+    // 2. Standard Blockquote (> ...)
+    if (trimmed.startsWith('>')) {
+      const startIdx = i;
+      const qLines: string[] = [];
+      while (i < lines.length && lines[i].trim().startsWith('>')) {
+        qLines.push(lines[i].trim().replace(/^>\s?/, ''));
+        i += 1;
+      }
+      blocks.push(
+        <blockquote
+          key={`bq-${startIdx}`}
+          className="my-2 pl-3 py-1.5 border-l-2 border-indigo-400/60 bg-indigo-500/6 rounded-r-lg space-y-1"
+        >
+          {qLines.map((ql, qi) => (
+            <p key={qi} className="text-xs text-zinc-200 italic leading-relaxed">
+              {renderInline(ql, `bq-${startIdx}-${qi}`)}
+            </p>
+          ))}
+        </blockquote>
+      );
+      continue;
+    }
+
+    // 3. Markdown Table Block (| Col A | Col B | ...)
+    if (/^\|.+\|$/.test(trimmed)) {
+      const startIdx = i;
+      const rawRows: string[] = [];
+      while (i < lines.length && /^\|.+\|$/.test(lines[i].trim())) {
+        rawRows.push(lines[i].trim());
+        i += 1;
+      }
+      const parseCells = (r: string) =>
+        r
+          .slice(1, -1)
+          .split('|')
+          .map((c) => c.trim());
+      const hasSeparator = rawRows.length >= 2 && /^\|[\s:|-]+\|$/.test(rawRows[1]);
+      const headerCells = hasSeparator ? parseCells(rawRows[0]) : null;
+      const dataRows = (hasSeparator ? rawRows.slice(2) : rawRows)
+        .filter((r) => !/^\|[\s:|-]+\|$/.test(r))
+        .map(parseCells);
+
+      blocks.push(
+        <div
+          key={`tbl-${startIdx}`}
+          className="my-2.5 overflow-x-auto rounded-xl border border-zinc-800 bg-[#0C0D15]"
+        >
+          <table className="w-full text-left border-collapse text-[11px]">
+            {headerCells && (
+              <thead>
+                <tr className="bg-[#151828] border-b border-zinc-700/80">
+                  {headerCells.map((hc, ci) => (
+                    <th key={ci} className="px-2.5 py-2 font-bold text-cyan-200 align-top">
+                      {renderInline(hc, `th-${startIdx}-${ci}`)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+            )}
+            <tbody className="divide-y divide-zinc-800/80">
+              {dataRows.map((row, ri) => (
+                <tr key={ri} className={ri % 2 === 1 ? 'bg-zinc-900/40' : ''}>
+                  {row.map((cell, ci) => (
+                    <td key={ci} className="px-2.5 py-1.5 text-zinc-200 align-top leading-relaxed">
+                      {renderInline(cell, `td-${startIdx}-${ri}-${ci}`)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+      continue;
+    }
+
+    // 4. Embedded image line: ![Caption](https://...)
+    const imgMatch = trimmed.match(/^!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)$/);
+    if (imgMatch) {
+      blocks.push(renderEmbeddedImage(imgMatch[1].trim() || 'Embedded Image', imgMatch[2], trimmed, `img-${i}`));
+      i += 1;
+      continue;
+    }
+
+    // 5. Horizontal Rule
+    if (/^[-*_]{3,}$/.test(trimmed)) {
+      blocks.push(<hr key={`hr-${i}`} className="border-zinc-800 my-2.5" />);
+      i += 1;
+      continue;
+    }
+
+    // 6. Headings (H1..H6)
+    if (/^#{4,6}\s+/.test(trimmed)) {
+      blocks.push(
+        <h5 key={`h4-${i}`} className="text-xs font-bold text-cyan-300/95 pt-2">
+          {renderInline(trimmed.replace(/^#{4,6}\s+/, ''), `l-${i}`)}
+        </h5>
+      );
+      i += 1;
+      continue;
+    }
+    if (trimmed.startsWith('### ')) {
+      blocks.push(
+        <h4 key={`h3-${i}`} className="text-xs font-bold text-indigo-200 pt-2.5">
+          {renderInline(trimmed.slice(4), `l-${i}`)}
+        </h4>
+      );
+      i += 1;
+      continue;
+    }
+    if (trimmed.startsWith('## ')) {
+      blocks.push(
+        <h3 key={`h2-${i}`} className="text-sm font-bold text-cyan-200 pt-3 pb-1 border-b border-zinc-800/80">
+          {renderInline(trimmed.slice(3), `l-${i}`)}
+        </h3>
+      );
+      i += 1;
+      continue;
+    }
+    if (trimmed.startsWith('# ')) {
+      blocks.push(
+        <h2 key={`h1-${i}`} className="text-base font-bold text-white pt-1">
+          {renderInline(trimmed.slice(2), `l-${i}`)}
+        </h2>
+      );
+      i += 1;
+      continue;
+    }
+
+    // 7. Nested Bullet Lists
+    if (/^[-*•]\s+/.test(trimmed)) {
+      const indent = line.length - line.trimStart().length;
+      blocks.push(
+        <div
+          key={`li-${i}`}
+          className="flex items-start gap-2 text-xs text-zinc-200 leading-relaxed"
+          style={{ paddingLeft: `${Math.min(44, Math.floor(indent / 2) * 14)}px` }}
+        >
+          <span className={indent >= 2 ? 'text-indigo-400 mt-0.5' : 'text-cyan-400 mt-0.5'}>
+            {indent >= 2 ? '◦' : '•'}
+          </span>
+          <span>{renderInline(trimmed.replace(/^[-*•]\s+/, ''), `l-${i}`)}</span>
+        </div>
+      );
+      i += 1;
+      continue;
+    }
+
+    // 8. Standard Paragraph
+    blocks.push(
+      <p key={`p-${i}`} className="text-xs text-zinc-200 leading-relaxed">
+        {renderInline(trimmed, `l-${i}`)}
+      </p>
+    );
+    i += 1;
+  }
+
+  return <div className="space-y-1.5">{blocks}</div>;
 }
 
 export default function NotebookWorkspaceTab({
@@ -327,7 +558,7 @@ export default function NotebookWorkspaceTab({
   const [fullScreenFocus, setFullScreenFocus] = useState(false);
   const [notesOnLeft, setNotesOnLeft] = useState(true); // Default: Master Google Doc LEFT, Resource RIGHT!
   const [splitRatio, setSplitRatio] = useState<40 | 50 | 60>(50);
-  const [editorView, setEditorView] = useState<'edit' | 'split' | 'preview'>('edit');
+  const [editorView, setEditorView] = useState<'edit' | 'split' | 'preview'>('split');
 
   // Navigation tree state
   const [loadingSessions, setLoadingSessions] = useState(true);
@@ -394,6 +625,9 @@ export default function NotebookWorkspaceTab({
   const [loadingNotes, setLoadingNotes] = useState(false);
   const [savingNotes, setSavingNotes] = useState(false);
   const [prewritingNotes, setPrewritingNotes] = useState(false);
+  const [deletingNotes, setDeletingNotes] = useState(false);
+  const [rewritePopoverOpen, setRewritePopoverOpen] = useState(false);
+  const [rewriteInstructions, setRewriteInstructions] = useState('');
   const [auditingAnki, setAuditingAnki] = useState(false);
   const [workspaceStatus, setWorkspaceStatus] = useState<string | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
@@ -1056,9 +1290,10 @@ export default function NotebookWorkspaceTab({
     if (next) void selectSession(next);
   };
 
-  const handlePrewriteNotes = async () => {
+  const handlePrewriteNotes = async (customInstructions?: string) => {
     if (!selectedSession || prewritingNotes) return;
     setPrewritingNotes(true);
+    setRewritePopoverOpen(false);
     setWorkspaceError(null);
     setWorkspaceStatus(null);
     try {
@@ -1070,17 +1305,67 @@ export default function NotebookWorkspaceTab({
           sessionId: selectedSession.id,
           runAnkiAudit: selectedSession.category === 'module',
           excludeMaterialIds: excludedPrewriteIds,
+          customInstructions: customInstructions?.trim() || undefined,
         }),
       });
       const data = await res.json();
       if (!data.success) {
         setWorkspaceError(data.error || 'Could not pre-write notes.');
       } else {
+        setRewriteInstructions('');
+        if (editorView === 'edit') setEditorView('split');
         setWorkspaceStatus(data.message || 'Pre-written notes added to your Master Google Doc!');
         await selectSession(selectedSession);
       }
     } finally {
       setPrewritingNotes(false);
+    }
+  };
+
+  const handleDeleteSessionNotes = async () => {
+    if (!selectedSession || deletingNotes) return;
+    const ok = window.confirm(
+      `Delete the pre-written note for "${selectedSession.title}"?\n\nThis removes the note from Kevin-OS & your Master Google Doc so you can Pre-Write fresh. Your attached slide/transcript files will stay intact.`
+    );
+    if (!ok) return;
+
+    setDeletingNotes(true);
+    setRewritePopoverOpen(false);
+    setWorkspaceError(null);
+    setWorkspaceStatus(null);
+    try {
+      const res = await fetch('/api/school/gdoc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'delete_session_notes',
+          sessionId: selectedSession.id,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        setWorkspaceError(data?.error || 'Could not delete note.');
+      } else {
+        setNotesMarkdown('');
+        setSavedMarkdownSnapshot('');
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === selectedSession.id
+              ? { ...s, status_flags: { ...s.status_flags, notes_ready: false } }
+              : s
+          )
+        );
+        setSelectedSession((prev) =>
+          prev && prev.id === selectedSession.id
+            ? { ...prev, status_flags: { ...prev.status_flags, notes_ready: false } }
+            : prev
+        );
+        setWorkspaceStatus(data.message || 'Deleted pre-written note — click Pre-Write to generate a fresh version!');
+      }
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : 'Failed to delete note.');
+    } finally {
+      setDeletingNotes(false);
     }
   };
 
@@ -1785,16 +2070,91 @@ export default function NotebookWorkspaceTab({
 
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
           {selectedSession && (
-            <button
-              type="button"
-              disabled={prewritingNotes}
-              onClick={() => void handlePrewriteNotes()}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gradient-to-r from-indigo-500/25 to-cyan-500/25 border border-cyan-500/40 text-[11px] font-semibold text-cyan-100 hover:brightness-110 disabled:opacity-50 cursor-pointer"
-              title="Have Gemini pre-write slide-aligned notes into your Master Google Doc & load them here"
-            >
-              <Sparkles className={`h-3 w-3 ${prewritingNotes ? 'animate-spin' : ''}`} />
-              <span>{prewritingNotes ? 'Writing...' : 'Pre-Write'}</span>
-            </button>
+            <div className="relative flex items-center gap-1">
+              <button
+                type="button"
+                disabled={prewritingNotes || deletingNotes}
+                onClick={() => {
+                  if (notesMarkdown.trim()) {
+                    setRewritePopoverOpen((v) => !v);
+                  } else {
+                    void handlePrewriteNotes();
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gradient-to-r from-indigo-500/25 to-cyan-500/25 border border-cyan-500/40 text-[11px] font-semibold text-cyan-100 hover:brightness-110 disabled:opacity-50 cursor-pointer"
+                title={
+                  notesMarkdown.trim()
+                    ? 'Rewrite this pre-written note in Maggie’s Notes style with embedded visuals (optional custom guidance)'
+                    : 'Have Gemini pre-write detailed Maggie-style notes + visual figures into your Master Google Doc'
+                }
+              >
+                <Sparkles className={`h-3 w-3 ${prewritingNotes ? 'animate-spin' : ''}`} />
+                <span>
+                  {prewritingNotes ? 'Writing...' : notesMarkdown.trim() ? 'Rewrite' : 'Pre-Write'}
+                </span>
+              </button>
+
+              {rewritePopoverOpen && (
+                <div
+                  className="absolute right-0 top-full mt-1.5 w-72 rounded-xl bg-[#12131D] border border-cyan-500/45 shadow-2xl p-3 space-y-2 z-50"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-cyan-200">
+                      ✨ Rewrite Pre-Written Note
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setRewritePopoverOpen(false)}
+                      className="text-zinc-400 hover:text-white cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <p className="text-[10px] text-zinc-400">
+                    Replaces this note using Maggie&apos;s Notes depth, callouts, tables &amp; slide figures (skipping any excluded files).
+                  </p>
+                  <textarea
+                    rows={2}
+                    value={rewriteInstructions}
+                    onChange={(e) => setRewriteInstructions(e.target.value)}
+                    placeholder="Optional guidance (e.g. 'More detail on ionic currents & Panopto pearls')..."
+                    className="w-full rounded-lg bg-[#090A10] border border-zinc-700 focus:border-cyan-500/50 p-2 text-[11px] text-white placeholder:text-zinc-500 focus:outline-none resize-none"
+                  />
+                  <div className="flex items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setRewritePopoverOpen(false)}
+                      className="px-2 py-1 rounded-lg text-[10px] text-zinc-400 hover:text-white cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={prewritingNotes}
+                      onClick={() => void handlePrewriteNotes(rewriteInstructions)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gradient-to-r from-cyan-500 to-indigo-500 text-[10px] font-bold text-white hover:brightness-110 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      <span>Rewrite Now</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {notesMarkdown.trim().length > 0 && (
+                <button
+                  type="button"
+                  disabled={deletingNotes || prewritingNotes}
+                  onClick={() => void handleDeleteSessionNotes()}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/28 border border-rose-500/40 text-[11px] font-semibold text-rose-200 disabled:opacity-40 cursor-pointer"
+                  title="Delete this pre-written note from Kevin-OS & your Google Doc so you can rewrite fresh"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  <span className="hidden xl:inline">{deletingNotes ? 'Deleting...' : 'Delete Note'}</span>
+                </button>
+              )}
+            </div>
           )}
           {selectedSession && (
             <button

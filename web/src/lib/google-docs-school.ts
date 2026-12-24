@@ -1023,9 +1023,51 @@ function parseMarkdownInline(raw: string): { text: string; spans: ParsedInlineSp
   return { text: out, spans };
 }
 
+const CALLOUT_PALETTES: Record<
+  string,
+  {
+    icon: string;
+    label: string;
+    border: { red: number; green: number; blue: number };
+    bg: { red: number; green: number; blue: number };
+    titleText: { red: number; green: number; blue: number };
+  }
+> = {
+  check: {
+    icon: '✅',
+    label: 'Objectives',
+    border: { red: 0.06, green: 0.72, blue: 0.51 },
+    bg: { red: 0.92, green: 0.99, blue: 0.95 },
+    titleText: { red: 0.02, green: 0.37, blue: 0.27 },
+  },
+  tip: {
+    icon: '💡',
+    label: 'Key Distinction',
+    border: { red: 0.02, green: 0.65, blue: 0.75 },
+    bg: { red: 0.92, green: 0.98, blue: 1.0 },
+    titleText: { red: 0.05, green: 0.36, blue: 0.46 },
+  },
+  warning: {
+    icon: '⚠️',
+    label: 'Clinical Warning',
+    border: { red: 0.9, green: 0.32, blue: 0.12 },
+    bg: { red: 1.0, green: 0.94, blue: 0.9 },
+    titleText: { red: 0.65, green: 0.16, blue: 0.05 },
+  },
+  info: {
+    icon: '🩺',
+    label: 'Clinical Relevance',
+    border: { red: 0.31, green: 0.27, blue: 0.9 },
+    bg: { red: 0.94, green: 0.95, blue: 1.0 },
+    titleText: { red: 0.18, green: 0.17, blue: 0.56 },
+  },
+};
+
 /**
- * Helper to convert Markdown (supporting H1/H2/H3, nested bullets, **bold**, *italic*, [links](url),
- * and <red>discussed-in-class</red> real Red RGB text!) into Google Docs batchUpdate requests at `insertIndex`.
+ * Helper to convert Markdown (supporting H1/H2/H3/H4, Obsidian/Maggie-style callout boxes,
+ * Markdown comparison tables, nested bullets, **bold**, *italic*, [links](url),
+ * embedded ![Caption](https://...) images, and <red>discussed-in-class</red> real Red RGB text!)
+ * into Google Docs batchUpdate requests at `insertIndex`.
  */
 function buildFormattedInsertRequests(params: {
   tabId: string;
@@ -1043,13 +1085,17 @@ function buildFormattedInsertRequests(params: {
     start: number;
     end: number;
     text: string;
-    heading?: 'HEADING_1' | 'HEADING_2' | 'HEADING_3' | 'NORMAL_TEXT';
+    heading?: 'HEADING_1' | 'HEADING_2' | 'HEADING_3' | 'HEADING_4' | 'NORMAL_TEXT';
     isBullet?: boolean;
+    leadingTabs?: number;
     isImagePlaceholder?: boolean;
+    calloutKind?: string;
+    isCalloutTitle?: boolean;
+    tableRowKind?: 'header' | 'even' | 'odd';
   }
 
   const lineMetas: LineMeta[] = [];
-  const inlineImages: Array<{ index: number; uri: string; alt: string }> = [];
+  const inlineImages: Array<{ index: number; uri: string; alt: string; precedingBulletTabs: number }> = [];
   const styleSpans: Array<{
     start: number;
     end: number;
@@ -1059,15 +1105,27 @@ function buildFormattedInsertRequests(params: {
     url?: string;
   }> = [];
 
-  for (const rawLine of rawLines) {
+  let activeCalloutKind: string | null = null;
+  let inTableBlock = false;
+  let tableDataRowIdx = 0;
+  let cumulativeBulletTabs = 0;
+
+  for (let li = 0; li < rawLines.length; li += 1) {
+    const rawLine = rawLines[li];
     const trimmedRight = rawLine.trimEnd();
-    if (!trimmedRight.trim()) {
+    const trimmed = trimmedRight.trim();
+
+    if (!trimmed) {
+      activeCalloutKind = null;
+      inTableBlock = false;
+      tableDataRowIdx = 0;
       fullText += '\n';
       continue;
     }
 
-    // Markdown embedded image line: ![Caption](https://...) -> native Google Docs insertInlineImage!
-    const imgMatch = trimmedRight.trim().match(/^!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)$/);
+    // Markdown embedded image line (either standalone or inside a > callout): ![Caption](https://...)
+    const imgCandidate = trimmed.replace(/^>\s*/, '').trim();
+    const imgMatch = imgCandidate.match(/^!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)$/);
     if (imgMatch && imgMatch[2].length <= 1900) {
       const lineStart = offsetDelta + fullText.length;
       fullText += '\n';
@@ -1084,15 +1142,164 @@ function buildFormattedInsertRequests(params: {
         index: lineStart,
         uri: imgMatch[2],
         alt: imgMatch[1].trim() || 'Image',
+        precedingBulletTabs: cumulativeBulletTabs,
       });
+      continue;
+    }
+
+    // Obsidian / Maggie-style Callout Block start: > [!tip] Title
+    const calloutStart = trimmed.match(/^>\s*\[!(check|tip|warning|caution|important|info|note|clinical|danger)\]\s*(.*)$/i);
+    if (calloutStart) {
+      inTableBlock = false;
+      const rawKind = calloutStart[1].toLowerCase();
+      const mappedKind =
+        rawKind === 'caution' || rawKind === 'danger' || rawKind === 'important'
+          ? 'warning'
+          : rawKind === 'note' || rawKind === 'clinical'
+          ? 'info'
+          : rawKind;
+      activeCalloutKind = mappedKind;
+      const pal = CALLOUT_PALETTES[mappedKind] || CALLOUT_PALETTES.info;
+      const titleBody = `${pal.icon} ${(calloutStart[2] || pal.label).trim()}`;
+      const lineStart = offsetDelta + fullText.length;
+      const { text, spans } = parseMarkdownInline(titleBody);
+      fullText += `${text}\n`;
+      const lineEnd = offsetDelta + fullText.length;
+      lineMetas.push({
+        start: lineStart,
+        end: lineEnd,
+        text,
+        heading: 'NORMAL_TEXT',
+        calloutKind: mappedKind,
+        isCalloutTitle: true,
+      });
+      for (const sp of spans) {
+        styleSpans.push({
+          start: lineStart + sp.startOffset,
+          end: lineStart + sp.endOffset,
+          bold: sp.bold,
+          italic: sp.italic,
+          red: sp.red,
+          url: sp.url,
+        });
+      }
+      continue;
+    }
+
+    // Continuation lines of an Obsidian/Maggie callout or standard blockquote (> ...)
+    if (trimmed.startsWith('>')) {
+      inTableBlock = false;
+      const innerRaw = trimmed.replace(/^>\s?/, '');
+      if (!innerRaw.trim()) {
+        continue;
+      }
+      const kind = activeCalloutKind || 'info';
+      let bodyStr = innerRaw.trim();
+      let isBullet = false;
+      let leadingTabs = 0;
+
+      if (/^#{1,6}\s+/.test(bodyStr)) {
+        bodyStr = `**${bodyStr.replace(/^#{1,6}\s+/, '').trim()}**`;
+      } else if (/^[-*•]\s+/.test(bodyStr)) {
+        isBullet = true;
+        bodyStr = bodyStr.replace(/^[-*•]\s+/, '').trim();
+      }
+
+      const lineStart = offsetDelta + fullText.length;
+      const { text, spans } = parseMarkdownInline(bodyStr);
+      fullText += `${text}\n`;
+      const lineEnd = offsetDelta + fullText.length;
+      lineMetas.push({
+        start: lineStart,
+        end: lineEnd,
+        text,
+        heading: 'NORMAL_TEXT',
+        isBullet,
+        leadingTabs,
+        calloutKind: kind,
+      });
+      for (const sp of spans) {
+        styleSpans.push({
+          start: lineStart + sp.startOffset,
+          end: lineStart + sp.endOffset,
+          bold: sp.bold,
+          italic: sp.italic,
+          red: sp.red,
+          url: sp.url,
+        });
+      }
+      continue;
+    }
+
+    activeCalloutKind = null;
+
+    // Markdown Table Row: | Col 1 | Col 2 | Col 3 |
+    if (/^\|.+\|$/.test(trimmed)) {
+      // Skip separator lines like | --- | :---: | --- |
+      if (/^\|[\s:|-]+\|$/.test(trimmed)) {
+        inTableBlock = true;
+        continue;
+      }
+      const cells = trimmed
+        .slice(1, -1)
+        .split('|')
+        .map((c) => c.trim());
+      const nextLine = (rawLines[li + 1] || '').trim();
+      const isHeaderRow = !inTableBlock && /^\|[\s:|-]+\|$/.test(nextLine);
+      inTableBlock = true;
+
+      const rowKind: 'header' | 'even' | 'odd' = isHeaderRow
+        ? 'header'
+        : tableDataRowIdx % 2 === 0
+        ? 'even'
+        : 'odd';
+      if (!isHeaderRow) tableDataRowIdx += 1;
+
+      const formattedRow = isHeaderRow
+        ? cells.map((c) => `**${c.replace(/^\*\*|\*\*$/g, '')}**`).join('  |  ')
+        : cells.join('  |  ');
+
+      const lineStart = offsetDelta + fullText.length;
+      const { text, spans } = parseMarkdownInline(formattedRow);
+      fullText += `${text}\n`;
+      const lineEnd = offsetDelta + fullText.length;
+      lineMetas.push({
+        start: lineStart,
+        end: lineEnd,
+        text,
+        heading: 'NORMAL_TEXT',
+        tableRowKind: rowKind,
+      });
+      for (const sp of spans) {
+        styleSpans.push({
+          start: lineStart + sp.startOffset,
+          end: lineStart + sp.endOffset,
+          bold: sp.bold,
+          italic: sp.italic,
+          red: sp.red,
+          url: sp.url,
+        });
+      }
+      continue;
+    }
+
+    inTableBlock = false;
+    tableDataRowIdx = 0;
+
+    // Skip standalone markdown horizontal rules (--- / ***)
+    if (/^[-*_]{3,}$/.test(trimmed)) {
       continue;
     }
 
     let heading: LineMeta['heading'] = 'NORMAL_TEXT';
     let isBullet = false;
+    let leadingTabs = 0;
     let bodyStr = trimmedRight;
 
-    if (trimmedRight.startsWith('### ')) {
+    if (/^#{4,6}\s+/.test(trimmedRight)) {
+      heading = 'HEADING_4';
+      bodyStr = trimmedRight.replace(/^#{4,6}\s+/, '').trim();
+    } else if (trimmedRight.startsWith('### ')) {
       heading = 'HEADING_3';
       bodyStr = trimmedRight.slice(4).trim();
     } else if (trimmedRight.startsWith('## ')) {
@@ -1105,7 +1312,9 @@ function buildFormattedInsertRequests(params: {
       isBullet = true;
       const match = trimmedRight.match(/^(\s*)[-*•]\s+([\s\S]+)$/);
       const indentSpaces = match?.[1]?.length || 0;
-      const tabsPrefix = '\t'.repeat(Math.min(3, Math.floor(indentSpaces / 2)));
+      leadingTabs = Math.min(3, Math.floor(indentSpaces / 2));
+      cumulativeBulletTabs += leadingTabs;
+      const tabsPrefix = '\t'.repeat(leadingTabs);
       bodyStr = `${tabsPrefix}${match?.[2] || trimmedRight}`;
     }
 
@@ -1114,7 +1323,7 @@ function buildFormattedInsertRequests(params: {
     fullText += `${text}\n`;
     const lineEnd = offsetDelta + fullText.length;
 
-    lineMetas.push({ start: lineStart, end: lineEnd, text, heading, isBullet });
+    lineMetas.push({ start: lineStart, end: lineEnd, text, heading, isBullet, leadingTabs });
     for (const sp of spans) {
       styleSpans.push({
         start: lineStart + sp.startOffset,
@@ -1232,6 +1441,77 @@ function buildFormattedInsertRequests(params: {
           },
         });
       }
+    } else if (lm.calloutKind) {
+      const pal = CALLOUT_PALETTES[lm.calloutKind] || CALLOUT_PALETTES.info;
+      requests.push({
+        updateParagraphStyle: {
+          range: { startIndex: lm.start, endIndex: lm.end, tabId },
+          paragraphStyle: {
+            namedStyleType: 'NORMAL_TEXT',
+            pageBreakBefore: false,
+            spaceAbove: { magnitude: lm.isCalloutTitle ? 6 : 1, unit: 'PT' },
+            spaceBelow: { magnitude: lm.isCalloutTitle ? 3 : 2, unit: 'PT' },
+            borderLeft: {
+              color: { color: { rgbColor: pal.border } },
+              width: { magnitude: 3.5, unit: 'PT' },
+              padding: { magnitude: 8, unit: 'PT' },
+              dashStyle: 'SOLID',
+            },
+            borderBottom: ZERO_BORDER,
+            shading: {
+              backgroundColor: { color: { rgbColor: pal.bg } },
+            },
+          },
+          fields: 'namedStyleType,pageBreakBefore,spaceAbove,spaceBelow,borderLeft,borderBottom,shading',
+        },
+      });
+      if (lm.isCalloutTitle && lm.end - 1 > lm.start) {
+        requests.push({
+          updateTextStyle: {
+            range: { startIndex: lm.start, endIndex: lm.end - 1, tabId },
+            textStyle: {
+              bold: true,
+              fontSize: { magnitude: 11, unit: 'PT' },
+              foregroundColor: { color: { rgbColor: pal.titleText } },
+            },
+            fields: 'bold,fontSize,foregroundColor',
+          },
+        });
+      }
+    } else if (lm.tableRowKind) {
+      const bg =
+        lm.tableRowKind === 'header'
+          ? { red: 0.9, green: 0.93, blue: 0.98 }
+          : lm.tableRowKind === 'even'
+          ? { red: 0.97, green: 0.98, blue: 1.0 }
+          : { red: 1.0, green: 1.0, blue: 1.0 };
+      requests.push({
+        updateParagraphStyle: {
+          range: { startIndex: lm.start, endIndex: lm.end, tabId },
+          paragraphStyle: {
+            namedStyleType: 'NORMAL_TEXT',
+            pageBreakBefore: false,
+            spaceAbove: { magnitude: lm.tableRowKind === 'header' ? 5 : 1, unit: 'PT' },
+            spaceBelow: { magnitude: 1, unit: 'PT' },
+            borderLeft: {
+              color: { color: { rgbColor: { red: 0.75, green: 0.8, blue: 0.9 } } },
+              width: { magnitude: 1.5, unit: 'PT' },
+              padding: { magnitude: 6, unit: 'PT' },
+              dashStyle: 'SOLID',
+            },
+            borderBottom: {
+              color: { color: { rgbColor: { red: 0.86, green: 0.89, blue: 0.94 } } },
+              width: { magnitude: 0.75, unit: 'PT' },
+              padding: { magnitude: 2, unit: 'PT' },
+              dashStyle: 'SOLID',
+            },
+            shading: {
+              backgroundColor: { color: { rgbColor: bg } },
+            },
+          },
+          fields: 'namedStyleType,pageBreakBefore,spaceAbove,spaceBelow,borderLeft,borderBottom,shading',
+        },
+      });
     } else {
       requests.push({
         updateParagraphStyle: {
@@ -1239,11 +1519,16 @@ function buildFormattedInsertRequests(params: {
           paragraphStyle: {
             namedStyleType: lm.heading || 'NORMAL_TEXT',
             pageBreakBefore: false,
+            spaceAbove: lm.heading === 'HEADING_4' ? { magnitude: 7, unit: 'PT' } : undefined,
+            spaceBelow: lm.heading === 'HEADING_4' ? { magnitude: 2, unit: 'PT' } : undefined,
             borderLeft: ZERO_BORDER,
             borderBottom: ZERO_BORDER,
             shading: {},
           },
-          fields: 'namedStyleType,pageBreakBefore,borderLeft,borderBottom,shading',
+          fields:
+            lm.heading === 'HEADING_4'
+              ? 'namedStyleType,pageBreakBefore,spaceAbove,spaceBelow,borderLeft,borderBottom,shading'
+              : 'namedStyleType,pageBreakBefore,borderLeft,borderBottom,shading',
         },
       });
       if (lm.heading === 'HEADING_3' && lm.end - 1 > lm.start) {
@@ -1254,6 +1539,18 @@ function buildFormattedInsertRequests(params: {
               bold: true,
               fontSize: { magnitude: 11.5, unit: 'PT' },
               foregroundColor: { color: { rgbColor: { red: 0.2, green: 0.24, blue: 0.34 } } },
+            },
+            fields: 'bold,fontSize,foregroundColor',
+          },
+        });
+      } else if (lm.heading === 'HEADING_4' && lm.end - 1 > lm.start) {
+        requests.push({
+          updateTextStyle: {
+            range: { startIndex: lm.start, endIndex: lm.end - 1, tabId },
+            textStyle: {
+              bold: true,
+              fontSize: { magnitude: 10.5, unit: 'PT' },
+              foregroundColor: { color: { rgbColor: { red: 0.16, green: 0.32, blue: 0.56 } } },
             },
             fields: 'bold,fontSize,foregroundColor',
           },
@@ -1327,13 +1624,14 @@ function buildFormattedInsertRequests(params: {
     });
   }
 
-  // Insert inline images in DESCENDING index order so earlier image indices never shift!
+  // Insert inline images in DESCENDING index order (adjusting for stripped bullet \t tabs!)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const imageRequests: any[] = [...inlineImages]
-    .sort((a, b) => b.index - a.index)
+    .map((img) => ({ ...img, adjustedIndex: Math.max(1, img.index - img.precedingBulletTabs) }))
+    .sort((a, b) => b.adjustedIndex - a.adjustedIndex)
     .map((img) => ({
       insertInlineImage: {
-        location: { index: img.index, tabId },
+        location: { index: img.adjustedIndex, tabId },
         uri: img.uri,
         objectSize: {
           width: { magnitude: 440, unit: 'PT' },
@@ -2030,6 +2328,56 @@ export async function upsertSessionSectionInTab(params: {
     ...appended,
     updatedInPlace: false,
   };
+}
+
+/**
+ * Deletes an existing session's entire section cleanly from its Week tab in Google Docs
+ * (including its heading & body) and refreshes the Page 1 Quick Jump Index.
+ */
+export async function deleteSessionSectionFromTab(params: {
+  docs: docs_v1.Docs;
+  documentId: string;
+  tabId: string;
+  sessionTitle: string;
+  weekTitle?: string;
+}): Promise<{ deleted: boolean; tabUrl: string }> {
+  const { docs, documentId, tabId, sessionTitle, weekTitle } = params;
+  const existing = await readSessionSectionFromTab({
+    docs,
+    documentId,
+    tabId,
+    sessionTitle,
+  });
+
+  if (!existing.found || existing.endIndex <= existing.startIndex) {
+    return { deleted: false, tabUrl: buildGoogleDocTabUrl(documentId, tabId) };
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  await (docs.documents.batchUpdate as any)({
+    documentId,
+    requestBody: {
+      requests: [
+        {
+          deleteContentRange: {
+            range: {
+              startIndex: existing.startIndex,
+              endIndex: existing.endIndex,
+              tabId,
+            },
+          },
+        },
+      ],
+    },
+  });
+
+  try {
+    await refreshWeekJumpIndexInTab({ docs, documentId, tabId, weekTitle });
+  } catch {
+    // non-fatal jump index refresh
+  }
+
+  return { deleted: true, tabUrl: buildGoogleDocTabUrl(documentId, tabId) };
 }
 
 /**

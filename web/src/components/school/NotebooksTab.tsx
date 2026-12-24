@@ -182,6 +182,7 @@ export default function NotebooksTab({
   const [initingGdoc, setInitingGdoc] = useState(false);
   const [existingDocIdInput, setExistingDocIdInput] = useState('');
   const [writingGdoc, setWritingGdoc] = useState(false);
+  const [deletingGdocNote, setDeletingGdocNote] = useState(false);
   const [syncingGdoc, setSyncingGdoc] = useState(false);
   const [exportingNlm, setExportingNlm] = useState(false);
   const [auditingRedAnki, setAuditingRedAnki] = useState(false);
@@ -969,6 +970,37 @@ export default function NotebooksTab({
     });
     return () => unsub();
   }, [loadSessions, loadSessionDetail, selectedSession]);
+
+  const handleDeleteSessionGdocNote = async () => {
+    if (!selectedSession || deletingGdocNote) return;
+    const ok = window.confirm(
+      `Delete the pre-written note for "${selectedSession.title}" from Kevin-OS & your Google Doc so you can rewrite it fresh?`
+    );
+    if (!ok) return;
+    setDeletingGdocNote(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await fetch('/api/school/gdoc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'delete_session_notes',
+          sessionId: selectedSession.id,
+        }),
+      });
+      const data = await res.json();
+      if (!data.success) {
+        setErrorMsg(data.error || 'Could not delete pre-written note.');
+      } else {
+        setLegacyNotebook(null);
+        setStatusMsg(data.message || 'Deleted pre-written note — ready to rewrite!');
+        await loadSessions();
+      }
+    } finally {
+      setDeletingGdocNote(false);
+    }
+  };
 
   const handleOpenCaptureWindow = async (sess: SchoolSession) => {
     if (typeof window === 'undefined' || !window.kevinDesktop?.openModuleCaptureWindow) {
@@ -2443,6 +2475,19 @@ export default function NotebooksTab({
                         : 'Pass 1: Pre-Write to Google Doc'}
                     </span>
                   </button>
+
+                  {(legacyNotebook?.user_notes_markdown || selectedSession.status_flags?.notes_ready) && (
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteSessionGdocNote()}
+                      disabled={deletingGdocNote || writingGdoc}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-rose-500/15 text-rose-200 border border-rose-500/40 hover:bg-rose-500/25 transition disabled:opacity-50 cursor-pointer"
+                      title="Delete this pre-written note from Kevin-OS & Google Docs so you can rewrite fresh"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>{deletingGdocNote ? 'Deleting...' : 'Delete Note'}</span>
+                    </button>
+                  )}
 
                   {activeMasterDoc && (
                     <button
