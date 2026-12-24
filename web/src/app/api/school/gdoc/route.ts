@@ -388,16 +388,43 @@ export async function POST(req: NextRequest) {
           }
         }
 
-        const isGroupAssignment = session.category === 'dssg' || session.category === 'isgl';
+        const isGroupAssignment =
+          session.category === 'dssg' ||
+          session.category === 'isgl' ||
+          session.category === 'assignment' ||
+          /\b(dssg|isgl|case of the week|cotw)\b/i.test(String(session.title || ''));
         const combinedPrimaryParts = [
           slideBlocks.length > 0 ? slideBlocks.join('\n').slice(0, 44000) : '',
           moduleTextBlocks.length > 0 ? moduleTextBlocks.join('\n\n').slice(0, 14000) : '',
         ].filter(Boolean);
 
+        // For DSSG / ISGL question assignments, also pull up to 3 relevant recent slide decks from the same block
+        // so answers can ground directly in Kevin's Schulich lectures alongside authoritative medical sources!
+        let relatedBlockSlidesContext = '';
+        if (isGroupAssignment && session.block_id) {
+          try {
+            const { data: relMats } = await sb
+              .from('school_materials')
+              .select('file_name, extracted_text')
+              .eq('block_id', session.block_id)
+              .neq('session_id', session.id)
+              .in('file_type', ['slides_pdf', 'pptx', 'handout'])
+              .order('updated_at', { ascending: false })
+              .limit(3);
+            if (Array.isArray(relMats) && relMats.length > 0) {
+              relatedBlockSlidesContext = `\nRELATED ${placement.blockName.toUpperCase()} SCHULICH LECTURE CONTEXT (cite if relevant):\n${relMats
+                .map((rm) => `=== ${rm.file_name} ===\n${String(rm.extracted_text || '').slice(0, 3500)}`)
+                .join('\n\n')}`;
+            }
+          } catch {
+            // non-fatal
+          }
+        }
+
         const sourceContext =
           combinedPrimaryParts.length > 0
             ? combinedPrimaryParts.join('\n\n')
-            : `No slide file uploaded yet — draft thorough high-yield Canadian medical school (Schulich UWO / MCC) prep notes directly targeting the session title "${session.title}" in ${placement.blockName}. Mark any facts needing slide confirmation with [Verify on slides].`;
+            : `No slide or assignment file uploaded yet — directly answer the core clinical questions and learning objectives for "${session.title}" in ${placement.blockName} (Schulich Medicine UWO / MCC). Mark any case-specific facts needing confirmation with [Verify in case handout].`;
 
         const supplementalContext =
           readingBlocks.length > 0
@@ -406,7 +433,7 @@ export async function POST(req: NextRequest) {
 
         const visualCatalogContext =
           visualFigureCatalog.length > 0
-            ? `\nAVAILABLE VISUAL SLIDE FIGURES (real uploaded slide images — embed 3 to 6 of the highest-yield diagram/chart/waveform/anatomy slides inline using EXACT markdown \`![Slide N: Clear Descriptive Caption](EXACT_URL)\`):\n${visualFigureCatalog
+            ? `\nAVAILABLE VISUAL SLIDE FIGURES (real uploaded slide images — embed 2 to 4 of the highest-yield diagram/chart/waveform/anatomy slides inline using EXACT markdown \`![Clear Short Figure Title](EXACT_URL)\`):\n${visualFigureCatalog
                 .slice(0, 28)
                 .map(
                   (v) =>
@@ -420,21 +447,31 @@ export async function POST(req: NextRequest) {
           : '';
 
         const prompt = isGroupAssignment
-          ? `You are writing Kevin Nguyen's ${session.category.toUpperCase()} study prep (Schulich Medicine UWO, ${placement.blockName}, Week ${session.week_number || placement.semesterWeekNumber}) modeled directly after **Maggie's Med Notes** — calm, clear, deeply explanatory, and super well-organized.
+          ? `You are an expert clinical medical educator answering Kevin Nguyen's ${session.category.toUpperCase()} assignment questions (Schulich Medicine UWO, ${placement.blockName}, Week ${session.week_number || placement.semesterWeekNumber}) with maximum medical rigor and clarity.
 
-SESSION: ${session.title}
-MATERIALS / CASE PROMPT:
-${sourceContext}${supplementalContext}${visualCatalogContext}${extraSteering}
+ASSIGNMENT / CASE TITLE: ${session.title}
+ASSIGNMENT DOCUMENT, CASE VIGNETTE & QUESTIONS:
+${sourceContext}${supplementalContext}${relatedBlockSlidesContext}${visualCatalogContext}${extraSteering}
 
-ORGANIZATION & STYLE RULES (STRICT):
-1. Do NOT output an H1 (#) title. Start with a clean \`> [!check] Objectives\` callout listing the objectives/case questions.
-2. **Deep clinical & mechanistic detail — zero rote fluff:** Write clear, natural explanatory sentences paired with clean nested bullets and **bolded key terms**, exact lab thresholds, Canadian guidelines (CCS/CTS/CAG/CUA/MCC), differentials, and management steps.
-3. **Calm, uncluttered typography (CRITICAL):**
-   - NEVER use LaTeX or dollar signs (\`$K^+$\`, \`\\approx\`, \`\\text{}\`). Use plain Unicode (\`K⁺\`, \`Na⁺\`, \`Ca²⁺\`, \`≈\`, \`→\`, \`-90 mV\`).
-   - NEVER clutter sentences with \`[Slide N]\` or \`[mm:ss]\` bracket numbers.
-   - NEVER put numbers (\`1.\`, \`2.\`) or bold \`**...**\` inside headings. Keep headings clean (\`## Section Title\`, \`### Subtopic\`).
-4. Use **2–3 tasteful Maggie callouts** (\`> [!tip]\`, \`> [!warning]\`, \`> [!info]\`), **1–2 crisp Markdown tables** (\`| Col | Col |\`) where comparing differentials/treatments, and embed **1–3 diagram slides** from AVAILABLE VISUAL SLIDE FIGURES if present (NEVER invent URLs).
-5. Keep body text black (NO \`<red>\` tags). Output pure Markdown only.`
+STRICT DSSG / ISGL QUESTION-ANSWERING RULES (FOLLOW EVERY SINGLE ONE):
+1. **ACTUALLY ANSWER EVERY QUESTION THOROUGHLY — DO NOT JUST SUMMARIZE THE CASE!**
+   - Identify every numbered/lettered question, discussion prompt, task, or learning objective in the attached document and write a complete, clinically accurate, exam-ready answer to each one in exact order.
+   - If the document has a brief case stem before the questions, include at most a 2–3 bullet \`> [!info] Case Snapshot\` at the top, then go straight into answering the numbered questions.
+2. **NUMBERED QUESTION HEADINGS (REQUIRED):**
+   - Do NOT output an H1 (#) title.
+   - Give EVERY question its own clear numbered heading: \`## 1. [Question or Topic]\`, \`## 2. [Question or Topic]\` (and \`### 1a. ...\`, \`### 1b. ...\` for multi-part sub-questions). Never wrap headings in bold (\`## **...**\`).
+3. **BULLET-POINT ANSWERS WITH BOLDED IMPORTANT TERMS (REQUIRED):**
+   - Answer every question in crisp, well-organized **bullet points** (with nested sub-bullets for pathophysiology/mechanisms, ranked differentials, diagnostic workup, lab cutoffs, pharmacology, and Canadian management guidelines such as CCS, CTS, CAG, CUA, Hypertension Canada, CPS, and MCC).
+   - **Bold all important medical terms**, diagnoses, mechanisms, key thresholds, drug classes, and red flags so Kevin can scan and speak effortlessly during small group.
+4. **REPUTABLE SOURCES FOR ANSWERS (REQUIRED):**
+   - At the end of each numbered question (or inline where specific guidelines apply), include a concise **Sources:** bullet citing reputable, authoritative clinical references — e.g., Canadian guidelines (CCS, CTS, CAG, CUA, CMAJ, CPS/RxTx, Hypertension Canada, MCC Objectives), UpToDate, StatPearls / NCBI Bookshelf, Merck Manual Professional, or Schulich lecture slides when referenced.
+   - Use clickable Markdown links \`[Source Name](https://...)\` ONLY for real, verified canonical URLs (or Google Search grounded URLs) — NEVER fabricate broken or guessed links; write clean named citations (e.g., *UpToDate — Acute Coronary Syndrome*, *CCS 2024 Dyslipidemia Guidelines*) if an exact URL isn't verified.
+5. **CONCISE SUMMARY & KEY TAKE-HOME POINTS AT THE END (REQUIRED):**
+   - Always finish with a \`> [!tip] Summary & Key Take-Home Points\` callout containing **4–6 high-yield bullets** summarizing the core takeaways, must-not-miss diagnoses, and clinical red flags for rapid recall in small group.
+6. **CLEAN VISUAL TYPOGRAPHY (CRITICAL):**
+   - NEVER use LaTeX math (\`$K^+$\`, \`\\approx\`, \`\\text{}\`). Use plain Unicode (\`K⁺\`, \`Na⁺\`, \`Ca²⁺\`, \`≈\`, \`→\`, \`≥\`, \`≤\`).
+   - Include a crisp Markdown comparison table (\`| Column | Column |\`) if a question explicitly compares differentials, tests, or drug classes, and embed 1–2 relevant visual figures from AVAILABLE VISUAL SLIDE FIGURES only if genuinely illuminating (NEVER invent image URLs).
+   - Keep body text clean black Markdown (NO \`<red>\` tags — Kevin marks what his group actually discussed in RED during class!). Output pure Markdown only.`
           : `You are writing Kevin Nguyen's medical school study notes (Schulich Medicine UWO, ${placement.blockName}, Week ${session.week_number || placement.semesterWeekNumber}) directly emulating **Maggie's Med Notes** — calm, breathable, super organized, deeply clear on mechanisms, and visually supported — blended with **Kevin's slide + transcript detail**.
 
 SESSION: ${session.title} (${session.category})
@@ -469,13 +506,23 @@ CRITICAL ORGANIZATION & CLARITY RULES (EMULATE MAGGIE'S MED NOTES):
    - Keep all text clean black Markdown (NO \`<red>\` tags — Kevin highlights discussed-in-class points red himself). Output pure Markdown only.`;
 
         const aiRes = await runGeminiInteraction({
-          tier: 'heavy',
+          tier: isGroupAssignment ? 'flagship' : 'heavy',
           overrideModel: body.overrideModel,
           input: prompt,
           temperature: 0.2,
+          thinkingLevel: isGroupAssignment ? 'high' : undefined,
           enableGoogleSearch: isGroupAssignment,
         });
-        noteBodyMarkdown = sanitizePrewrittenNoteMarkdown(aiRes.text, validSlideImageUrls);
+        let cleanedBody = sanitizePrewrittenNoteMarkdown(aiRes.text, validSlideImageUrls);
+        // Append verified Google Search grounded sources if the flagship search tool returned live links
+        if (isGroupAssignment && aiRes.groundedSources.length > 0 && !/##\s*Verified Web Sources/i.test(cleanedBody)) {
+          const srcLines = aiRes.groundedSources
+            .slice(0, 8)
+            .map((s) => `- [${s.title}](${s.url})`)
+            .join('\n');
+          cleanedBody = `${cleanedBody}\n\n## Verified References\n${srcLines}`;
+        }
+        noteBodyMarkdown = cleanedBody;
         modelUsed = aiRes.modelUsed;
       }
 
@@ -611,7 +658,7 @@ CRITICAL ORGANIZATION & CLARITY RULES (EMULATE MAGGIE'S MED NOTES):
         modelUsed,
         ankiAudit: ankiAuditSummary,
         autoSplitNotice: splitNotice || undefined,
-        message: `Wrote "${headingTitle}" into Google Doc (${targetTab.tabTitle})${
+        message: `Wrote "${headingTitle}" into Google Doc (${targetTab.tabTitle}) using ${modelUsed}${
           ankiAuditSummary?.success ? ' + staged Anki deck audit in Approval Inbox!' : '!'
         }${splitNotice ? ` ${splitNotice}` : ''}`,
       });

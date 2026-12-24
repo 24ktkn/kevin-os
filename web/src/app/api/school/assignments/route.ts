@@ -6,6 +6,7 @@ import {
   isMissingSchoolEngineTableError,
   runGeminiInteraction,
 } from '@/lib/gemini-client';
+import { sanitizePrewrittenNoteMarkdown } from '@/lib/note-markdown-utils';
 import { AssignmentCitation, SchoolAssignment } from '@/types/school';
 
 export const dynamic = 'force-dynamic';
@@ -265,38 +266,42 @@ export async function POST(req: NextRequest) {
         .map((m) => `### Lecture Slide File: ${m.file_name}\n${String(m.extracted_text || '').slice(0, 4500)}`)
         .join('\n\n');
 
-      const prompt = `You are a clinical medical education assistant preparing thorough, exam-ready ${assignmentType.toUpperCase()} study prep notes for a Western University (Schulich Medicine) student.
+      const prompt = `You are an expert clinical medical educator answering Kevin Nguyen's ${assignmentType.toUpperCase()} assignment questions (Western University — Schulich Medicine) with maximum accuracy, depth, and organization.
 
 ASSIGNMENT TITLE: ${title}
 TYPE: ${assignmentType.toUpperCase()}
 
-STRICT FORMATTING REQUIREMENTS (KEVIN'S EXACT STYLE):
-1. Organize cleanly with clear Markdown **Headings** (\`##\`, \`###\`) matching each case prompt, learning objective, or question in order.
-2. Answer in crisp, high-yield **bulleted form** (with sub-bullets for mechanisms, differentials, workup, and management).
-3. **Bold all key medical terms**, diagnoses, lab thresholds, drug classes, red flags, and pathophysiologic mechanisms.
-4. Provide **source citations & clickable links** for answers:
-   - Cite relevant Schulich lecture slides first when supported (e.g., *[Lecture Slide: FileName]*).
-   - Include authoritative Canadian/medical clinical references as Markdown links \`[Source Name](https://...)\` (e.g. StatPearls NCBI Bookshelf, Canadian Task Force / CPS / CMAJ / Hypertension Canada / MCC Objectives) — ONLY include real, canonical URLs you are confident exist (never fabricate broken links).
-5. Include a concise **"Key Takeaways & Red Flags"** summary box at the end for rapid small-group recall.
+STRICT DSSG / ISGL QUESTION-ANSWERING REQUIREMENTS (KEVIN'S EXACT STYLE):
+1. **ACTUALLY ANSWER EVERY QUESTION THOROUGHLY** — identify every numbered/lettered question, prompt, or task in the assignment and answer each one completely (do NOT merely summarize the case).
+2. **NUMBERED QUESTION HEADINGS:** Use clear numbered Markdown headings (\`## 1. [Question / Topic]\`, \`## 2. [Question / Topic]\`, and \`### 1a. ...\` for sub-questions) matching every question in order. Never wrap headings in bold.
+3. **BULLET-POINT ANSWERS WITH BOLDED IMPORTANT TERMS:** Answer in crisp, thorough **bullet points** (with nested sub-bullets for mechanisms, differentials, diagnostic workup, lab thresholds, drug classes, and Canadian clinical guidelines like CCS/CTS/CAG/CUA/Hypertension Canada/CPS/MCC). **Bold every important medical term**, diagnosis, threshold, mechanism, and red flag.
+4. **REPUTABLE SOURCES FOR EVERY ANSWER:**
+   - Cite relevant Schulich lecture slides first when supported (e.g., *Schulich Lecture: FileName*).
+   - Cite authoritative clinical references (UpToDate, StatPearls / NCBI Bookshelf, CCS, CTS, CAG, CUA, CMAJ, CPS/RxTx, Hypertension Canada, Merck Manual Professional, MCC Objectives) at the end of each question or inline. Use clickable Markdown links \`[Source Name](https://...)\` ONLY for real verified URLs — never fabricate broken links.
+5. **CONCISE SUMMARY & KEY TAKE-HOME POINTS AT THE END:** Always finish with a \`> [!tip] Summary & Key Take-Home Points\` callout containing **4–6 high-yield bullets** for rapid recall during small-group discussion.
+6. **CLEAN TYPOGRAPHY:** NEVER use raw LaTeX (\`$K^+$\`, \`\\approx\`, \`\\text{}\`) — always use clean Unicode (\`K⁺\`, \`Na⁺\`, \`Ca²⁺\`, \`≈\`, \`→\`, \`≥\`, \`≤\`).
 ${exemplar ? `\nKEVIN'S PREVIOUS FORMATTING EXEMPLAR (MATCH THIS STYLE CLOSELY):\n${exemplar.slice(0, 4000)}\n` : ''}
 ASSIGNMENT / CASE PROMPT:
 ${promptText.slice(0, 26000)}
 
 ${relatedSlideContext ? `RELATED SCHULICH LECTURE SLIDES CONTEXT:\n${relatedSlideContext.slice(0, 16000)}` : ''}
 
-Return clean Markdown ready to edit, copy to OneNote, or export to Word (.docx).`;
+Return clean Markdown ready to edit visually, sync to Google Docs, or export to Word (.docx).`;
 
       const aiRes = await runGeminiInteraction({
-        tier: 'heavy',
+        tier: 'flagship',
         overrideModel: body.overrideModel,
         input: prompt,
+        thinkingLevel: 'high',
         enableGoogleSearch: true,
         temperature: 0.2,
       });
 
+      const cleanDraftMd = sanitizePrewrittenNoteMarkdown(aiRes.text);
+
       const mergedCitations: AssignmentCitation[] = [
         ...aiRes.groundedSources.map((s) => ({ label: s.title, url: s.url, type: 'web' as const })),
-        ...extractInlineUrls(aiRes.text),
+        ...extractInlineUrls(cleanDraftMd),
       ];
       // Deduplicate citations by URL
       const uniqueCites: AssignmentCitation[] = [];
@@ -318,8 +323,8 @@ Return clean Markdown ready to edit, copy to OneNote, or export to Word (.docx).
         due_date: body.due_date || null,
         source_material_id: body.source_material_id || null,
         prompt_text: promptText,
-        draft_markdown: aiRes.text,
-        user_edited_markdown: aiRes.text,
+        draft_markdown: cleanDraftMd,
+        user_edited_markdown: cleanDraftMd,
         citations_json: uniqueCites,
         status: 'drafted' as const,
         model_used: aiRes.modelUsed,
@@ -342,7 +347,7 @@ Return clean Markdown ready to edit, copy to OneNote, or export to Word (.docx).
         .delete()
         .eq('source_id', saved.id)
         .eq('source_type', 'assignment');
-      const emb = await embedMultimodalContent({ text: `${title}\n${aiRes.text.slice(0, 10000)}` });
+      const emb = await embedMultimodalContent({ text: `${title}\n${cleanDraftMd.slice(0, 10000)}` });
       await sb.from('school_knowledge_chunks').insert({
         block_id: saved.block_id,
         session_id: saved.session_id,
@@ -350,7 +355,7 @@ Return clean Markdown ready to edit, copy to OneNote, or export to Word (.docx).
         source_id: saved.id,
         title,
         subtitle: `${assignmentType.toUpperCase()} Study Prep`,
-        content: aiRes.text.slice(0, 12000),
+        content: cleanDraftMd.slice(0, 12000),
         is_completed_source: false,
         ...(emb ? { embedding: emb } : {}),
       });

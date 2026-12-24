@@ -1,26 +1,26 @@
 import { GoogleGenAI } from '@google/genai';
 import { supabase, supabaseAdmin } from '@/lib/supabase';
 
-export type GeminiModelTier = 'in_app' | 'heavy' | 'ocr';
+export type GeminiModelTier = 'in_app' | 'heavy' | 'flagship' | 'ocr';
 
 export const AVAILABLE_GEMINI_MODELS = [
   {
     id: 'gemini-4-hydrogen',
     label: 'Gemini 4 Hydrogen (Free Tier · Default)',
     tier: 'free',
-    description: '1M context, fast multimodal reasoning, free on Gemini Developer API.',
+    description: '1M context, strong multimodal & high-thinking reasoning, free on Gemini Developer API.',
+  },
+  {
+    id: 'gemini-4-helium',
+    label: 'Gemini 4 Helium (Free Tier · Backup)',
+    tier: 'free',
+    description: 'Fast Gemini 4 free-tier reasoning fallback when Hydrogen has demand spikes.',
   },
   {
     id: 'gemini-3.5-flash-lite',
     label: 'Gemini 3.5 Flash-Lite (Fast Bulk OCR)',
     tier: 'paid_or_fast',
     description: 'High-throughput slide extraction and lightweight parsing.',
-  },
-  {
-    id: 'gemini-4-argon',
-    label: 'Gemini 4 Argon (Paid · Efficient Frontier)',
-    tier: 'paid',
-    description: 'Efficient frontier reasoning for interactive research & notes.',
   },
   {
     id: 'gemini-4-neon',
@@ -32,12 +32,15 @@ export const AVAILABLE_GEMINI_MODELS = [
     id: 'gemini-4-carbon',
     label: 'Gemini 4 Carbon (Paid · Max Accuracy)',
     tier: 'paid',
-    description: 'Strongest frontier reasoning model for medical accuracy & auditing.',
+    description: 'Strongest flagship Gemini reasoning model for DSSG/ISGL clinical accuracy & auditing.',
   },
 ] as const;
 
 export const DEFAULT_FREE_MODEL = 'gemini-4-hydrogen';
+export const SECONDARY_FREE_MODEL = 'gemini-4-helium';
 export const FALLBACK_FREE_MODEL = 'gemini-3.5-flash-lite';
+export const FLAGSHIP_PAID_MODEL = 'gemini-4-carbon';
+export const SECONDARY_PAID_MODEL = 'gemini-4-neon';
 export const MULTIMODAL_EMBEDDING_MODEL = 'gemini-embedding-2';
 export const EMBEDDING_DIMENSIONS = 768;
 
@@ -102,16 +105,24 @@ export async function resolveGeminiModelConfig(
 
   let chosen =
     overrideModel ||
-    (tier === 'heavy' ? heavyModel : tier === 'ocr' ? ocrModel : inAppModel) ||
+    (tier === 'flagship'
+      ? paidApiEnabled
+        ? FLAGSHIP_PAID_MODEL
+        : DEFAULT_FREE_MODEL
+      : tier === 'heavy'
+      ? heavyModel
+      : tier === 'ocr'
+      ? ocrModel
+      : inAppModel) ||
     DEFAULT_FREE_MODEL;
 
-  // Never allow deprecated 1.5/2.0/2.5 model IDs
-  if (/^gemini-(1\.5|2\.0|2\.5)/i.test(chosen)) {
-    chosen = DEFAULT_FREE_MODEL;
+  // Never allow deprecated 1.5/2.0/2.5/argon model IDs
+  if (/^gemini-(1\.5|2\.0|2\.5|4-argon)/i.test(chosen)) {
+    chosen = paidApiEnabled && tier === 'flagship' ? FLAGSHIP_PAID_MODEL : DEFAULT_FREE_MODEL;
   }
 
-  // If paid billing is off, force free-tier eligible model to avoid 403/billing failures
-  const paidOnlyModels = new Set(['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-argon']);
+  // If paid billing is off, force free-tier eligible model to avoid 429/billing failures
+  const paidOnlyModels = new Set(['gemini-4-carbon', 'gemini-4-neon', 'gemini-3.1-pro-preview']);
   if (!paidApiEnabled && paidOnlyModels.has(chosen)) {
     chosen = DEFAULT_FREE_MODEL;
   }
@@ -179,6 +190,7 @@ export async function runGeminiInteraction(params: {
   input: string | Array<Record<string, unknown>>;
   enableGoogleSearch?: boolean;
   temperature?: number;
+  thinkingLevel?: 'low' | 'medium' | 'high';
   jsonMode?: boolean;
   previousInteractionId?: string;
 }): Promise<GeminiInteractionResult> {
@@ -188,7 +200,15 @@ export async function runGeminiInteraction(params: {
   }
 
   const cfg = await resolveGeminiModelConfig(params.tier || 'in_app', params.overrideModel);
-  const modelsToTry = Array.from(new Set([cfg.model, DEFAULT_FREE_MODEL, FALLBACK_FREE_MODEL]));
+  const modelsToTry = Array.from(
+    new Set(
+      params.tier === 'flagship'
+        ? cfg.paidApiEnabled
+          ? [cfg.model, FLAGSHIP_PAID_MODEL, SECONDARY_PAID_MODEL, DEFAULT_FREE_MODEL, SECONDARY_FREE_MODEL, FALLBACK_FREE_MODEL]
+          : [cfg.model, DEFAULT_FREE_MODEL, SECONDARY_FREE_MODEL, 'gemini-3.8-flash', FALLBACK_FREE_MODEL]
+        : [cfg.model, DEFAULT_FREE_MODEL, SECONDARY_FREE_MODEL, FALLBACK_FREE_MODEL]
+    )
+  );
   const shouldSearch = Boolean(params.enableGoogleSearch && cfg.useGoogleSearch);
 
   let lastError: unknown = null;
@@ -212,16 +232,27 @@ export async function runGeminiInteraction(params: {
       if (shouldSearch) {
         requestPayload.tools = [{ type: 'google_search' }];
       }
+      const genCfg: Record<string, unknown> = {};
       if (typeof params.temperature === 'number') {
-        requestPayload.generation_config = {
-          temperature: params.temperature,
-        };
+        genCfg.temperature = params.temperature;
+      }
+      if (params.thinkingLevel && /^gemini-4-/i.test(model)) {
+        genCfg.thinking_level = params.thinkingLevel;
+      }
+      if (Object.keys(genCfg).length > 0) {
+        requestPayload.generation_config = genCfg;
       }
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const callPromise = (client.interactions.create as any)(requestPayload);
       // Guard against slow 503 demand-spike hangs when another healthy fallback model is queued next
-      const timeoutMs = hasNextFallback ? (params.tier === 'heavy' ? 18000 : 10000) : 55000;
+      const timeoutMs = hasNextFallback
+        ? params.tier === 'flagship'
+          ? 24000
+          : params.tier === 'heavy'
+          ? 18000
+          : 10000
+        : 55000;
       const response = await Promise.race([
         callPromise,
         new Promise<never>((_, reject) =>
