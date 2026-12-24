@@ -1050,9 +1050,9 @@ const CALLOUT_PALETTES: Record<
   warning: {
     icon: '⚠️',
     label: 'Clinical Warning',
-    border: { red: 0.9, green: 0.32, blue: 0.12 },
-    bg: { red: 1.0, green: 0.94, blue: 0.9 },
-    titleText: { red: 0.65, green: 0.16, blue: 0.05 },
+    border: { red: 0.85, green: 0.42, blue: 0.1 },
+    bg: { red: 1.0, green: 0.96, blue: 0.9 },
+    titleText: { red: 0.42, green: 0.25, blue: 0.06 },
   },
   info: {
     icon: '🩺',
@@ -2198,11 +2198,17 @@ export async function readSessionSectionFromTab(params: {
         continue;
       }
       if (trimmedPlain) {
+        // Skip auto-generated Links metadata line when pulling editable notes back into Workspace
+        if (/^\*{0,2}Links:\*{0,2}\s+/i.test(trimmedPlain)) {
+          continue;
+        }
         const prefix =
           namedStyle === 'HEADING_2'
             ? '## '
             : namedStyle === 'HEADING_3'
             ? '### '
+            : namedStyle === 'HEADING_4'
+            ? '#### '
             : isBullet
             ? '- '
             : '';

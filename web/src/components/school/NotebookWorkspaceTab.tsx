@@ -55,6 +55,8 @@ import type {
 } from '@/types/school';
 import type { WorkspaceSearchHit } from '@/app/api/school/workspace/search/route';
 import ReassignMaterialModal from './ReassignMaterialModal';
+import RichNoteEditor, { RichFormatAction, RichNoteEditorHandle } from './RichNoteEditor';
+import { stripLeadingLinksHeader } from '@/lib/note-markdown-utils';
 
 interface NotebookWorkspaceTabProps {
   initialSessionId?: string;
@@ -558,7 +560,9 @@ export default function NotebookWorkspaceTab({
   const [fullScreenFocus, setFullScreenFocus] = useState(false);
   const [notesOnLeft, setNotesOnLeft] = useState(true); // Default: Master Google Doc LEFT, Resource RIGHT!
   const [splitRatio, setSplitRatio] = useState<40 | 50 | 60>(50);
-  const [editorView, setEditorView] = useState<'edit' | 'split' | 'preview'>('split');
+  const [editorView, setEditorView] = useState<'visual' | 'source'>('visual');
+  const [editorReloadSeq, setEditorReloadSeq] = useState(0);
+  const richEditorRef = useRef<RichNoteEditorHandle | null>(null);
 
   // Navigation tree state
   const [loadingSessions, setLoadingSessions] = useState(true);
@@ -763,9 +767,10 @@ export default function NotebookWorkspaceTab({
         const isCondensedGdocMirror =
           gdocMd.includes('[Full verbatim note') ||
           (dbMd.length > 4000 && gdocMd.length > 0 && dbMd.length > gdocMd.length * 1.6);
-        const pulledMd = isCondensedGdocMirror ? dbMd : gdocMd || dbMd;
+        const pulledMd = stripLeadingLinksHeader(isCondensedGdocMirror ? dbMd : gdocMd || dbMd);
         setNotesMarkdown(pulledMd);
         setSavedMarkdownSnapshot(pulledMd);
+        setEditorReloadSeq((n) => n + 1);
         setTabUrl(gdocRes?.tabUrl || nbRes?.notebook?.md_mirror_path || sess.gdoc_url || '');
         if (gdocRes?.syncedChangesToVault) {
           setWorkspaceStatus('✅ Synced latest edits & RED highlights from Google Docs into Kevin-OS Vault!');
@@ -1199,20 +1204,27 @@ export default function NotebookWorkspaceTab({
     setWorkspaceError(null);
     setWorkspaceStatus(null);
     try {
+      const latestMarkdown =
+        editorView === 'visual' && richEditorRef.current
+          ? richEditorRef.current.getMarkdown()
+          : notesMarkdown;
+      if (latestMarkdown !== notesMarkdown) {
+        setNotesMarkdown(latestMarkdown);
+      }
       const res = await fetch('/api/school/gdoc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'save_workspace_notes',
           sessionId: selectedSession.id,
-          customMarkdown: notesMarkdown,
+          customMarkdown: latestMarkdown,
         }),
       });
       const data = await res.json();
       if (!data.success) {
         setWorkspaceError(data.error || 'Could not save notes.');
       } else {
-        setSavedMarkdownSnapshot(notesMarkdown);
+        setSavedMarkdownSnapshot(latestMarkdown);
         if (data.tabUrl) setTabUrl(data.tabUrl);
         setWorkspaceStatus(data.message || 'Saved & synced to Master Google Doc!');
       }
@@ -1221,7 +1233,28 @@ export default function NotebookWorkspaceTab({
     } finally {
       setSavingNotes(false);
     }
-  }, [selectedSession, savingNotes, notesMarkdown]);
+  }, [selectedSession, savingNotes, notesMarkdown, editorView]);
+
+  const triggerRichFormat = useCallback(
+    (action: RichFormatAction) => {
+      if (editorView === 'visual' && richEditorRef.current) {
+        richEditorRef.current.applyFormat(action);
+        return;
+      }
+      if (action === 'bold') wrapEditorSelection('**', '**', 'bold term');
+      else if (action === 'italic') wrapEditorSelection('*', '*', 'italic');
+      else if (action === 'h2') insertAtCursor('\n## ');
+      else if (action === 'h3') insertAtCursor('\n### ');
+      else if (action === 'h4') insertAtCursor('\n#### ');
+      else if (action === 'bullet') insertAtCursor('\n- ');
+      else if (action === 'red') wrapEditorSelection('<red>', '</red>', 'discussed in class');
+      else if (action === 'highlight') wrapEditorSelection('<mark class="hltr-yellow">', '</mark>', 'key point');
+      else if (action === 'callout_tip') insertAtCursor('\n> [!tip] Key Distinction\n> - \n');
+      else if (action === 'callout_warning') insertAtCursor('\n> [!warning] Clinical Warning\n> - \n');
+      else if (action === 'callout_info') insertAtCursor('\n> [!info] Clinical Relevance\n> - \n');
+    },
+    [editorView, wrapEditorSelection, insertAtCursor]
+  );
 
   // Keyboard shortcuts: Ctrl+S to Save & Sync, Ctrl+Shift+R to Mark Red, Ctrl+G to Quick Jump, Esc to close!
   useEffect(() => {
@@ -1231,7 +1264,7 @@ export default function NotebookWorkspaceTab({
         void handleSaveNotes();
       } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'r') {
         e.preventDefault();
-        wrapEditorSelection('<red>', '</red>', 'discussed in class');
+        triggerRichFormat('red');
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'g') {
         e.preventDefault();
         setJumpModalOpen((v) => !v);
@@ -1253,7 +1286,7 @@ export default function NotebookWorkspaceTab({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [handleSaveNotes, wrapEditorSelection, fullScreenFocus, jumpModalOpen, addModalOpen, tagPopoverOpen, zoomedNoteImage]);
+  }, [handleSaveNotes, triggerRichFormat, fullScreenFocus, jumpModalOpen, addModalOpen, tagPopoverOpen, zoomedNoteImage]);
 
   // Flat ordered session list for active semester (powers Prev/Next & Ctrl+G Quick Jumper!)
   const flatSemesterSessions = useMemo(
@@ -1313,7 +1346,7 @@ export default function NotebookWorkspaceTab({
         setWorkspaceError(data.error || 'Could not pre-write notes.');
       } else {
         setRewriteInstructions('');
-        if (editorView === 'edit') setEditorView('split');
+        setEditorView('visual');
         setWorkspaceStatus(data.message || 'Pre-written notes added to your Master Google Doc!');
         await selectSession(selectedSession);
       }
@@ -1348,6 +1381,7 @@ export default function NotebookWorkspaceTab({
       } else {
         setNotesMarkdown('');
         setSavedMarkdownSnapshot('');
+        setEditorReloadSeq((n) => n + 1);
         setSessions((prev) =>
           prev.map((s) =>
             s.id === selectedSession.id
@@ -1700,7 +1734,12 @@ export default function NotebookWorkspaceTab({
       setWorkspaceError('This file does not have a Drive or web link yet — upload it via the Upload button to generate one.');
       return;
     }
-    insertAtCursor(`\n- 📄 [${mat.file_name} — Open Full PDF/Doc](${href})\n`);
+    const mdLink = `- 📄 [${mat.file_name} — Open Full PDF/Doc](${href})`;
+    if (editorView === 'visual' && richEditorRef.current) {
+      richEditorRef.current.insertMarkdownBlock(mdLink);
+    } else {
+      insertAtCursor(`\n${mdLink}\n`);
+    }
     setWorkspaceStatus(`Linked "${mat.file_name}" in your notes — press Save → GDoc (Ctrl+S) to add the clickable link to your Master Google Doc!`);
   };
 
@@ -1718,7 +1757,12 @@ export default function NotebookWorkspaceTab({
       return;
     }
     const cleanChunk = raw.slice(0, 16000);
-    insertAtCursor(`\n## 📄 Imported from ${mat.file_name}\n\n${cleanChunk}\n`);
+    const mdBlock = `## Imported from ${mat.file_name}\n\n${cleanChunk}`;
+    if (editorView === 'visual' && richEditorRef.current) {
+      richEditorRef.current.insertMarkdownBlock(mdBlock);
+    } else {
+      insertAtCursor(`\n${mdBlock}\n`);
+    }
     setWorkspaceStatus(
       `Imported text from "${mat.file_name}" into your notes — edit/highlight in RED and press Save → GDoc (Ctrl+S) to sync into your Master Google Doc!`
     );
@@ -1818,9 +1862,14 @@ export default function NotebookWorkspaceTab({
       if (!data.success || !data.imageUrl) {
         throw new Error(data.error || 'Could not upload image.');
       }
-      insertAtCursor(`\n![${data.label || 'Screenshot'}](${data.imageUrl})\n`);
+      const caption = data.label || 'Screenshot';
+      if (editorView === 'visual' && richEditorRef.current) {
+        richEditorRef.current.insertImage(data.imageUrl, caption);
+      } else {
+        insertAtCursor(`\n![${caption}](${data.imageUrl})\n`);
+      }
       setWorkspaceStatus(
-        `🖼️ Embedded "${data.label || 'Screenshot'}" into notes — press Save → GDoc (Ctrl+S) to insert it into your Master Google Doc!`
+        `🖼️ Embedded "${caption}" into notes — press Save → GDoc (Ctrl+S) to insert it into your Master Google Doc!`
       );
     } catch (err) {
       setWorkspaceError(err instanceof Error ? err.message : 'Image upload failed.');
@@ -1838,7 +1887,11 @@ export default function NotebookWorkspaceTab({
       .trim()
       .slice(0, 42);
     const caption = `Slide ${sl.slideNumber} — ${deckLabel}`;
-    insertAtCursor(`\n![${caption}](${sl.imageUrl})\n`);
+    if (editorView === 'visual' && richEditorRef.current) {
+      richEditorRef.current.insertImage(sl.imageUrl, caption);
+    } else {
+      insertAtCursor(`\n![${caption}](${sl.imageUrl})\n`);
+    }
     setWorkspaceStatus(
       `🖼️ Inserted Slide ${sl.slideNumber} into your notes — press Save → GDoc (Ctrl+S) to embed it directly into your Master Google Doc!`
     );
@@ -2213,40 +2266,90 @@ export default function NotebookWorkspaceTab({
         </div>
       </div>
 
-      {/* Rich OneNote Annotation Toolbar */}
+      {/* Rich OneNote / Google Docs WYSIWYG Formatting Toolbar */}
       <div className="px-3 py-1.5 border-b border-zinc-800/70 bg-[#0C0C13] flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1">
           <button
             type="button"
-            onClick={() => wrapEditorSelection('**', '**', 'bold term')}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => triggerRichFormat('h2')}
+            className="px-1.5 py-1 rounded-lg hover:bg-zinc-800 text-[11px] font-bold text-cyan-200 hover:text-white cursor-pointer"
+            title="Section Heading"
+          >
+            H2
+          </button>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => triggerRichFormat('h3')}
+            className="px-1.5 py-1 rounded-lg hover:bg-zinc-800 text-[11px] font-bold text-indigo-200 hover:text-white cursor-pointer"
+            title="Subheading"
+          >
+            H3
+          </button>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => triggerRichFormat('paragraph')}
+            className="px-1.5 py-1 rounded-lg hover:bg-zinc-800 text-[11px] font-medium text-zinc-400 hover:text-white cursor-pointer"
+            title="Normal paragraph text"
+          >
+            Text
+          </button>
+          <div className="h-4 w-px bg-zinc-800 mx-0.5" />
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => triggerRichFormat('bold')}
             className="p-1.5 rounded-lg hover:bg-zinc-800 text-zinc-300 hover:text-white cursor-pointer"
-            title="Bold"
+            title="Bold (Ctrl+B)"
           >
             <Bold className="h-3.5 w-3.5" />
           </button>
           <button
             type="button"
-            onClick={() => wrapEditorSelection('*', '*', 'italic')}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => triggerRichFormat('italic')}
             className="p-1.5 rounded-lg hover:bg-zinc-800 text-zinc-300 hover:text-white cursor-pointer"
-            title="Italic"
+            title="Italic (Ctrl+I)"
           >
             <Italic className="h-3.5 w-3.5" />
           </button>
           <button
             type="button"
-            onClick={() => insertAtCursor('\n## ')}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => triggerRichFormat('bullet')}
             className="p-1.5 rounded-lg hover:bg-zinc-800 text-zinc-300 hover:text-white cursor-pointer"
-            title="Section Heading (##)"
+            title="Bullet list"
           >
-            <Heading2 className="h-3.5 w-3.5" />
+            <List className="h-3.5 w-3.5" />
           </button>
           <button
             type="button"
-            onClick={() => insertAtCursor('\n- ')}
-            className="p-1.5 rounded-lg hover:bg-zinc-800 text-zinc-300 hover:text-white cursor-pointer"
-            title="Bullet point"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => triggerRichFormat('highlight')}
+            className="px-1.5 py-1 rounded-lg bg-amber-400/15 hover:bg-amber-400/28 border border-amber-400/35 text-[10px] font-bold text-amber-200 cursor-pointer"
+            title="Toggle yellow highlight on selected text"
           >
-            <List className="h-3.5 w-3.5" />
+            Highlight
+          </button>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => triggerRichFormat('callout_tip')}
+            className="px-1.5 py-1 rounded-lg bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-500/30 text-[10px] font-semibold text-cyan-200 cursor-pointer"
+            title="Insert a Maggie-style Key Distinction callout box"
+          >
+            💡 Tip
+          </button>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => triggerRichFormat('callout_warning')}
+            className="px-1.5 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-[10px] font-semibold text-amber-200 cursor-pointer"
+            title="Insert a Clinical Warning callout box"
+          >
+            ⚠️ Warn
           </button>
           <input
             ref={noteImageInputRef}
@@ -2275,7 +2378,8 @@ export default function NotebookWorkspaceTab({
           <div className="h-4 w-px bg-zinc-800 mx-0.5" />
           <button
             type="button"
-            onClick={() => wrapEditorSelection('<red>', '</red>', 'discussed in class')}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => triggerRichFormat('red')}
             className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/28 border border-rose-500/40 text-[11px] font-bold text-rose-300 cursor-pointer"
             title="Mark selected text (or current line) RED = Actually Discussed in Class (Ctrl+Shift+R)"
           >
@@ -2295,22 +2399,40 @@ export default function NotebookWorkspaceTab({
         </div>
 
         <div className="inline-flex p-0.5 rounded-lg bg-zinc-950 border border-zinc-800 text-[10px]">
-          {(['edit', 'split', 'preview'] as const).map((m) => (
-            <button
-              key={m}
-              type="button"
-              onClick={() => setEditorView(m)}
-              className={`px-2 py-0.5 rounded font-semibold capitalize cursor-pointer ${
-                editorView === m ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              {m}
-            </button>
-          ))}
+          <button
+            type="button"
+            onClick={() => {
+              if (editorView !== 'visual') {
+                setEditorView('visual');
+                setEditorReloadSeq((n) => n + 1);
+              }
+            }}
+            className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
+              editorView === 'visual' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+            title="Visual Rich-Text Editor (headings, colors, tables & inline images)"
+          >
+            Visual
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (editorView === 'visual' && richEditorRef.current) {
+                setNotesMarkdown(richEditorRef.current.getMarkdown());
+              }
+              setEditorView('source');
+            }}
+            className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
+              editorView === 'source' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+            title="Raw Markdown source"
+          >
+            MD
+          </button>
         </div>
       </div>
 
-      {/* Editor / Preview Body (supports Ctrl+V screenshot paste & drag-and-drop photos!) */}
+      {/* Editor Body: True Visual WYSIWYG Document Editor (with Ctrl+V screenshots & drag-drop photos!) */}
       <div
         className={`flex-1 min-h-0 flex flex-col overflow-hidden relative ${
           draggingNoteImage ? 'ring-2 ring-inset ring-cyan-400 bg-cyan-500/10' : ''
@@ -2338,106 +2460,26 @@ export default function NotebookWorkspaceTab({
             <Loader2 className="h-4 w-4 animate-spin text-cyan-400" />
             <span>Loading Master Google Doc notes...</span>
           </div>
-        ) : editorView === 'preview' ? (
-          <div className="flex-1 overflow-y-auto p-5">
-            {notesMarkdown.trim() ? (
-              renderAnnotatedNotesPreview(
-                notesMarkdown,
-                jumpToSlideNumber,
-                setZoomedNoteImage,
-                handleRemoveImageFromNotes
-              )
-            ) : (
-              <div className="h-full flex flex-col items-center justify-center text-center text-xs text-zinc-500 space-y-2">
-                <p>No notes for this lecture yet.</p>
-                <p className="text-[11px]">
-                  Click <strong>Pre-Write</strong> above or switch to <strong>Edit</strong> to start annotating!
-                </p>
-              </div>
-            )}
-          </div>
-        ) : editorView === 'split' ? (
-          <div className="flex-1 min-h-0 grid grid-rows-2 divide-y divide-zinc-800">
-            <textarea
-              ref={textareaRef}
-              value={notesMarkdown}
-              onChange={(e) => setNotesMarkdown(e.target.value)}
-              onPaste={handleNoteTextareaPaste}
-              placeholder="Annotate here... Paste any screenshot (Ctrl+V), drop a photo, click 'Insert Slide' on the right, or press Ctrl+Shift+R to mark RED!"
-              className="w-full h-full resize-none bg-[#0B0C12] p-4 text-xs font-mono text-zinc-100 leading-relaxed focus:outline-none"
-            />
-            <div className="overflow-y-auto p-4 bg-[#0F1017]">
-              {notesMarkdown.trim() ? (
-                renderAnnotatedNotesPreview(
-                  notesMarkdown,
-                  jumpToSlideNumber,
-                  setZoomedNoteImage,
-                  handleRemoveImageFromNotes
-                )
-              ) : (
-                <span className="text-xs text-zinc-500">Live preview (with embedded images &amp; red highlights) appears here...</span>
-              )}
-            </div>
-          </div>
+        ) : editorView === 'visual' ? (
+          <RichNoteEditor
+            ref={richEditorRef}
+            markdown={notesMarkdown}
+            reloadKey={`${selectedSession?.id || 'none'}:${editorReloadSeq}`}
+            placeholder="Click Pre-Write to generate clean Maggie-style notes with visual diagrams, or start typing right here (Ctrl+V to paste screenshots, Ctrl+Shift+R to mark RED, Ctrl+S to sync to Google Docs)..."
+            onChange={(nextMd) => setNotesMarkdown(nextMd)}
+            onPasteImage={(file) => void handleUploadAndInsertNoteImage(file)}
+            onZoomImage={setZoomedNoteImage}
+            onClickSlideRef={jumpToSlideNumber}
+          />
         ) : (
-          <>
-            <textarea
-              ref={textareaRef}
-              value={notesMarkdown}
-              onChange={(e) => setNotesMarkdown(e.target.value)}
-              onPaste={handleNoteTextareaPaste}
-              placeholder="Start typing or click Pre-Write to pull slide-aligned notes from your Master Google Doc...\n\nShortcuts:\n• Ctrl+V — Paste any screenshot directly into your notes & Master Google Doc!\n• Click 'Insert Slide' on any slide page on the right to embed that slide image\n• Ctrl+Shift+R — Mark selected text or current line RED (Discussed in Class)\n• Ctrl+S — Save & sync text, RED highlights & embedded images straight to your Master Google Doc!"
-              className="flex-1 w-full resize-none bg-[#0B0C12] p-5 text-sm font-sans text-zinc-100 leading-relaxed focus:outline-none"
-            />
-
-            {/* Live Visual Thumbnail Strip of Embedded Images in Edit Mode */}
-            {embeddedNoteImages.length > 0 && (
-              <div className="border-t border-zinc-800/80 bg-[#12131E] px-3 py-2 space-y-1.5 shrink-0">
-                <div className="flex items-center justify-between text-[10px]">
-                  <span className="font-semibold text-cyan-300 flex items-center gap-1.5">
-                    <ImageIcon className="h-3 w-3" />
-                    <span>
-                      {embeddedNoteImages.length} Embedded Image{embeddedNoteImages.length === 1 ? '' : 's'} (syncs into Master Google Doc on Save)
-                    </span>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setEditorView('split')}
-                    className="text-zinc-400 hover:text-cyan-200 underline cursor-pointer"
-                  >
-                    View inline (Split)
-                  </button>
-                </div>
-                <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
-                  {embeddedNoteImages.map((img, idx) => (
-                    <div
-                      key={`${img.url}-${idx}`}
-                      className="relative shrink-0 rounded-lg border border-zinc-700/80 bg-[#0A0A0F] overflow-hidden group w-28"
-                    >
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
-                        src={img.url}
-                        alt={img.alt}
-                        onClick={() => setZoomedNoteImage({ url: img.url, alt: img.alt })}
-                        className="h-16 w-full object-cover bg-white cursor-zoom-in"
-                      />
-                      <div className="px-1.5 py-0.5 text-[9px] text-zinc-300 truncate bg-[#151624]">
-                        {img.alt}
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveImageFromNotes(img.rawLine)}
-                        className="absolute top-1 right-1 h-4 w-4 rounded-full bg-black/75 hover:bg-rose-600 text-white text-[10px] flex items-center justify-center opacity-80 group-hover:opacity-100 cursor-pointer"
-                        title="Remove image from note"
-                      >
-                        ×
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </>
+          <textarea
+            ref={textareaRef}
+            value={notesMarkdown}
+            onChange={(e) => setNotesMarkdown(e.target.value)}
+            onPaste={handleNoteTextareaPaste}
+            placeholder="Raw Markdown source..."
+            className="flex-1 w-full resize-none bg-[#0B0C12] p-5 text-xs font-mono text-zinc-200 leading-relaxed focus:outline-none"
+          />
         )}
       </div>
     </div>

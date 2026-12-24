@@ -29,6 +29,10 @@ import {
   getBlockReviewSectionTitles,
 } from '@/lib/schulich-curriculum';
 import { cleanTaskTitle, titlesMatch } from '@/lib/date-utils';
+import {
+  sanitizePrewrittenNoteMarkdown,
+  stripLeadingLinksHeader,
+} from '@/lib/note-markdown-utils';
 import { POST as ankiAuditPost } from '@/app/api/anki/audit/route';
 import { SlideAsset, TranscriptSegment } from '@/types/school';
 
@@ -416,53 +420,53 @@ export async function POST(req: NextRequest) {
           : '';
 
         const prompt = isGroupAssignment
-          ? `You are writing Kevin Nguyen's comprehensive ${session.category.toUpperCase()} study prep (Schulich Medicine UWO, ${placement.blockName}, Week ${session.week_number || placement.semesterWeekNumber}) modeled after Maggie's Med Notes clarity + Kevin's structured Schulich template.
+          ? `You are writing Kevin Nguyen's ${session.category.toUpperCase()} study prep (Schulich Medicine UWO, ${placement.blockName}, Week ${session.week_number || placement.semesterWeekNumber}) modeled directly after **Maggie's Med Notes** — calm, clear, deeply explanatory, and super well-organized.
 
 SESSION: ${session.title}
 MATERIALS / CASE PROMPT:
 ${sourceContext}${supplementalContext}${visualCatalogContext}${extraSteering}
 
-STYLE & FORMAT RULES (MAGGIE'S MED NOTES + KEVIN'S TEMPLATE):
-1. Do NOT output an H1 (#) title (already added above). Start with a \`> [!check] Objectives\` callout listing the session objectives/questions.
-2. Write **deep, explanatory, mechanism-first notes** (NOT shallow one-line summaries): clear narrative sentences explaining the clinical/physiological *why*, paired with structured nested bullets, **bolded key terms**, exact numeric thresholds, Canadian guidelines (CCS/CTS/CAG/CUA/MCC), differentials, and management steps.
-3. Use Maggie-style callout boxes where genuinely impactful:
-   - \`> [!tip] Key Distinctions\` for comparisons & mental models
-   - \`> [!warning] Red Flags / Critical Pitfalls\` for high-stakes clinical dangers
-   - \`> [!info] Clinical Relevance\` for real-world clinical takeaways
-4. Include at least 1–2 **Markdown comparison tables** (\`| Column | Column |\`) for differentials, workup, or management comparisons, and embed 1–3 relevant slide figures from AVAILABLE VISUAL SLIDE FIGURES if present (NEVER invent image URLs).
-5. Include \`[Slide N]\` citations where relevant. Keep body text black (NO \`<red>\` tags — Kevin marks discussed-in-class points RED himself!).
-6. Output pure Markdown only (no JSON, no wrapping code fences).`
-          : `You are writing Kevin Nguyen's gold-standard medical school notes (Schulich Medicine UWO, ${placement.blockName}, Week ${session.week_number || placement.semesterWeekNumber}) directly modeling **Maggie's Med Notes** depth, clarity, callout boxes, and visual supports combined with **Kevin's personal slide/transcript template**.
+ORGANIZATION & STYLE RULES (STRICT):
+1. Do NOT output an H1 (#) title. Start with a clean \`> [!check] Objectives\` callout listing the objectives/case questions.
+2. **Deep clinical & mechanistic detail — zero rote fluff:** Write clear, natural explanatory sentences paired with clean nested bullets and **bolded key terms**, exact lab thresholds, Canadian guidelines (CCS/CTS/CAG/CUA/MCC), differentials, and management steps.
+3. **Calm, uncluttered typography (CRITICAL):**
+   - NEVER use LaTeX or dollar signs (\`$K^+$\`, \`\\approx\`, \`\\text{}\`). Use plain Unicode (\`K⁺\`, \`Na⁺\`, \`Ca²⁺\`, \`≈\`, \`→\`, \`-90 mV\`).
+   - NEVER clutter sentences with \`[Slide N]\` or \`[mm:ss]\` bracket numbers.
+   - NEVER put numbers (\`1.\`, \`2.\`) or bold \`**...**\` inside headings. Keep headings clean (\`## Section Title\`, \`### Subtopic\`).
+4. Use **2–3 tasteful Maggie callouts** (\`> [!tip]\`, \`> [!warning]\`, \`> [!info]\`), **1–2 crisp Markdown tables** (\`| Col | Col |\`) where comparing differentials/treatments, and embed **1–3 diagram slides** from AVAILABLE VISUAL SLIDE FIGURES if present (NEVER invent URLs).
+5. Keep body text black (NO \`<red>\` tags). Output pure Markdown only.`
+          : `You are writing Kevin Nguyen's medical school study notes (Schulich Medicine UWO, ${placement.blockName}, Week ${session.week_number || placement.semesterWeekNumber}) directly emulating **Maggie's Med Notes** — calm, breathable, super organized, deeply clear on mechanisms, and visually supported — blended with **Kevin's slide + transcript detail**.
 
 SESSION: ${session.title} (${session.category})
 PRIMARY SLIDES, PROFESSOR HANDOUT NOTES & EMBEDDED MODULE CONTENT:
 ${sourceContext}
-${transcriptBlocks.length > 0 ? `\nPANOPTO SPOKEN TRANSCRIPT (MINING THIS CAREFULLY IS ESSENTIAL — capture spoken explanations, clinical warnings, examples, numbers, and professor emphasis!):\n${transcriptBlocks.join('\n').slice(0, 24000)}` : ''}${supplementalContext}${visualCatalogContext}${extraSteering}
+${transcriptBlocks.length > 0 ? `\nPANOPTO SPOKEN TRANSCRIPT (mine every concrete explanation, clinical warning, example, and number!):\n${transcriptBlocks.join('\n').slice(0, 24000)}` : ''}${supplementalContext}${visualCatalogContext}${extraSteering}
 
-CRITICAL DEPTH & STYLE RULES (EMULATE MAGGIE'S MED NOTES + KEVIN'S TEMPLATE):
-1. **NO ROTE SUMMARIZATION — PRESERVE FULL TEACHABLE DETAIL:**
-   - Do NOT write terse, stripped-down slide outlines. Explain mechanisms clearly in readable prose sentences paired with crisp nested mechanism bullets (showing exact causal chains like \`Na+/K+ pump removes 3 Na+ for 2 K+ -> net loss of 1 positive charge\`).
-   - Capture ALL specific details from BOTH the slides, companion professor Word/PDF handouts, AND the Panopto spoken transcript — exact numeric values (mV, mEq/L, seconds, bpm, ratios, refractory durations), ion channels, anatomical pathways, clinical analogies/examples (e.g., heart transplants lacking re-innervation, pacemaker lead insertion via subclavian vein + ICD capabilities), and subtle professor pearls!
-   - Preserve inline \`[Slide N]\` citations naturally inside sentences/headings so Kevin can jump straight to that exact slide, and cite \`[mm:ss]\` when quoting a standout spoken Panopto pearl.
-2. **EXACT MAGGIE'S MED NOTES STRUCTURE & CALLOUT BOXES:**
-   - Do NOT output an H1 (#) title (added automatically).
-   - Start IMMEDIATELY with an Objectives callout box:
-     \`> [!check] Objectives\`
-     \`> - ...\` (listing every learning objective from the slides/module).
-   - Right after Objectives (when comparing systems or introducing a big-picture contrast), include a \`> [!tip] Key Distinctions / Big Picture\` callout synthesizing the overarching mental model!
-   - Organize the body into clear logical conceptual sections (\`## Major Topic\`, \`### Subtopic\`, and \`#### Named Phase / Component\` — e.g. \`#### Phase 0 = Depolarization\`, \`#### Primary Pacemaker (Sinoatrial Node)\`) following the lecture/slide flow.
-   - Use \`> [!warning] ...\` callouts for high-stakes patient safety warnings or classic exam traps emphasized by the lecturer (e.g. \`> [!warning] BE CAREFUL WITH POTASSIUM\`).
-   - Use \`> [!info] Clinical Relevance\` callouts for clinical applications from slides, companion handouts, or Panopto (e.g., local anesthetics, artificial pacemakers, transplant physiology).
-3. **MANDATORY VISUAL SUPPORTS (INLINE SLIDE FIGURES + COMPARISON TABLES):**
-   - **Embedded Slide Diagrams / Figures:** From AVAILABLE VISUAL SLIDE FIGURES above, embed **3 to 6 of the highest-yield diagram, graph, waveform, table, or anatomy slides** right under the exact section they illustrate, each on its own line:
-     \`![Slide N: Clear Descriptive Title](EXACT_URL_FROM_CATALOG)\`
-     *(STRICT: ONLY use exact verbatim URLs from AVAILABLE VISUAL SLIDE FIGURES. NEVER invent, shorten, or guess a URL. Skip title/disclosure/email slides.)*
-   - **Markdown Comparison Tables / Charts:** Include **1 to 3 clean Markdown tables** (\`| Feature | ... | ... |\`) to summarize multi-phase mechanisms, ion channels, anatomical/conduction sequences, or key comparisons (e.g. Cardiac vs. Skeletal Muscle Action Potentials, Phases 0–4 Ion Channels, Conduction Pathway Timing & Intrinsic Rates).
-4. **KEVIN'S TEMPLATE CLOSING SECTIONS:**
-   - If the module/slides include embedded self-check or practice questions, add \`## Module Self-Check Questions & Rationales\` with each question, correct answer, and brief explanation of *why*.
-   - If supplemental readings/case reports were attached (and not excluded), add a concise \`## Supplemental Case / Reading Takeaways\` section at the end.
-   - Finish with a crisp \`## Quick High-Yield Review & Don't Confuse\` summary table or bulleted checklist.
-5. Keep body text clean black Markdown (do NOT add \`<red>\` tags — Kevin adds red highlights himself when reviewing in class). Output pure Markdown only (no JSON, no wrapping code fences).`;
+CRITICAL ORGANIZATION & CLARITY RULES (EMULATE MAGGIE'S MED NOTES):
+1. **CLEAN, CALM ARCHITECTURE — NEVER CONVOLUTED OR BUSY:**
+   - Do NOT output an H1 (#) title.
+   - Start cleanly with \`> [!check] Objectives\` listing the lecture learning objectives as crisp bullets.
+   - If the lecture contrasts two big concepts (e.g. cardiac vs. skeletal muscle), place ONE concise \`> [!tip] ...\` callout right below Objectives.
+   - Organize the entire note into **3 to 5 logical top-level sections (\`## Topic Name\`)** following the natural teaching arc — just like Maggie's Med Notes (*e.g., \`## Cardiac Action Potential\`, \`## Phases of the Cardiac Action Potential\`, \`## Cardiac Pacemaker Cells\`, \`## Electrical Conduction System of the Heart\`*).
+   - Use \`### Subtopic\` ONLY when breaking out named sub-components (e.g., \`### Phase 0 — Depolarization\`, \`### Phase 1 — Early Repolarization\`, \`### Artificial Pacemakers\`). NEVER stack multiple headings back-to-back, NEVER number headings (\`1.\`, \`2.\`), and NEVER wrap headings in bold (\`## **Title**\`).
+   - Avoid excessive blank lines, horizontal rules (\`---\`), or repetitive end-of-note "Summary" fluff that just repeats the body.
+2. **RICH MECHANISTIC DETAIL (NO ROTE SUMMARIZATION):**
+   - Explain the physiological/clinical *why* in clear, natural 1–3 sentence paragraphs paired with clean nested bullets — preserving ALL teachable details from slides, professor companion handouts, AND the Panopto transcript (exact mV, mEq/L, timing in seconds, intrinsic bpm rates, Na⁺/K⁺ 3-out/2-in net charge effect, clinical examples like heart transplant denervation, subclavian pacemaker/ICD leads, and local anesthetic Na⁺ channel blockade).
+   - Use **bold** selectively on key concepts & numbers so the page scans effortlessly.
+   - Include **1–2 targeted Maggie callouts** where truly high-yield:
+     - \`> [!warning] ...\` for critical patient safety warnings or exam traps spoken by the lecturer (e.g., *BE CAREFUL WITH POTASSIUM — bolus causes cardiac arrest, give slowly over hours*).
+     - \`> [!info] Clinical Relevance\` for key clinical correlates from the handout/transcript.
+3. **ZERO CLUTTER / ZERO RANDOM SYMBOLS (CRITICAL):**
+   - **NEVER use LaTeX math** (\`$K^+$\`, \`$Na^+$\`, \`$\\approx 140\\text{ mEq/L}$\`, \`\\mathbf{}\`). Always write clean plain Unicode: \`K⁺\`, \`Na⁺\`, \`Ca²⁺\`, \`-90 mV\`, \`≈ 140 mEq/L\`, \`→\`.
+   - **NEVER sprinkle \`[Slide N]\` or \`[mm:ss]\` numbers inside sentences or bullets.** Keep the prose 100% clean and readable (just like Maggie's Med Notes).
+4. **CLEAN VISUAL SUPPORTS (EMBEDDED FIGURES + 1–2 TABLES):**
+   - From AVAILABLE VISUAL SLIDE FIGURES above, embed **2 to 4** of the cleanest **diagram, graph, waveform, or anatomy** slides directly beneath the section they explain using exact Markdown:
+     \`![Clear Short Figure Title](EXACT_URL_FROM_CATALOG)\`
+     *(Pick visual diagrams/graphs ONLY — skip text-only/objective/title slides, and NEVER invent or modify a URL!)*
+   - Include **1 (at most 2) crisp Markdown comparison tables** (\`| Phase | Voltage | Channels | Key Event |\`) where a table genuinely clarifies multi-phase or side-by-side concepts.
+5. **OPTIONAL CLOSING (ONLY IF PRESENT IN SOURCE):**
+   - Only if the uploaded module actually contains embedded self-check quiz questions, add a short \`## Module Practice Questions\` section with each question, correct answer, and 1-sentence rationale.
+   - Keep all text clean black Markdown (NO \`<red>\` tags — Kevin highlights discussed-in-class points red himself). Output pure Markdown only.`;
 
         const aiRes = await runGeminiInteraction({
           tier: 'heavy',
@@ -471,19 +475,7 @@ CRITICAL DEPTH & STYLE RULES (EMULATE MAGGIE'S MED NOTES + KEVIN'S TEMPLATE):
           temperature: 0.2,
           enableGoogleSearch: isGroupAssignment,
         });
-        // Strip any accidentally fabricated image URLs that weren't in our verified slide image catalog
-        noteBodyMarkdown = aiRes.text
-          .trim()
-          .replace(/^```(?:markdown|md)?\s*\n?/i, '')
-          .replace(/\n?```\s*$/i, '')
-          .split('\n')
-          .filter((line) => {
-            const mImg = line.trim().match(/^!\[[^\]]*\]\((https?:\/\/[^\s)]+)\)$/);
-            if (!mImg) return true;
-            return validSlideImageUrls.has(mImg[1]);
-          })
-          .join('\n')
-          .trim();
+        noteBodyMarkdown = sanitizePrewrittenNoteMarkdown(aiRes.text, validSlideImageUrls);
         modelUsed = aiRes.modelUsed;
       }
 
@@ -1164,8 +1156,43 @@ CRITICAL DEPTH & STYLE RULES (EMULATE MAGGIE'S MED NOTES + KEVIN'S TEMPLATE):
             sessionTitle: session.title,
           });
           if (pulled.found && pulled.markdown) {
-            const prevMd = String(nbRes.data?.user_notes_markdown || '').trim();
-            const changedInGdoc = pulled.markdown.trim() !== prevMd;
+            const cleanPulledMd = stripLeadingLinksHeader(pulled.markdown);
+            const prevMd = stripLeadingLinksHeader(String(nbRes.data?.user_notes_markdown || '').trim());
+
+            // Preserve Kevin's rich structured Markdown (callouts > [!tip], tables | |, slide figure captions)
+            // when the Google Doc text wasn't actually edited externally!
+            const normalizeForCompare = (s: string) =>
+              s
+                .replace(/!\[[^\]]*\]\([^)]+\)/g, '')
+                .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+                .replace(/^>\s*\[![a-z]+\]\s*/gim, '')
+                .replace(/<\/?red>|<\/?mark[^>]*>/gi, '')
+                .replace(/[✅💡⚠️🩺#*>`|\-•]/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .toLowerCase();
+
+            const prevRedCount = (prevMd.match(/<red>/gi) || []).length;
+            const pulledRedCount = pulled.redHighlights.length;
+            const prevHasRichStruct = /^>\s*\[!|^\|.+\|$/m.test(prevMd);
+            const samePlainContent =
+              prevMd.length > 0 && normalizeForCompare(prevMd) === normalizeForCompare(cleanPulledMd);
+
+            if (samePlainContent && prevHasRichStruct && pulledRedCount <= prevRedCount) {
+              return NextResponse.json({
+                success: true,
+                source: 'workspace_rich',
+                syncedChangesToVault: false,
+                markdown: prevMd,
+                redHighlights: pulled.redHighlights,
+                tabUrl: pulled.tabUrl,
+                tabTitle: targetTab.tabTitle,
+                documentId: targetTab.documentId,
+                tabId: targetTab.tabId,
+              });
+            }
+
+            const changedInGdoc = cleanPulledMd !== prevMd;
 
             const { data: savedNb } = await sb
               .from('school_notebooks')
@@ -1174,7 +1201,7 @@ CRITICAL DEPTH & STYLE RULES (EMULATE MAGGIE'S MED NOTES + KEVIN'S TEMPLATE):
                   session_id: session.id,
                   block_id: session.block_id || null,
                   title: session.title,
-                  user_notes_markdown: pulled.markdown,
+                  user_notes_markdown: cleanPulledMd,
                   md_mirror_path: pulled.tabUrl,
                   ai_generated_json: {
                     ...(nbRes.data?.ai_generated_json || {}),
@@ -1194,7 +1221,7 @@ CRITICAL DEPTH & STYLE RULES (EMULATE MAGGIE'S MED NOTES + KEVIN'S TEMPLATE):
             // Auto-sync any edits/RED annotations Kevin made in Google Docs straight into Clerkship Vault!
             if (changedInGdoc && savedNb?.id) {
               await sb.from('school_knowledge_chunks').delete().eq('source_id', savedNb.id);
-              const plain = pulled.markdown.replace(/<\/?red>/gi, '');
+              const plain = cleanPulledMd.replace(/<\/?red>/gi, '');
               const chunks: Array<Record<string, unknown>> = [];
               if (pulled.redHighlights.length > 0) {
                 chunks.push({
@@ -1233,7 +1260,7 @@ CRITICAL DEPTH & STYLE RULES (EMULATE MAGGIE'S MED NOTES + KEVIN'S TEMPLATE):
               success: true,
               source: 'google_doc',
               syncedChangesToVault: changedInGdoc,
-              markdown: pulled.markdown,
+              markdown: cleanPulledMd,
               redHighlights: pulled.redHighlights,
               tabUrl: pulled.tabUrl,
               tabTitle: targetTab.tabTitle,
