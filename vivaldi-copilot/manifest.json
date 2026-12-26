@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Kevin-OS Live Co-Pilot (Vivaldi)",
-  "version": "1.0.0",
-  "description": "Live steerable Gemini Vision & Computer Use Co-Pilot inside your real Vivaldi browser — Elentra file collection, Canadian deal & coupon hunting, and automatic OneDrive + Google Drive filing.",
+  "version": "1.1.0",
+  "description": "Zero-quota 1-Click Schulich Elentra / Rise 360 / Panopto grabber + Live steerable Gemini Vision Co-Pilot inside Vivaldi with automatic OneDrive, Google Drive & Kevin-OS Vault sync.",
   "icons": {
     "32": "icons/icon32.png",
     "128": "icons/icon128.png"

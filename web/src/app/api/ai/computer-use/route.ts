@@ -3,6 +3,7 @@ import { Environment, GoogleGenAI } from '@google/genai';
 import {
   DEFAULT_FREE_MODEL,
   FALLBACK_FREE_MODEL,
+  SECONDARY_FREE_MODEL,
   parseGeminiJson,
   resolveGeminiModelConfig,
   runGeminiInteraction,
@@ -440,18 +441,20 @@ Respond ONLY with valid JSON (no markdown fences):
       .join('\n\n');
 
     const aiBeta = new GoogleGenAI({ apiKey, httpOptions: { apiVersion: 'v1beta' } });
-    // Try fast, free-tier-proven vision models cleanly in order
+    // Cascade cleanly across all 4 free-tier-proven vision models so a per-model 429 or 503 never halts a run!
     const visionModels = Array.from(
       new Set([
-        FALLBACK_FREE_MODEL, // gemini-3.5-flash-lite (verified ~1.4s on free tier!)
+        FALLBACK_FREE_MODEL, // gemini-3.5-flash-lite (fast low-latency vision)
         'gemini-3.8-flash',
-        DEFAULT_FREE_MODEL,
+        SECONDARY_FREE_MODEL, // gemini-4-helium
+        DEFAULT_FREE_MODEL, // gemini-4-hydrogen
       ])
     );
 
     let rawText = '';
     let usedModel = '';
     let lastErr: unknown = null;
+    let sawQuotaError = false;
 
     for (const model of visionModels) {
       try {
@@ -476,10 +479,25 @@ Respond ONLY with valid JSON (no markdown fences):
         }
       } catch (err) {
         lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/429|quota|resource_exhausted|rate.?limit/i.test(msg)) {
+          sawQuotaError = true;
+        }
       }
     }
 
     if (!rawText) {
+      if (sawQuotaError) {
+        return jsonCors(
+          {
+            success: false,
+            quotaExceeded: true,
+            error:
+              'Google AI Studio free-tier rate limit reached across all vision models. Wait ~60s before AI Vision steps — or for Schulich Elentra/Panopto modules, use the ⚡ 1-Click Schulich Grabber (uses 0 AI quota!).',
+          },
+          429
+        );
+      }
       return jsonCors(
         {
           success: false,

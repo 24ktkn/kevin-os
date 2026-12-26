@@ -6,6 +6,7 @@ import { shell } from 'electron';
 import { BRIDGE_VERSION, ONEDRIVE_SCHULICH_ROOT } from './config.mjs';
 import { ingestLocalStudyFile, isSupportedStudyFile } from './doc-processor.mjs';
 import { markManagedFilePath } from './folder-watcher.mjs';
+import { classifyModuleAttachment, sanitizeFileName } from './module-extractors.mjs';
 
 export const COPILOT_BRIDGE_HOST = '127.0.0.1';
 export const COPILOT_BRIDGE_PORT = 43127;
@@ -32,24 +33,115 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = 65_000_000) {
   return new Promise((resolve, reject) => {
-    let raw = '';
+    const chunks = [];
+    let total = 0;
+    let aborted = false;
     req.on('data', (chunk) => {
-      raw += chunk;
-      if (raw.length > 1_000_000) {
+      if (aborted) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        aborted = true;
         reject(new Error('Body too large'));
+        return;
       }
+      chunks.push(chunk);
     });
     req.on('end', () => {
+      if (aborted) return;
       try {
+        const raw = Buffer.concat(chunks).toString('utf8');
         resolve(raw ? JSON.parse(raw) : {});
-      } catch (err) {
+      } catch {
         reject(new Error('Invalid JSON body'));
       }
     });
     req.on('error', reject);
   });
+}
+
+function sniffBinaryExtension(buf, fallbackExt = '') {
+  if (!buf || buf.length < 4) return fallbackExt;
+  const head = buf.slice(0, 256).toString('utf8');
+  if (/^\s*(<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>])/i.test(head)) {
+    return 'HTML';
+  }
+  if (buf.slice(0, 5).toString('ascii') === '%PDF-') return '.pdf';
+  if (buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) {
+    const headSample = buf.slice(0, Math.min(buf.length, 65536)).toString('latin1');
+    const tailSample = buf.length > 65536 ? buf.slice(Math.max(0, buf.length - 65536)).toString('latin1') : '';
+    const sample = `${headSample}\n${tailSample}`;
+    if (sample.includes('ppt/') || sample.includes('presentation.xml')) return '.pptx';
+    if (sample.includes('word/') || sample.includes('document.xml')) return '.docx';
+    if (sample.includes('xl/') || sample.includes('workbook.xml')) return '.xlsx';
+  }
+  if (/^WEBVTT/i.test(head.trim())) return '.vtt';
+  if (/^\d+\r?\n\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s+-->/.test(head.trim())) return '.srt';
+  return fallbackExt;
+}
+
+function getSemesterTermRoot(semesterTerm = 'winter-2027') {
+  const firstYearRoot = path.join(ONEDRIVE_SCHULICH_ROOT, 'First Year');
+  return semesterTerm === 'fall-2026'
+    ? path.join(firstYearRoot, 'Foundations of Medicine')
+    : path.join(firstYearRoot, 'Principles of Medicine');
+}
+
+function resolveStudyDestination({
+  targetFolderPath = '',
+  semesterTerm = 'winter-2027',
+  folderCategory = 'lecture',
+  fileName = 'document.pdf',
+  lessonLabel = '',
+  explicitFileType = '',
+  autoClassifySubfolder = false,
+}) {
+  const classified = classifyModuleAttachment(fileName, lessonLabel, folderCategory || 'lecture');
+  const fileType = explicitFileType || classified.fileType;
+  const category = classified.category || folderCategory || 'lecture';
+
+  const termRoot = getSemesterTermRoot(semesterTerm);
+  const termLabel = semesterTerm === 'fall-2026' ? 'Fall 2026' : 'Winter 2027';
+
+  // Always place transcripts and module text cleanly in dedicated subfolders under the semester term
+  if (fileType === 'transcript_srt' || fileType === 'transcript_txt') {
+    const destDir = path.join(termRoot, 'Transcripts');
+    return { destDir, folderLabel: `${termLabel} · Transcripts`, fileType, category };
+  }
+  if (fileType === 'module_txt') {
+    const destDir = path.join(termRoot, 'Module Content');
+    return { destDir, folderLabel: `${termLabel} · Module Content`, fileType, category };
+  }
+
+  // When auto-classifying inside Schulich Elentra grabber, keep Readings in Readings, Anatomy in Anatomy, etc.
+  if (autoClassifySubfolder) {
+    let sub = classified.subfolder || 'Lecture Slides';
+    if (sub === 'Lecture Slides' && folderCategory === 'anatomy') sub = 'Anatomy';
+    else if (sub === 'Lecture Slides' && folderCategory === 'clinical_skills') sub = 'Clinical Skills';
+    else if (sub === 'Lecture Slides' && folderCategory === 'dssg') sub = 'DSSG';
+    else if (sub === 'Lecture Slides' && folderCategory === 'isgl') sub = 'ISGL';
+    else if (sub === 'Lecture Slides' && folderCategory === 'practice') sub = 'Practice';
+    const destDir = path.join(termRoot, sub);
+    return { destDir, folderLabel: `${termLabel} · ${sub}`, fileType, category };
+  }
+
+  if (targetFolderPath) {
+    return {
+      destDir: targetFolderPath,
+      folderLabel: path.basename(targetFolderPath),
+      fileType,
+      category,
+    };
+  }
+
+  const fallbackSub = classified.subfolder || 'Lecture Slides';
+  return {
+    destDir: path.join(termRoot, fallbackSub),
+    folderLabel: `${termLabel} · ${fallbackSub}`,
+    fileType,
+    category,
+  };
 }
 
 function buildAvailableFolders() {
@@ -265,6 +357,196 @@ export class LocalCoPilotBridge {
             gdriveLinked,
             slideCount,
             sessionId,
+            ingestError: ingestError || undefined,
+          });
+          return;
+        }
+
+        if (req.method === 'POST' && pathname === '/save-base64') {
+          const body = await readJsonBody(req, 65_000_000);
+          const rawB64 = String(body.base64Data || '').replace(/^data:[^;]+;base64,/, '').trim();
+          if (!rawB64) {
+            sendJson(res, 400, { ok: false, error: 'base64Data is required' });
+            return;
+          }
+
+          const buf = Buffer.from(rawB64, 'base64');
+          if (buf.length < 150) {
+            sendJson(res, 422, { ok: false, error: 'Decoded file payload is empty or too small' });
+            return;
+          }
+
+          const sniffed = sniffBinaryExtension(buf, '');
+          if (sniffed === 'HTML') {
+            sendJson(res, 422, {
+              ok: false,
+              error: 'Fetched URL returned an HTML page (login wall or viewer wrapper), not a document binary',
+            });
+            return;
+          }
+
+          let rawName = String(body.fileName || 'document.pdf')
+            .replace(/\s*\(?\d+(?:\.\d+)?\s*(?:kb|mb|gb|bytes?)\)?\s*$/gi, '')
+            .replace(/\s+\d+(?:\.\d+)?\s*(?:kb|mb|gb|bytes?)\b/gi, '')
+            .trim();
+          const validExts = ['.pdf', '.pptx', '.ppt', '.docx', '.doc', '.xlsx', '.xls', '.srt', '.vtt', '.txt'];
+          let ext = path.extname(rawName).toLowerCase();
+          if (!validExts.includes(ext)) {
+            if (sniffed) {
+              ext = sniffed;
+              rawName = `${rawName}${ext}`;
+            } else {
+              sendJson(res, 422, { ok: false, error: `Unsupported file type for "${rawName}"` });
+              return;
+            }
+          } else if (sniffed && ['.pdf', '.pptx', '.docx', '.xlsx'].includes(sniffed) && ext !== sniffed) {
+            rawName = `${rawName.slice(0, -ext.length)}${sniffed}`;
+            ext = sniffed;
+          }
+
+          const safeName = sanitizeFileName(rawName, `document${ext || '.pdf'}`);
+          const destInfo = resolveStudyDestination({
+            targetFolderPath: String(body.targetFolderPath || '').trim(),
+            semesterTerm: body.semesterTerm || 'winter-2027',
+            folderCategory: body.folderCategory || 'lecture',
+            fileName: safeName,
+            lessonLabel: body.lessonLabel || '',
+            explicitFileType: body.fileType || '',
+            autoClassifySubfolder: body.autoClassifySubfolder !== false,
+          });
+
+          fs.mkdirSync(destInfo.destDir, { recursive: true });
+          const destPath = path.join(destInfo.destDir, safeName);
+          // Mark managed BEFORE write so folder-watcher does not double-ingest!
+          markManagedFilePath(destPath, 240_000);
+          fs.writeFileSync(destPath, buf);
+          this.log(`Saved binary "${safeName}" (${(buf.length / 1024).toFixed(0)} KB) -> ${destPath}`);
+
+          let ingested = false;
+          let gdriveLinked = false;
+          let slideCount = 0;
+          let sessionId = body.sessionId || null;
+          let materialId = null;
+          let ingestError = '';
+
+          if (body.ingestToKevinOs !== false && isSupportedStudyFile(destPath)) {
+            try {
+              const ingestRes = await ingestLocalStudyFile(destPath, {
+                sessionId: body.sessionId || null,
+                sessionTitle: body.sessionTitle || undefined,
+                category: destInfo.category,
+                fileType: destInfo.fileType,
+                panoptoUrl: body.panoptoUrl || undefined,
+                pdfRendererFn: this.pdfRendererFn,
+                runVisionOcrOnDiagrams: false,
+              });
+              if (ingestRes?.ok) {
+                ingested = true;
+                gdriveLinked = ['.pdf', '.pptx', '.docx'].includes(ext);
+                slideCount = ingestRes.slideCount || 0;
+                sessionId = ingestRes.sessionId || sessionId;
+                materialId = ingestRes.materialId || null;
+                this.log(`Ingested "${ingestRes.cleanFileName}" -> session ${sessionId || 'auto'} (${slideCount} slides)`);
+              }
+            } catch (err) {
+              ingestError = err instanceof Error ? err.message : String(err);
+              this.log(`Vault ingest warning for ${safeName}: ${ingestError}`);
+            }
+          }
+
+          this.onActivity({ type: 'filed', fileName: safeName, destPath, ingested });
+
+          sendJson(res, 200, {
+            ok: true,
+            fileName: safeName,
+            destPath,
+            folderLabel: destInfo.folderLabel,
+            fileType: destInfo.fileType,
+            category: destInfo.category,
+            size: buf.length,
+            ingested,
+            gdriveLinked,
+            slideCount,
+            sessionId,
+            materialId,
+            ingestError: ingestError || undefined,
+          });
+          return;
+        }
+
+        if (req.method === 'POST' && pathname === '/save-text') {
+          const body = await readJsonBody(req, 15_000_000);
+          const textContent = String(body.textContent || '').trim();
+          if (textContent.length < 20) {
+            sendJson(res, 400, { ok: false, error: 'textContent is empty or too short' });
+            return;
+          }
+
+          const explicitType = String(body.fileType || '').trim();
+          const defaultExt = explicitType === 'transcript_srt' ? '.srt' : '.txt';
+          let rawName = String(body.fileName || `module_content${defaultExt}`).trim();
+          if (!/\.(txt|srt|vtt)$/i.test(rawName)) {
+            rawName = `${rawName}${defaultExt}`;
+          }
+          const safeName = sanitizeFileName(rawName, `module_content${defaultExt}`);
+
+          const destInfo = resolveStudyDestination({
+            targetFolderPath: String(body.targetFolderPath || '').trim(),
+            semesterTerm: body.semesterTerm || 'winter-2027',
+            folderCategory: body.folderCategory || 'lecture',
+            fileName: safeName,
+            lessonLabel: body.lessonLabel || '',
+            explicitFileType: explicitType,
+            autoClassifySubfolder: true,
+          });
+
+          fs.mkdirSync(destInfo.destDir, { recursive: true });
+          const destPath = path.join(destInfo.destDir, safeName);
+          markManagedFilePath(destPath, 240_000);
+          fs.writeFileSync(destPath, textContent, 'utf8');
+          this.log(`Saved text "${safeName}" (${textContent.length} chars) -> ${destPath}`);
+
+          let ingested = false;
+          let sessionId = body.sessionId || null;
+          let materialId = null;
+          let ingestError = '';
+
+          if (body.ingestToKevinOs !== false && isSupportedStudyFile(destPath)) {
+            try {
+              const ingestRes = await ingestLocalStudyFile(destPath, {
+                sessionId: body.sessionId || null,
+                sessionTitle: body.sessionTitle || undefined,
+                category: destInfo.category,
+                fileType: destInfo.fileType,
+                panoptoUrl: body.panoptoUrl || undefined,
+                panoptoDeliveryId: body.panoptoDeliveryId || undefined,
+                pdfRendererFn: null,
+                runVisionOcrOnDiagrams: false,
+              });
+              if (ingestRes?.ok) {
+                ingested = true;
+                sessionId = ingestRes.sessionId || sessionId;
+                materialId = ingestRes.materialId || null;
+                this.log(`Ingested text "${ingestRes.cleanFileName}" (${destInfo.fileType}) -> session ${sessionId || 'auto'}`);
+              }
+            } catch (err) {
+              ingestError = err instanceof Error ? err.message : String(err);
+              this.log(`Vault text ingest warning for ${safeName}: ${ingestError}`);
+            }
+          }
+
+          this.onActivity({ type: 'filed', fileName: safeName, destPath, ingested });
+
+          sendJson(res, 200, {
+            ok: true,
+            fileName: safeName,
+            destPath,
+            folderLabel: destInfo.folderLabel,
+            fileType: destInfo.fileType,
+            charCount: textContent.length,
+            ingested,
+            sessionId,
+            materialId,
             ingestError: ingestError || undefined,
           });
           return;

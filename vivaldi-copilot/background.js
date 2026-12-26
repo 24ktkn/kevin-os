@@ -1,10 +1,15 @@
+import { runZeroQuotaElentraGrab } from './elentra-grabber.js';
+
 const KEVIN_OS_API = 'https://kevin-os-xr4m.vercel.app';
 const DESKTOP_BRIDGE_URL = 'http://127.0.0.1:43127';
-const MAX_STEPS_PER_RUN = 25;
+const MAX_STEPS_PER_RUN = 18;
 
 let copilotWindowId = null;
 let debuggerAttachedTabId = null;
 let loopRunning = false;
+let grabRunning = false;
+let grabAbortRequested = false;
+let activeGrabDownloadContext = null; // { sessionId, sessionTitle, folderCategory, semesterTerm, targetFolderPath, expiresAt }
 let currentStepElements = [];
 let currentViewport = { width: 1280, height: 800 };
 
@@ -468,6 +473,11 @@ async function runLoop() {
 
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok || !data?.success || !data?.decision) {
+        if (resp.status === 429 || data?.quotaExceeded || /quota|rate.?limit|429|resource_exhausted/i.test(String(data?.error || ''))) {
+          throw new Error(
+            'Google AI Studio free-tier rate limit reached (429). Wait ~60s before AI Vision steps — or for Schulich Elentra / Panopto modules, click "⚡ 1-Click Grab All Files, Text & Panopto" (uses 0 AI quota!).'
+          );
+        }
         throw new Error(data?.error || `Co-Pilot API HTTP ${resp.status}`);
       }
 
@@ -551,8 +561,8 @@ async function runLoop() {
       });
       broadcastState();
 
-      // Short breathing pause so page settles & Kevin can interrupt/steer cleanly
-      await sleep(700);
+      // Calm pacing pause so page settles, Kevin can steer cleanly, and free-tier RPM stays healthy
+      await sleep(1300);
     }
   } catch (err) {
     state.status = 'error';
@@ -564,6 +574,141 @@ async function runLoop() {
     if (state.status === 'idle' || state.status === 'done') {
       await detachDebugger();
     }
+  }
+}
+
+async function runElentraGrabJob(autoFileOverride = null) {
+  if (grabRunning || loopRunning) return;
+  grabRunning = true;
+  grabAbortRequested = false;
+
+  try {
+    if (!state.targetTabId) await pickActiveBrowserTab();
+    const tab = await refreshTargetTabMeta();
+    if (!tab || !tab.id) {
+      throw new Error('No active Vivaldi tab found. Click "Pick Tab" on your Elentra/Rise/Panopto tab first.');
+    }
+
+    if (autoFileOverride) {
+      state.autoFileConfig = { ...state.autoFileConfig, ...autoFileOverride };
+    }
+
+    state.status = 'running';
+    state.stepCount = 1;
+    state.errorMessage = '';
+    state.summary = '';
+    state.needHumanReason = '';
+    state.pendingDecision = null;
+    state.history = [];
+    state.steeringQueue = [];
+    state.extractedLinks = [];
+    state.downloadedFileNames = [];
+    state.lastEngine = 'zero_quota_grabber';
+    state.lastModel = '0 AI Quota (Local DOM + Vivaldi SSO)';
+    state.lastIntent = 'Scanning module lessons, files & Panopto videos...';
+    state.lastThought = 'Direct Vivaldi extraction — zero Gemini API calls used';
+    broadcastState();
+
+    activeGrabDownloadContext = {
+      sessionId: state.autoFileConfig.sessionId || '',
+      sessionTitle: state.autoFileConfig.sessionTitle || '',
+      folderCategory: state.autoFileConfig.folderCategory || 'lecture',
+      semesterTerm: state.autoFileConfig.semesterTerm || 'winter-2027',
+      targetFolderPath: state.autoFileConfig.targetFolderPath || '',
+      expiresAt: Date.now() + 180_000,
+    };
+
+    await updatePageBanner(tab.id, 'running', '⚡ Grabbing module files, text & Panopto (0 Quota)...');
+
+    const res = await runZeroQuotaElentraGrab({
+      tabId: tab.id,
+      windowId: tab.windowId,
+      autoFileConfig: state.autoFileConfig,
+      shouldAbort: () => grabAbortRequested || state.status !== 'running',
+      onProgress: ({ step, intent, detail }) => {
+        state.stepCount = Math.max(state.stepCount + 1, 1);
+        state.lastIntent = intent || 'Grabbing module...';
+        state.lastThought = detail || 'Zero-quota direct Vivaldi extractor';
+        state.history.push({
+          step: state.history.length + 1,
+          intent: intent || 'Grab step',
+          actionSummary: detail || '0 AI quota',
+          result: 'OK',
+        });
+        void updatePageBanner(tab.id, 'running', intent || 'Grabbing module...');
+        broadcastState();
+      },
+      onFileSaved: (item) => {
+        if (item.fileName && !state.downloadedFileNames.includes(item.fileName)) {
+          state.downloadedFileNames.push(item.fileName);
+        }
+        state.filedDownloads.unshift(item);
+        broadcastState();
+      },
+    });
+
+    if (res?.aborted || grabAbortRequested) {
+      state.status = 'idle';
+      await updatePageBanner(tab.id, 'clear');
+      broadcastState();
+      return;
+    }
+
+    // Keep download context updated with auto-matched sessionId for 30s in case a fallback download finishes slightly later
+    if (activeGrabDownloadContext) {
+      activeGrabDownloadContext.sessionId = res.sessionId || activeGrabDownloadContext.sessionId;
+      activeGrabDownloadContext.sessionTitle = res.sessionTitle || activeGrabDownloadContext.sessionTitle;
+      activeGrabDownloadContext.expiresAt = Date.now() + 30_000;
+    }
+
+    if (res.sessionId && !state.autoFileConfig.sessionId) {
+      state.autoFileConfig.sessionId = res.sessionId;
+      state.autoFileConfig.sessionTitle = res.sessionTitle || '';
+    }
+
+    const lines = [
+      `Card: ${res.sessionTitle || '(Unmatched — pick card in dropdown)'}${res.sessionId ? ' (attached in Kevin-OS!)' : ''}`,
+      `• Lessons scanned: ${res.lessonsWalked}`,
+      `• Files saved: ${res.filesSaved}/${res.filesFound}${res.bridgeOnline ? ' → OneDrive + Google Drive + Kevin-OS' : ' → Kevin-OS Cloud + Google Drive'}`,
+      `• Module text: ${res.moduleTextSaved ? `Saved (${res.moduleTextChars.toLocaleString()} chars)` : 'None detected'}`,
+      `• Panopto transcripts: ${res.panoptoSaved}/${res.panoptoFound} grabbed`,
+      `• Gemini API quota used: 0 calls`,
+    ];
+    if (res.filesFailed?.length > 0) {
+      lines.push(
+        `\nSkipped/Failed files:\n${res.filesFailed.map((f) => `- ${f.label}: ${f.reason}`).join('\n')}`
+      );
+    }
+    if (res.panoptoWarnings?.length > 0) {
+      lines.push(`\nPanopto notes:\n${res.panoptoWarnings.map((w) => `- ${w}`).join('\n')}`);
+    }
+
+    if (res.panoptoNeedsAuth) {
+      state.status = 'need_human';
+      state.needHumanReason =
+        'Panopto opened a Western SSO sign-in tab in Vivaldi. Sign in once there, then click "⚡ 1-Click Grab" again to pull the transcripts!';
+      state.summary = lines.join('\n');
+      await updatePageBanner(tab.id, 'need_human', 'Sign into Panopto tab once, then click Grab again');
+    } else {
+      state.status = 'done';
+      state.summary = lines.join('\n');
+      await updatePageBanner(tab.id, 'clear');
+    }
+
+    state.history.push({
+      step: state.history.length + 1,
+      intent: 'Zero-Quota Module Grab Complete',
+      actionSummary: `${res.filesSaved} files · ${res.moduleTextSaved ? 'module text' : 'no text'} · ${res.panoptoSaved} Panopto transcripts`,
+      result: res.sessionTitle || 'Done',
+    });
+    broadcastState();
+  } catch (err) {
+    state.status = 'error';
+    state.errorMessage = err instanceof Error ? err.message : String(err);
+    await updatePageBanner(state.targetTabId, 'paused', `Grab error: ${state.errorMessage.slice(0, 50)}`);
+    broadcastState();
+  } finally {
+    grabRunning = false;
   }
 }
 
@@ -582,12 +727,19 @@ chrome.downloads.onChanged.addListener(async (delta) => {
       state.downloadedFileNames.push(baseName);
     }
 
-    // Only auto-file while Co-Pilot is open or active so everyday Vivaldi downloads stay untouched
+    // Only auto-file while Co-Pilot is open/active OR during an active 1-Click Elentra Grab
+    const hasActiveGrabCtx = Boolean(activeGrabDownloadContext && Date.now() < activeGrabDownloadContext.expiresAt);
     const copilotActiveOrOpen =
       copilotWindowId !== null ||
+      hasActiveGrabCtx ||
       ['running', 'paused', 'confirm', 'need_human'].includes(state.status);
     const cfg = state.autoFileConfig;
-    if (!copilotActiveOrOpen || !cfg.enabled || !cfg.targetFolderPath) {
+    const effectiveTargetFolder = hasActiveGrabCtx
+      ? activeGrabDownloadContext.targetFolderPath || cfg.targetFolderPath
+      : cfg.targetFolderPath;
+    const shouldAutoFile = hasActiveGrabCtx || (cfg.enabled && Boolean(effectiveTargetFolder));
+
+    if (!copilotActiveOrOpen || !shouldAutoFile || !effectiveTargetFolder) {
       if (copilotActiveOrOpen) {
         state.filedDownloads.unshift({
           fileName: baseName,
@@ -607,12 +759,12 @@ chrome.downloads.onChanged.addListener(async (delta) => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         sourcePath: item.filename,
-        targetFolderPath: cfg.targetFolderPath,
-        folderCategory: cfg.folderCategory,
-        semesterTerm: cfg.semesterTerm,
-        sessionId: cfg.sessionId || null,
-        sessionTitle: cfg.sessionTitle || null,
-        ingestToKevinOs: Boolean(cfg.ingestToKevinOs),
+        targetFolderPath: effectiveTargetFolder,
+        folderCategory: hasActiveGrabCtx ? activeGrabDownloadContext.folderCategory : cfg.folderCategory,
+        semesterTerm: hasActiveGrabCtx ? activeGrabDownloadContext.semesterTerm : cfg.semesterTerm,
+        sessionId: (hasActiveGrabCtx ? activeGrabDownloadContext.sessionId : cfg.sessionId) || null,
+        sessionTitle: (hasActiveGrabCtx ? activeGrabDownloadContext.sessionTitle : cfg.sessionTitle) || null,
+        ingestToKevinOs: hasActiveGrabCtx ? true : Boolean(cfg.ingestToKevinOs),
       }),
     });
     const data = await res.json().catch(() => ({}));
@@ -749,13 +901,38 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       return;
     }
 
+    if (msg.type === 'COPILOT_GRAB_ELENTRA') {
+      if (!state.targetTabId) await pickActiveBrowserTab();
+      void runElentraGrabJob(msg.autoFileConfig || null);
+      sendResponse({ ok: true, state });
+      return;
+    }
+
     if (msg.type === 'COPILOT_START') {
       if (!state.targetTabId) await pickActiveBrowserTab();
-      state.goal = String(msg.goal || '').trim();
+      await refreshTargetTabMeta();
+      const goalText = String(msg.goal || '').trim();
+      state.goal = goalText;
       state.preset = msg.preset || state.preset;
       if (msg.autoFileConfig) {
         state.autoFileConfig = { ...state.autoFileConfig, ...msg.autoFileConfig };
       }
+
+      // Smart Zero-Quota Auto-Route: if on Elentra / Rise 360 / Panopto and asking to grab/retrieve/download module files or transcripts,
+      // run our deterministic 0-quota extractor directly instead of burning Gemini Vision quota!
+      const isSchoolUrl = /elentra\.schulich\.uwo\.ca|panopto\.com|rise\.articulate|\/object\/|owl\.uwo\.ca/i.test(
+        state.targetTabUrl || ''
+      );
+      const isGrabGoal =
+        /\b(grab|retrieve|collect|compile|extract|capture|pull|download|get)\b.*\b(files?|slides?|pdf|pptx|docx|transcripts?|captions?|panopto|module|text|everything|all|resources?)\b/i.test(
+          goalText
+        );
+      if (isSchoolUrl && isGrabGoal) {
+        void runElentraGrabJob(msg.autoFileConfig || null);
+        sendResponse({ ok: true, state });
+        return;
+      }
+
       state.status = 'running';
       state.stepCount = 0;
       state.errorMessage = '';
@@ -809,6 +986,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
     if (msg.type === 'COPILOT_RESUME') {
       if (state.status === 'paused' || state.status === 'need_human' || state.status === 'error') {
+        if (state.lastEngine === 'zero_quota_grabber') {
+          void runElentraGrabJob();
+          sendResponse({ ok: true, state });
+          return;
+        }
         state.status = 'running';
         state.errorMessage = '';
         state.needHumanReason = '';
@@ -868,6 +1050,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
     if (msg.type === 'COPILOT_STOP') {
       const prevTab = state.targetTabId;
+      grabAbortRequested = true;
       state.status = 'idle';
       state.pendingDecision = null;
       state.needHumanReason = '';

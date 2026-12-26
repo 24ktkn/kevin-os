@@ -30,6 +30,11 @@ const els = {
   targetUrl: document.getElementById('targetUrl'),
   pickTabBtn: document.getElementById('pickTabBtn'),
   presetBtns: Array.from(document.querySelectorAll('.preset-btn')),
+  elentraGrabCard: document.getElementById('elentraGrabCard'),
+  grabMatchedText: document.getElementById('grabMatchedText'),
+  toggleAutoFileBtn: document.getElementById('toggleAutoFileBtn'),
+  grabModuleBtn: document.getElementById('grabModuleBtn'),
+  openKevinOsBtn: document.getElementById('openKevinOsBtn'),
   autoFileCard: document.getElementById('autoFileCard'),
   autoFileEnabled: document.getElementById('autoFileEnabled'),
   autoFileFields: document.getElementById('autoFileFields'),
@@ -86,6 +91,114 @@ let allSessions = [];
 let bridgeOnline = false;
 let recognition = null;
 let isListening = false;
+let latestTabUrl = '';
+let latestTabTitle = '';
+let lastAutoMatchedUrl = '';
+let userManuallyPickedSession = false;
+let forceShowAutoFile = false;
+
+function isSchoolTabUrl(url = '') {
+  return /elentra\.schulich\.uwo\.ca|panopto\.com|rise\.articulate|\/object\/|owl\.uwo\.ca/i.test(String(url || ''));
+}
+
+function normalizeTitleTokens(str = '') {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/\(\s*\d+\s*(?:min|mins|minutes?)\s*\)/gi, ' ')
+    .replace(/\b(elentra|schulich|western|uwo|articulate|rise|module|online|lecture|overview|slides|panopto)\b/gi, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length >= 2);
+}
+
+function findBestSessionMatch(url = '', title = '') {
+  if (!Array.isArray(allSessions) || allSessions.length === 0) return null;
+  const evMatch = String(url || '').match(/events\?[^#]*\bid=(\d+)/i);
+  if (evMatch) {
+    const idNeedle = `id=${evMatch[1]}`;
+    const exact = allSessions.find((s) => String(s.elentra_url || '').includes(idNeedle));
+    if (exact) return exact;
+  }
+  const qTokens = Array.from(new Set(normalizeTitleTokens(title)));
+  if (qTokens.length === 0) return null;
+
+  let best = null;
+  let bestScore = 0;
+  for (const s of allSessions) {
+    const sTokens = Array.from(new Set(normalizeTitleTokens(s.title || '')));
+    if (sTokens.length === 0) continue;
+    let hits = 0;
+    for (const t of sTokens) {
+      if (qTokens.includes(t)) hits += 1;
+    }
+    const recall = hits / sTokens.length;
+    const precision = hits / Math.max(1, qTokens.length);
+    const score = recall * 0.72 + precision * 0.28;
+    if (hits >= 2 && score > bestScore) {
+      bestScore = score;
+      best = s;
+    } else if (sTokens.length === 1 && hits === 1 && recall === 1 && score > bestScore) {
+      bestScore = score;
+      best = s;
+    }
+  }
+  return bestScore >= 0.45 ? best : null;
+}
+
+function selectFolderForCategory(cat = 'lecture') {
+  if (!availableFolders.length) return;
+  const targetCat = cat === 'module' ? 'lecture' : cat;
+  const folder = availableFolders.find((f) => f.semester === 'winter-2027' && f.category === targetCat)
+    || availableFolders.find((f) => f.semester === 'winter-2027' && f.category === 'lecture');
+  if (folder && els.folderSelect.value !== folder.path) {
+    els.folderSelect.value = folder.path;
+  }
+}
+
+function updateGrabCardVisibility() {
+  const onSchool = isSchoolTabUrl(latestTabUrl);
+  const showGrab = currentPreset === 'elentra' || onSchool;
+  els.elentraGrabCard.classList.toggle('hidden', !showGrab);
+
+  const showAutoFile = currentPreset === 'elentra' || currentPreset === 'download' || forceShowAutoFile;
+  els.autoFileCard.classList.toggle('hidden', !showAutoFile);
+  els.schoolSyncRow.classList.toggle('hidden', !(currentPreset === 'elentra' || onSchool || forceShowAutoFile));
+
+  const sessId = els.sessionSelect.value || '';
+  const sessMatch = allSessions.find((s) => s.id === sessId);
+  if (sessMatch) {
+    const wk = sessMatch.week_number ? `Wk ${sessMatch.week_number}` : 'Hub';
+    els.grabMatchedText.textContent = `✓ Card: [${wk}] ${sessMatch.title}`;
+    els.grabMatchedText.title = sessMatch.title;
+  } else {
+    els.grabMatchedText.textContent = 'Auto-match card on Grab (or pick manually)';
+    els.grabMatchedText.title = '';
+  }
+}
+
+function maybeAutoMatchSession() {
+  if (latestTabUrl && latestTabUrl !== lastAutoMatchedUrl) {
+    lastAutoMatchedUrl = latestTabUrl;
+    userManuallyPickedSession = false;
+  }
+  if (!userManuallyPickedSession && allSessions.length > 0 && (isSchoolTabUrl(latestTabUrl) || currentPreset === 'elentra')) {
+    const matched = findBestSessionMatch(latestTabUrl, latestTabTitle);
+    if (matched) {
+      const prevSession = els.sessionSelect.value;
+      const prevFolder = els.folderSelect.value;
+      if (!Array.from(els.sessionSelect.options).some((o) => o.value === matched.id)) {
+        renderSessionOptions('');
+      }
+      els.sessionSelect.value = matched.id;
+      selectFolderForCategory(matched.category || 'lecture');
+      if (prevSession !== els.sessionSelect.value || prevFolder !== els.folderSelect.value) {
+        pushAutoFileConfig();
+      }
+    }
+  }
+  updateGrabCardVisibility();
+}
 
 function rpc(payload) {
   return new Promise((resolve) => {
@@ -116,16 +229,17 @@ function getSelectedAutoFileConfig() {
 
   const sessId = els.sessionSelect.value || '';
   const sessMatch = allSessions.find((s) => s.id === sessId);
+  const onSchool = isSchoolTabUrl(latestTabUrl);
 
   return {
-    enabled: Boolean(els.autoFileEnabled.checked && (currentPreset === 'elentra' || currentPreset === 'download')),
+    enabled: Boolean(els.autoFileEnabled.checked && (currentPreset === 'elentra' || currentPreset === 'download' || onSchool)),
     targetFolderPath,
     targetFolderLabel,
-    folderCategory,
+    folderCategory: sessMatch?.category || folderCategory,
     semesterTerm,
     sessionId: sessId,
     sessionTitle: sessMatch?.title || '',
-    ingestToKevinOs: Boolean(els.ingestKevinOs.checked && currentPreset === 'elentra'),
+    ingestToKevinOs: Boolean(els.ingestKevinOs.checked && (currentPreset === 'elentra' || onSchool)),
   };
 }
 
@@ -154,9 +268,7 @@ function setPreset(preset) {
   currentPreset = preset;
   els.presetBtns.forEach((b) => b.classList.toggle('active', b.dataset.preset === preset));
   els.researchDealsBtn.classList.toggle('hidden', preset !== 'shopping');
-  const showAutoFile = preset === 'elentra' || preset === 'download';
-  els.autoFileCard.classList.toggle('hidden', !showAutoFile);
-  els.schoolSyncRow.classList.toggle('hidden', preset !== 'elentra');
+  if (preset !== 'elentra') forceShowAutoFile = false;
 
   if (preset === 'general') {
     els.goalInput.placeholder =
@@ -169,10 +281,11 @@ function setPreset(preset) {
       'Tell Co-Pilot which files to find and download into your chosen folder...';
   } else {
     els.goalInput.placeholder =
-      'e.g. Open the Lecture Slides tab in this Elentra module and download the PDF slides and handout (skip optional readings).';
+      'For Elentra/Rise/Panopto modules, click the green ⚡ 1-Click Grab button above (0 AI quota!) — or type a custom AI instruction here.';
   }
 
   renderExampleChips();
+  updateGrabCardVisibility();
   pushAutoFileConfig();
 }
 
@@ -237,6 +350,7 @@ async function loadSchoolSessions() {
     if (!res.ok || !Array.isArray(data?.sessions)) return;
     allSessions = data.sessions.filter((s) => s.title);
     renderSessionOptions('');
+    maybeAutoMatchSession();
   } catch {
     // ignore
   }
@@ -272,6 +386,15 @@ function renderState(st) {
   els.targetTitle.textContent = st.targetTabTitle || 'No Vivaldi tab locked yet';
   els.targetUrl.textContent = st.targetTabUrl || 'Click "Pick Tab" to lock onto your active Vivaldi tab';
 
+  latestTabUrl = st.targetTabUrl || '';
+  latestTabTitle = st.targetTabTitle || '';
+  if (st.autoFileConfig?.sessionId && !userManuallyPickedSession && els.sessionSelect.value !== st.autoFileConfig.sessionId) {
+    if (Array.from(els.sessionSelect.options).some((o) => o.value === st.autoFileConfig.sessionId)) {
+      els.sessionSelect.value = st.autoFileConfig.sessionId;
+    }
+  }
+  maybeAutoMatchSession();
+
   const status = st.status || 'idle';
   els.statusBadge.textContent = status.replace('_', ' ').toUpperCase();
   els.statusBadge.className = `status-badge status-${status}`;
@@ -279,11 +402,17 @@ function renderState(st) {
   const activeRun = ['running', 'paused', 'confirm', 'need_human', 'error'].includes(status);
   els.flightDeck.classList.toggle('hidden', !activeRun);
   els.startBtn.disabled = status === 'running';
+  els.grabModuleBtn.disabled = status === 'running';
 
   if (activeRun) {
     els.flightStep.textContent = `Step ${st.stepCount || 0} · ${status.replace('_', ' ')}`;
     els.flightIntent.textContent = st.lastIntent || 'Working...';
-    const engineLabel = st.lastEngine === 'native_computer_use' ? 'Gemini Computer Use' : 'Gemini Vision SoM';
+    const engineLabel =
+      st.lastEngine === 'zero_quota_grabber'
+        ? '⚡ Zero-Quota Vivaldi Grabber'
+        : st.lastEngine === 'native_computer_use'
+        ? 'Gemini Computer Use'
+        : 'Gemini Vision SoM';
     els.flightMeta.textContent = [st.lastThought, st.lastModel ? `${engineLabel} (${st.lastModel})` : '']
       .filter(Boolean)
       .join(' · ');
@@ -591,7 +720,30 @@ els.folderSelect.addEventListener('change', () => {
 els.customFolderInput.addEventListener('input', () => pushAutoFileConfig());
 els.ingestKevinOs.addEventListener('change', () => pushAutoFileConfig());
 els.sessionFilterInput.addEventListener('input', (e) => renderSessionOptions(e.target.value));
-els.sessionSelect.addEventListener('change', () => pushAutoFileConfig());
+els.sessionSelect.addEventListener('change', () => {
+  userManuallyPickedSession = Boolean(els.sessionSelect.value);
+  const sessMatch = allSessions.find((s) => s.id === els.sessionSelect.value);
+  if (sessMatch?.category) selectFolderForCategory(sessMatch.category);
+  updateGrabCardVisibility();
+  pushAutoFileConfig();
+});
+
+els.toggleAutoFileBtn.addEventListener('click', () => {
+  forceShowAutoFile = !forceShowAutoFile;
+  updateGrabCardVisibility();
+  if (forceShowAutoFile) els.sessionFilterInput.focus();
+});
+
+els.grabModuleBtn.addEventListener('click', () => {
+  void rpc({
+    type: 'COPILOT_GRAB_ELENTRA',
+    autoFileConfig: getSelectedAutoFileConfig(),
+  }).then((r) => renderState(r?.state));
+});
+
+els.openKevinOsBtn.addEventListener('click', () => {
+  void rpc({ type: 'COPILOT_OPEN_URL', url: `${KEVIN_OS_API}/school`, newTab: true });
+});
 
 els.openFolderBtn.addEventListener('click', () => {
   const cfg = getSelectedAutoFileConfig();
