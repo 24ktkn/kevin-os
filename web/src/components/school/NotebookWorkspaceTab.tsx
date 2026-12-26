@@ -1347,8 +1347,19 @@ export default function NotebookWorkspaceTab({
       } else {
         setRewriteInstructions('');
         setEditorView('visual');
+        if (data.tabUrl) {
+          setTabUrl(data.tabUrl);
+          setSessions((prev) =>
+            prev.map((s) => (s.id === selectedSession.id ? { ...s, gdoc_url: data.tabUrl } : s))
+          );
+          setSelectedSession((prev) =>
+            prev && prev.id === selectedSession.id ? { ...prev, gdoc_url: data.tabUrl } : prev
+          );
+        }
         setWorkspaceStatus(data.message || 'Pre-written notes added to your Master Google Doc!');
-        await selectSession(selectedSession);
+        if (!data.headingOnly) {
+          await selectSession(selectedSession);
+        }
       }
     } finally {
       setPrewritingNotes(false);
@@ -2122,30 +2133,48 @@ export default function NotebookWorkspaceTab({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-          {selectedSession && (
+          {selectedSession && (() => {
+            const hasActivePrewriteFiles = materials.some(
+              (m) => !excludedPrewriteIds.includes(m.id)
+            );
+            const hasExistingNote = notesMarkdown.trim().length > 0;
+            const isHeadingOnlyMode = !hasExistingNote && !hasActivePrewriteFiles;
+            return (
             <div className="relative flex items-center gap-1">
-              <button
-                type="button"
-                disabled={prewritingNotes || deletingNotes}
-                onClick={() => {
-                  if (notesMarkdown.trim()) {
-                    setRewritePopoverOpen((v) => !v);
-                  } else {
-                    void handlePrewriteNotes();
+              {(hasActivePrewriteFiles || !hasExistingNote) && (
+                <button
+                  type="button"
+                  disabled={prewritingNotes || deletingNotes}
+                  onClick={() => {
+                    if (hasExistingNote) {
+                      setRewritePopoverOpen((v) => !v);
+                    } else {
+                      void handlePrewriteNotes();
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gradient-to-r from-indigo-500/25 to-cyan-500/25 border border-cyan-500/40 text-[11px] font-semibold text-cyan-100 hover:brightness-110 disabled:opacity-50 cursor-pointer"
+                  title={
+                    isHeadingOnlyMode
+                      ? 'No files attached — creates the styled heading & Google Doc Quick Jump link so you can type your own notes'
+                      : hasExistingNote
+                      ? 'Rewrite this pre-written note in Maggie’s Notes style with embedded visuals (optional custom guidance)'
+                      : 'Have Gemini pre-write detailed Maggie-style notes + visual figures into your Master Google Doc'
                   }
-                }}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gradient-to-r from-indigo-500/25 to-cyan-500/25 border border-cyan-500/40 text-[11px] font-semibold text-cyan-100 hover:brightness-110 disabled:opacity-50 cursor-pointer"
-                title={
-                  notesMarkdown.trim()
-                    ? 'Rewrite this pre-written note in Maggie’s Notes style with embedded visuals (optional custom guidance)'
-                    : 'Have Gemini pre-write detailed Maggie-style notes + visual figures into your Master Google Doc'
-                }
-              >
-                <Sparkles className={`h-3 w-3 ${prewritingNotes ? 'animate-spin' : ''}`} />
-                <span>
-                  {prewritingNotes ? 'Writing...' : notesMarkdown.trim() ? 'Rewrite' : 'Pre-Write'}
-                </span>
-              </button>
+                >
+                  <Sparkles className={`h-3 w-3 ${prewritingNotes ? 'animate-spin' : ''}`} />
+                  <span>
+                    {prewritingNotes
+                      ? isHeadingOnlyMode
+                        ? 'Creating...'
+                        : 'Writing...'
+                      : isHeadingOnlyMode
+                      ? 'Create Heading'
+                      : hasExistingNote
+                      ? 'Rewrite'
+                      : 'Pre-Write'}
+                  </span>
+                </button>
+              )}
 
               {rewritePopoverOpen && (
                 <div
@@ -2208,7 +2237,8 @@ export default function NotebookWorkspaceTab({
                 </button>
               )}
             </div>
-          )}
+            );
+          })()}
           {selectedSession && (
             <button
               type="button"

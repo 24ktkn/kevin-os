@@ -326,6 +326,7 @@ export async function POST(req: NextRequest) {
 
       let noteBodyMarkdown = (body.customMarkdown || '').trim();
       let modelUsed = body.customMarkdown ? 'antigravity-frontier' : 'gemini-4-hydrogen';
+      let headingOnlyNoFiles = false;
 
       if (!noteBodyMarkdown) {
         // Cleanly separate Core Slides/Notes, Embedded Module Web Text, Panopto Transcripts, Supplemental Readings,
@@ -387,6 +388,21 @@ export async function POST(req: NextRequest) {
             transcriptBlocks.push(String(m.extracted_text).slice(0, 22000));
           }
         }
+
+        const hasAttachedSourceContent =
+          materials.length > 0 &&
+          (slideBlocks.length > 0 ||
+            moduleTextBlocks.length > 0 ||
+            transcriptBlocks.length > 0 ||
+            readingBlocks.length > 0);
+
+        if (!hasAttachedSourceContent) {
+          // No attached slides/files -> skip AI note generation completely and just create the styled
+          // Google Doc heading + Page 1 Quick Jump link so Kevin can type his own notes directly!
+          headingOnlyNoFiles = true;
+          noteBodyMarkdown = '';
+          modelUsed = 'heading-only';
+        } else {
 
         const isGroupAssignment =
           session.category === 'dssg' ||
@@ -524,6 +540,7 @@ CRITICAL ORGANIZATION & CLARITY RULES (EMULATE MAGGIE'S MED NOTES):
         }
         noteBodyMarkdown = cleanedBody;
         modelUsed = aiRes.modelUsed;
+        }
       }
 
       const fullSectionMarkdown = [
@@ -602,33 +619,35 @@ CRITICAL ORGANIZATION & CLARITY RULES (EMULATE MAGGIE'S MED NOTES):
         })
         .eq('id', session.id);
 
-      // Re-index into Clerkship Knowledge Vault immediately
+      // Re-index into Clerkship Knowledge Vault immediately (only when note has body content)
       if (nbRow?.id) {
         await sb
           .from('school_knowledge_chunks')
           .delete()
           .eq('source_id', nbRow.id)
           .eq('source_type', 'notebook');
-        const emb = await embedMultimodalContent({
-          text: `${session.title} (${placement.blockName} Week ${session.week_number || placement.semesterWeekNumber})\n${noteBodyMarkdown.slice(0, 10000)}`,
-        });
-        await sb.from('school_knowledge_chunks').insert({
-          block_id: session.block_id || null,
-          session_id: session.id,
-          source_type: 'notebook',
-          source_id: nbRow.id,
-          title: session.title,
-          subtitle: `${placement.blockName} · Week ${session.week_number || placement.semesterWeekNumber} · Google Doc`,
-          content: noteBodyMarkdown.slice(0, 14000),
-          panopto_url: writeRes.tabUrl,
-          is_completed_source: isCompleted,
-          ...(emb ? { embedding: emb } : {}),
-        });
+        if (noteBodyMarkdown.trim().length > 0) {
+          const emb = await embedMultimodalContent({
+            text: `${session.title} (${placement.blockName} Week ${session.week_number || placement.semesterWeekNumber})\n${noteBodyMarkdown.slice(0, 10000)}`,
+          });
+          await sb.from('school_knowledge_chunks').insert({
+            block_id: session.block_id || null,
+            session_id: session.id,
+            source_type: 'notebook',
+            source_id: nbRow.id,
+            title: session.title,
+            subtitle: `${placement.blockName} · Week ${session.week_number || placement.semesterWeekNumber} · Google Doc`,
+            content: noteBodyMarkdown.slice(0, 14000),
+            panopto_url: writeRes.tabUrl,
+            is_completed_source: isCompleted,
+            ...(emb ? { embedding: emb } : {}),
+          });
+        }
       }
 
-      // Coupled Anki Deck Audit (runs alongside pre-written notes by default!)
+      // Coupled Anki Deck Audit (skip when creating a blank heading-only stub!)
       let ankiAuditSummary: Record<string, unknown> | null = null;
-      if (body.runAnkiAudit !== false) {
+      if (!headingOnlyNoFiles && body.runAnkiAudit !== false && noteBodyMarkdown.trim().length > 0) {
         try {
           const auditReq = new NextRequest('http://localhost:3000/api/anki/audit', {
             method: 'POST',
@@ -652,15 +671,20 @@ CRITICAL ORGANIZATION & CLARITY RULES (EMULATE MAGGIE'S MED NOTES):
 
       return NextResponse.json({
         success: true,
+        headingOnly: headingOnlyNoFiles,
         tabUrl: writeRes.tabUrl,
         tabTitle: targetTab.tabTitle,
         headingTitle,
         modelUsed,
         ankiAudit: ankiAuditSummary,
         autoSplitNotice: splitNotice || undefined,
-        message: `Wrote "${headingTitle}" into Google Doc (${targetTab.tabTitle}) using ${modelUsed}${
-          ankiAuditSummary?.success ? ' + staged Anki deck audit in Approval Inbox!' : '!'
-        }${splitNotice ? ` ${splitNotice}` : ''}`,
+        message: headingOnlyNoFiles
+          ? `Created heading & Quick Jump link for "${headingTitle}" in Google Doc (${targetTab.tabTitle}) — no files attached, ready for you to type your own notes!${
+              splitNotice ? ` ${splitNotice}` : ''
+            }`
+          : `Wrote "${headingTitle}" into Google Doc (${targetTab.tabTitle}) using ${modelUsed}${
+              ankiAuditSummary?.success ? ' + staged Anki deck audit in Approval Inbox!' : '!'
+            }${splitNotice ? ` ${splitNotice}` : ''}`,
       });
     }
 
