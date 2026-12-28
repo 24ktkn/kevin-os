@@ -52,8 +52,16 @@ const els = {
   researchDealsBtn: document.getElementById('researchDealsBtn'),
   flightDeck: document.getElementById('flightDeck'),
   flightStep: document.getElementById('flightStep'),
+  flightTimer: document.getElementById('flightTimer'),
+  progressBarWrap: document.getElementById('progressBarWrap'),
+  progressBarFill: document.getElementById('progressBarFill'),
   flightIntent: document.getElementById('flightIntent'),
   flightMeta: document.getElementById('flightMeta'),
+  telemetryRow: document.getElementById('telemetryRow'),
+  telLessons: document.getElementById('telLessons'),
+  telFiles: document.getElementById('telFiles'),
+  telText: document.getElementById('telText'),
+  telPanopto: document.getElementById('telPanopto'),
   approvalBanner: document.getElementById('approvalBanner'),
   approvalReason: document.getElementById('approvalReason'),
   approveBtn: document.getElementById('approveBtn'),
@@ -388,6 +396,22 @@ function renderSessionOptions(filterText) {
   }
 }
 
+function formatElapsedClock(sec = 0) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const rem = String(s % 60).padStart(2, '0');
+  return `⏱ ${m}:${rem}`;
+}
+
+function formatShortClock(ts) {
+  if (!ts) return '';
+  try {
+    return new Date(ts).toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
 function renderState(st) {
   if (!st) return;
 
@@ -413,7 +437,33 @@ function renderState(st) {
   els.grabModuleBtn.disabled = status === 'running';
 
   if (activeRun) {
-    els.flightStep.textContent = `Step ${st.stepCount || 0} · ${status.replace('_', ' ')}`;
+    const gp = st.grabProgress;
+    if (gp && st.lastEngine === 'zero_quota_grabber') {
+      els.flightStep.textContent = `Phase ${gp.phase}/${gp.totalPhases} · ${gp.phaseLabel} · ${gp.percent}%`;
+      els.progressBarWrap.classList.remove('hidden');
+      els.progressBarFill.style.width = `${Math.max(2, Math.min(100, gp.percent || 0))}%`;
+
+      const m = gp.metrics || {};
+      els.telemetryRow.classList.remove('hidden');
+      els.telLessons.textContent = `📄 Lessons ${m.lessonsDone || 0}/${m.lessonsTotal || 1}`;
+      els.telLessons.classList.toggle('tel-active', (m.lessonsDone || 0) > 0);
+      els.telFiles.textContent = `📎 Files ${m.filesSaved || 0}/${m.filesFound || 0}`;
+      els.telFiles.classList.toggle('tel-active', (m.filesSaved || 0) > 0);
+      els.telText.textContent = m.textSaved
+        ? `📝 Text ${(m.textChars / 1000).toFixed(1)}k ✓`
+        : m.textChars > 0
+        ? `📝 Text ${(m.textChars / 1000).toFixed(1)}k`
+        : '📝 Text —';
+      els.telText.classList.toggle('tel-active', Boolean(m.textSaved));
+      els.telPanopto.textContent = `🎬 Panopto ${m.panoptoSaved || 0}/${m.panoptoFound || 0}`;
+      els.telPanopto.classList.toggle('tel-active', (m.panoptoSaved || 0) > 0);
+    } else {
+      els.flightStep.textContent = `Step ${st.stepCount || 0} · ${status.replace('_', ' ')}`;
+      els.progressBarWrap.classList.add('hidden');
+      els.telemetryRow.classList.add('hidden');
+    }
+
+    els.flightTimer.textContent = formatElapsedClock(st.elapsedSec || 0);
     els.flightIntent.textContent = st.lastIntent || 'Working...';
     const engineLabel =
       st.lastEngine === 'zero_quota_grabber'
@@ -512,7 +562,7 @@ function renderState(st) {
 
       const titleEl = document.createElement('div');
       titleEl.className = 'item-title';
-      titleEl.textContent = dl.fileName;
+      titleEl.textContent = dl.sizeLabel ? `${dl.fileName} (${dl.sizeLabel})` : dl.fileName;
 
       const subEl = document.createElement('div');
       subEl.className = 'item-sub';
@@ -522,7 +572,7 @@ function renderState(st) {
       if (dl.status === 'filed') {
         const b1 = document.createElement('span');
         b1.className = 'badge-inline badge-green';
-        b1.textContent = '✓ OneDrive Filed';
+        b1.textContent = '✓ OneDrive Saved';
         badges.appendChild(b1);
       }
       if (dl.ingested) {
@@ -530,6 +580,11 @@ function renderState(st) {
         b2.className = 'badge-inline badge-cyan';
         b2.textContent = `☁️ Drive + Vault${dl.slideCount ? ` (${dl.slideCount} slides)` : ''}`;
         badges.appendChild(b2);
+      } else if (dl.syncStage) {
+        const bSync = document.createElement('span');
+        bSync.className = 'badge-inline badge-amber';
+        bSync.textContent = `⏳ ${dl.syncStage}`;
+        badges.appendChild(bSync);
       }
 
       main.appendChild(titleEl);
@@ -567,7 +622,8 @@ function renderState(st) {
       item.className = `step-row${h.intent === 'User live correction' ? ' steer-row' : ''}`;
       const head = document.createElement('div');
       head.className = 'step-head';
-      head.textContent = h.intent === 'User live correction' ? `⚡ Live Steering` : `Step ${h.step}: ${h.intent}`;
+      const tsPrefix = h.ts ? `${formatShortClock(h.ts)} · ` : '';
+      head.textContent = h.intent === 'User live correction' ? `${tsPrefix}⚡ Live Steering` : `${tsPrefix}${h.intent}`;
       const sub = document.createElement('div');
       sub.className = 'step-sub';
       sub.textContent = `${h.actionSummary || ''}${h.result && h.result !== 'OK' ? ` — ${h.result}` : ''}`;
@@ -809,6 +865,8 @@ els.micBtn.addEventListener('click', toggleVoiceSteering);
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg?.type === 'COPILOT_STATE' && msg.state) {
     renderState(msg.state);
+  } else if (msg?.type === 'COPILOT_TICK' && typeof msg.elapsedSec === 'number') {
+    els.flightTimer.textContent = formatElapsedClock(msg.elapsedSec);
   }
 });
 

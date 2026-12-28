@@ -318,6 +318,87 @@ export class LocalCoPilotBridge {
     this.onActivity = onActivity;
     this.server = null;
     this.listening = false;
+    this.ingestJobs = new Map();
+    this.ingestQueue = [];
+    this.ingestWorkerActive = false;
+    this.jobSeq = 0;
+  }
+
+  enqueueIngestJob({ destPath, fileName, ext = '', ingestOptions = {} }) {
+    this.jobSeq += 1;
+    const id = `job_${Date.now()}_${this.jobSeq}`;
+    const job = {
+      id,
+      fileName,
+      destPath,
+      status: 'queued', // queued | running | done | error
+      stage: 'Queued for Kevin-OS & Google Drive sync...',
+      ingested: false,
+      gdriveLinked: false,
+      slideCount: 0,
+      sessionId: ingestOptions.sessionId || null,
+      materialId: null,
+      error: '',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    this.ingestJobs.set(id, job);
+    // Prune older completed jobs beyond 80 entries
+    if (this.ingestJobs.size > 80) {
+      const oldestKey = this.ingestJobs.keys().next().value;
+      if (oldestKey) this.ingestJobs.delete(oldestKey);
+    }
+    this.ingestQueue.push({ id, destPath, ext, ingestOptions });
+    void this.drainIngestQueue();
+    return job;
+  }
+
+  async drainIngestQueue() {
+    if (this.ingestWorkerActive) return;
+    this.ingestWorkerActive = true;
+    try {
+      while (this.ingestQueue.length > 0) {
+        const task = this.ingestQueue.shift();
+        const job = this.ingestJobs.get(task.id);
+        if (!job) continue;
+        job.status = 'running';
+        job.stage = 'Starting Kevin-OS Vault ingest...';
+        job.updatedAt = Date.now();
+
+        try {
+          const ingestRes = await ingestLocalStudyFile(task.destPath, {
+            ...task.ingestOptions,
+            onProgress: (stageText) => {
+              job.stage = String(stageText || 'Processing...');
+              job.updatedAt = Date.now();
+            },
+          });
+          if (ingestRes?.ok) {
+            job.status = 'done';
+            job.ingested = true;
+            job.gdriveLinked = ['.pdf', '.pptx', '.docx'].includes(task.ext);
+            job.slideCount = ingestRes.slideCount || 0;
+            job.sessionId = ingestRes.sessionId || job.sessionId;
+            job.materialId = ingestRes.materialId || null;
+            job.stage = `Synced to Kevin-OS${job.slideCount ? ` (${job.slideCount} slides)` : ''}${job.gdriveLinked ? ' + Google Drive' : ''}`;
+            this.log(`Async ingest complete: "${ingestRes.cleanFileName}" -> session ${job.sessionId || 'auto'} (${job.slideCount} slides)`);
+          } else {
+            job.status = 'error';
+            job.error = ingestRes?.reason || 'Skipped during ingest';
+            job.stage = job.error;
+          }
+        } catch (err) {
+          job.status = 'error';
+          job.error = err instanceof Error ? err.message : String(err);
+          job.stage = `Sync error: ${job.error}`;
+          this.log(`Async ingest warning for ${job.fileName}: ${job.error}`);
+        }
+        job.updatedAt = Date.now();
+        this.onActivity({ type: 'filed', fileName: job.fileName, destPath: job.destPath, ingested: job.ingested });
+      }
+    } finally {
+      this.ingestWorkerActive = false;
+    }
   }
 
   log(msg) {
@@ -359,6 +440,20 @@ export class LocalCoPilotBridge {
             oneDriveRoot: ONEDRIVE_SCHULICH_ROOT,
             folders: buildAvailableFolders(),
           });
+          return;
+        }
+
+        if (req.method === 'GET' && pathname === '/job-status') {
+          const idsParam = urlObj.searchParams.get('ids') || '';
+          const ids = idsParam
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const jobs =
+            ids.length > 0
+              ? ids.map((id) => this.ingestJobs.get(id)).filter(Boolean)
+              : Array.from(this.ingestJobs.values()).slice(-20);
+          sendJson(res, 200, { ok: true, jobs });
           return;
         }
 
@@ -537,33 +632,46 @@ export class LocalCoPilotBridge {
           let sessionId = body.sessionId || null;
           let materialId = null;
           let ingestError = '';
+          let jobId = null;
+          let ingestStatus = 'skipped';
 
           if (body.ingestToKevinOs !== false && isSupportedStudyFile(destPath)) {
-            try {
-              const ingestRes = await ingestLocalStudyFile(destPath, {
-                sessionId: body.sessionId || null,
-                sessionTitle: body.sessionTitle || undefined,
-                category: destInfo.category,
-                fileType: destInfo.fileType,
-                panoptoUrl: body.panoptoUrl || undefined,
-                pdfRendererFn: this.pdfRendererFn,
-                runVisionOcrOnDiagrams: false,
-              });
-              if (ingestRes?.ok) {
-                ingested = true;
-                gdriveLinked = ['.pdf', '.pptx', '.docx'].includes(ext);
-                slideCount = ingestRes.slideCount || 0;
-                sessionId = ingestRes.sessionId || sessionId;
-                materialId = ingestRes.materialId || null;
-                this.log(`Ingested "${ingestRes.cleanFileName}" -> session ${sessionId || 'auto'} (${slideCount} slides)`);
+            const ingestOpts = {
+              sessionId: body.sessionId || null,
+              sessionTitle: body.sessionTitle || undefined,
+              category: destInfo.category,
+              fileType: destInfo.fileType,
+              panoptoUrl: body.panoptoUrl || undefined,
+              pdfRendererFn: this.pdfRendererFn,
+              runVisionOcrOnDiagrams: false,
+            };
+            if (body.asyncIngest) {
+              const job = this.enqueueIngestJob({ destPath, fileName: safeName, ext, ingestOptions: ingestOpts });
+              jobId = job.id;
+              ingestStatus = job.status;
+            } else {
+              try {
+                const ingestRes = await ingestLocalStudyFile(destPath, ingestOpts);
+                if (ingestRes?.ok) {
+                  ingested = true;
+                  ingestStatus = 'done';
+                  gdriveLinked = ['.pdf', '.pptx', '.docx'].includes(ext);
+                  slideCount = ingestRes.slideCount || 0;
+                  sessionId = ingestRes.sessionId || sessionId;
+                  materialId = ingestRes.materialId || null;
+                  this.log(`Ingested "${ingestRes.cleanFileName}" -> session ${sessionId || 'auto'} (${slideCount} slides)`);
+                }
+              } catch (err) {
+                ingestStatus = 'error';
+                ingestError = err instanceof Error ? err.message : String(err);
+                this.log(`Vault ingest warning for ${safeName}: ${ingestError}`);
               }
-            } catch (err) {
-              ingestError = err instanceof Error ? err.message : String(err);
-              this.log(`Vault ingest warning for ${safeName}: ${ingestError}`);
             }
           }
 
-          this.onActivity({ type: 'filed', fileName: safeName, destPath, ingested });
+          if (!body.asyncIngest) {
+            this.onActivity({ type: 'filed', fileName: safeName, destPath, ingested });
+          }
 
           sendJson(res, 200, {
             ok: true,
@@ -574,6 +682,8 @@ export class LocalCoPilotBridge {
             category: destInfo.category,
             size: buf.length,
             ingested,
+            ingestStatus,
+            jobId,
             gdriveLinked,
             slideCount,
             sessionId,
@@ -604,6 +714,7 @@ export class LocalCoPilotBridge {
             semesterTerm: body.semesterTerm || 'winter-2027',
             folderCategory: body.folderCategory || 'lecture',
             fileName: safeName,
+            sessionTitle: body.sessionTitle || '',
             lessonLabel: body.lessonLabel || '',
             explicitFileType: explicitType,
             autoClassifySubfolder: true,
@@ -619,32 +730,45 @@ export class LocalCoPilotBridge {
           let sessionId = body.sessionId || null;
           let materialId = null;
           let ingestError = '';
+          let jobId = null;
+          let ingestStatus = 'skipped';
 
           if (body.ingestToKevinOs !== false && isSupportedStudyFile(destPath)) {
-            try {
-              const ingestRes = await ingestLocalStudyFile(destPath, {
-                sessionId: body.sessionId || null,
-                sessionTitle: body.sessionTitle || undefined,
-                category: destInfo.category,
-                fileType: destInfo.fileType,
-                panoptoUrl: body.panoptoUrl || undefined,
-                panoptoDeliveryId: body.panoptoDeliveryId || undefined,
-                pdfRendererFn: null,
-                runVisionOcrOnDiagrams: false,
-              });
-              if (ingestRes?.ok) {
-                ingested = true;
-                sessionId = ingestRes.sessionId || sessionId;
-                materialId = ingestRes.materialId || null;
-                this.log(`Ingested text "${ingestRes.cleanFileName}" (${destInfo.fileType}) -> session ${sessionId || 'auto'}`);
+            const ingestOpts = {
+              sessionId: body.sessionId || null,
+              sessionTitle: body.sessionTitle || undefined,
+              category: destInfo.category,
+              fileType: destInfo.fileType,
+              panoptoUrl: body.panoptoUrl || undefined,
+              panoptoDeliveryId: body.panoptoDeliveryId || undefined,
+              pdfRendererFn: null,
+              runVisionOcrOnDiagrams: false,
+            };
+            if (body.asyncIngest) {
+              const job = this.enqueueIngestJob({ destPath, fileName: safeName, ext: path.extname(safeName).toLowerCase(), ingestOptions: ingestOpts });
+              jobId = job.id;
+              ingestStatus = job.status;
+            } else {
+              try {
+                const ingestRes = await ingestLocalStudyFile(destPath, ingestOpts);
+                if (ingestRes?.ok) {
+                  ingested = true;
+                  ingestStatus = 'done';
+                  sessionId = ingestRes.sessionId || sessionId;
+                  materialId = ingestRes.materialId || null;
+                  this.log(`Ingested text "${ingestRes.cleanFileName}" (${destInfo.fileType}) -> session ${sessionId || 'auto'}`);
+                }
+              } catch (err) {
+                ingestStatus = 'error';
+                ingestError = err instanceof Error ? err.message : String(err);
+                this.log(`Vault text ingest warning for ${safeName}: ${ingestError}`);
               }
-            } catch (err) {
-              ingestError = err instanceof Error ? err.message : String(err);
-              this.log(`Vault text ingest warning for ${safeName}: ${ingestError}`);
             }
           }
 
-          this.onActivity({ type: 'filed', fileName: safeName, destPath, ingested });
+          if (!body.asyncIngest) {
+            this.onActivity({ type: 'filed', fileName: safeName, destPath, ingested });
+          }
 
           sendJson(res, 200, {
             ok: true,
@@ -654,6 +778,8 @@ export class LocalCoPilotBridge {
             fileType: destInfo.fileType,
             charCount: textContent.length,
             ingested,
+            ingestStatus,
+            jobId,
             sessionId,
             materialId,
             ingestError: ingestError || undefined,

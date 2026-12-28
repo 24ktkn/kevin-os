@@ -9,6 +9,23 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function withTimeout(promise, ms, label = 'Operation') {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function formatBytesShort(bytes = 0) {
+  const n = Number(bytes || 0);
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+  return `${n} B`;
+}
+
 export function extractPanoptoDeliveryId(rawUrl = '') {
   const s = String(rawUrl || '');
   const idParam = s.match(/[?&](?:id|deliveryId|sessionId)=([a-f0-9-]{20,})/i);
@@ -911,12 +928,14 @@ async function uploadTextToKevinOsCloud({
 // ============================================================================
 
 async function scanAllFramesInTab(tabId) {
-  const results = await chrome.scripting
-    .executeScript({
+  const results = await withTimeout(
+    chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
       func: injectedScanFrameResources,
-    })
-    .catch(() => []);
+    }),
+    15000,
+    'Frame scan'
+  ).catch(() => []);
 
   const files = [];
   const panoptoUrls = [];
@@ -967,12 +986,14 @@ async function scanAllFramesInTab(tabId) {
 }
 
 async function discoverRiseModuleFrame(tabId) {
-  const results = await chrome.scripting
-    .executeScript({
+  const results = await withTimeout(
+    chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
       func: injectedDiscoverRiseLessons,
-    })
-    .catch(() => []);
+    }),
+    12000,
+    'Rise lesson discovery'
+  ).catch(() => []);
 
   for (const frameRes of results || []) {
     const r = frameRes?.result;
@@ -992,11 +1013,15 @@ async function discoverRiseModuleFrame(tabId) {
 async function fetchFileBytesWithFallback(tabId, fileItem) {
   // 1. Best path: fetch right inside the frame where the link lives (real Vivaldi cookies + referer!)
   try {
-    const resArr = await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [fileItem.frameId ?? 0] },
-      func: injectedFetchFileAsBase64,
-      args: [fileItem.url, fileItem.label || ''],
-    });
+    const resArr = await withTimeout(
+      chrome.scripting.executeScript({
+        target: { tabId, frameIds: [fileItem.frameId ?? 0] },
+        func: injectedFetchFileAsBase64,
+        args: [fileItem.url, fileItem.label || ''],
+      }),
+      40000,
+      `Frame fetch "${(fileItem.label || 'file').slice(0, 30)}"`
+    );
     const res = resArr?.[0]?.result;
     if (res?.ok && res.base64Data) {
       return res;
@@ -1005,12 +1030,16 @@ async function fetchFileBytesWithFallback(tabId, fileItem) {
       return res; // Definitely HTML, don't bother downloading HTML as a PDF
     }
   } catch {
-    // frame may have navigated (e.g. Rise switched lesson); try service-worker fetch next!
+    // frame may have navigated (e.g. Rise switched lesson) or timed out; try service-worker fetch next!
   }
 
   // 2. Fallback: service-worker fetch with host_permissions (bypasses CORS and includes cookies!)
   try {
-    const res = await fetch(fileItem.url, { method: 'GET', credentials: 'include', redirect: 'follow' });
+    const res = await withTimeout(
+      fetch(fileItem.url, { method: 'GET', credentials: 'include', redirect: 'follow' }),
+      40000,
+      `Direct fetch "${(fileItem.label || 'file').slice(0, 30)}"`
+    );
     if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
     const ct = String(res.headers.get('content-type') || '').toLowerCase();
     if (ct.includes('text/html') || ct.includes('application/xhtml')) {
@@ -1096,7 +1125,7 @@ function normalizeScrapedPanoptoResult(raw) {
   return null;
 }
 
-async function scrapePanoptoVideoWithVivaldiSession(panItem, hostWindowId, sourceTabId) {
+async function scrapePanoptoVideoWithVivaldiSession(panItem, hostWindowId, sourceTabId, onSubStatus = () => {}) {
   const viewerUrl = toPanoptoViewerUrl(panItem.url);
   const deliveryId = extractPanoptoDeliveryId(viewerUrl);
   if (!viewerUrl || !deliveryId) {
@@ -1105,12 +1134,17 @@ async function scrapePanoptoVideoWithVivaldiSession(panItem, hostWindowId, sourc
 
   // Fast path: if this Panopto frame is already alive inside sourceTabId, try DeliveryInfo API directly!
   if (sourceTabId && typeof panItem.frameId === 'number' && panItem.frameId > 0) {
+    onSubStatus('Trying direct captions API inside embedded Panopto frame...');
     try {
-      const fastRes = await chrome.scripting.executeScript({
-        target: { tabId: sourceTabId, frameIds: [panItem.frameId] },
-        func: injectedScrapePanoptoCaptions,
-        args: [deliveryId],
-      });
+      const fastRes = await withTimeout(
+        chrome.scripting.executeScript({
+          target: { tabId: sourceTabId, frameIds: [panItem.frameId] },
+          func: injectedScrapePanoptoCaptions,
+          args: [deliveryId],
+        }),
+        10000,
+        'Embedded Panopto caption check'
+      );
       const norm = normalizeScrapedPanoptoResult(fastRes?.[0]?.result);
       if (norm) {
         return { ok: true, ...norm, viewerUrl, deliveryId };
@@ -1124,6 +1158,7 @@ async function scrapePanoptoVideoWithVivaldiSession(panItem, hostWindowId, sourc
   let tempTab = null;
   let keepTabOpenForLogin = false;
   try {
+    onSubStatus('Opening Panopto Full Viewer in background Vivaldi tab...');
     tempTab = await chrome.tabs.create({
       windowId: hostWindowId || undefined,
       url: viewerUrl,
@@ -1145,6 +1180,13 @@ async function scrapePanoptoVideoWithVivaldiSession(panItem, hostWindowId, sourc
       const curUrl = String(t.url || '');
       const isLoginHost =
         /login\.microsoftonline|idp\.uwo|shibboleth|duosecurity|\/Panopto\/Pages\/Auth\/Login/i.test(curUrl);
+      if (i % 3 === 0) {
+        onSubStatus(
+          isLoginHost
+            ? `Waiting for Western SSO redirect (${Math.round(((i + 1) * 600) / 1000)}s)...`
+            : `Loading Panopto Viewer (${Math.round(((i + 1) * 600) / 1000)}s)...`
+        );
+      }
       if (/panopto\.com/i.test(curUrl) && !isLoginHost && t.status === 'complete') {
         landedOnPanopto = true;
         break;
@@ -1170,17 +1212,19 @@ async function scrapePanoptoVideoWithVivaldiSession(panItem, hostWindowId, sourc
       return { ok: false, viewerUrl, deliveryId, reason: 'Panopto Viewer timed out while loading' };
     }
 
-    // Give Panopto Viewer captions pane 2s to hydrate
-    await sleep(2000);
+    onSubStatus('Panopto loaded — querying DeliveryInfo captions & transcript pane...');
+    await sleep(1800);
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const resArr = await chrome.scripting
-        .executeScript({
+      const resArr = await withTimeout(
+        chrome.scripting.executeScript({
           target: { tabId: tempTab.id, allFrames: true },
           func: injectedScrapePanoptoCaptions,
           args: [deliveryId],
-        })
-        .catch(() => []);
+        }),
+        14000,
+        'Panopto caption scrape'
+      ).catch(() => []);
 
       for (const fr of resArr || []) {
         const norm = normalizeScrapedPanoptoResult(fr?.result);
@@ -1188,7 +1232,10 @@ async function scrapePanoptoVideoWithVivaldiSession(panItem, hostWindowId, sourc
           return { ok: true, ...norm, viewerUrl, deliveryId };
         }
       }
-      if (attempt === 0) await sleep(2200);
+      if (attempt === 0) {
+        onSubStatus('Retrying Panopto captions extraction after hydration...');
+        await sleep(2000);
+      }
     }
 
     return { ok: false, noCaptions: true, viewerUrl, deliveryId, reason: 'No captions published on this Panopto video' };
@@ -1208,10 +1255,32 @@ export async function runZeroQuotaElentraGrab({
   autoFileConfig = {},
   onProgress = () => {},
   onFileSaved = () => {},
+  onFileUpdated = () => {},
   shouldAbort = () => false,
 }) {
-  const report = (step, intent, detail = '') => {
-    onProgress({ step, intent, detail });
+  const metrics = {
+    lessonsDone: 0,
+    lessonsTotal: 1,
+    filesFound: 0,
+    filesSaved: 0,
+    filesSynced: 0,
+    textChars: 0,
+    textSaved: false,
+    panoptoFound: 0,
+    panoptoSaved: 0,
+  };
+
+  const report = ({ phase = 1, totalPhases = 5, phaseLabel = 'Scanning', percent = 5, intent = '', detail = '', log = true }) => {
+    onProgress({
+      phase,
+      totalPhases,
+      phaseLabel,
+      percent: Math.max(0, Math.min(100, Math.round(percent))),
+      intent,
+      detail,
+      metrics: { ...metrics },
+      log,
+    });
   };
 
   let tab = await chrome.tabs.get(tabId);
@@ -1223,7 +1292,15 @@ export async function runZeroQuotaElentraGrab({
   }
 
   const bridgeOnline = await checkBridgeOnline();
-  report(1, 'Scanning active tab & all embedded frames (0 AI quota)...', bridgeOnline ? 'Desktop Bridge Live → OneDrive + Kevin-OS' : 'Cloud Fallback → Kevin-OS + Google Drive');
+  report({
+    phase: 1,
+    phaseLabel: 'Scanning Module',
+    percent: 4,
+    intent: 'Inspecting active tab & all embedded frames...',
+    detail: bridgeOnline
+      ? 'Desktop Bridge Live (async fast queue) → OneDrive + Google Drive + Kevin-OS'
+      : 'Desktop Bridge Offline → Direct Kevin-OS Cloud + Google Drive',
+  });
 
   const discoveredFiles = [];
   const discoveredPanopto = [];
@@ -1232,6 +1309,7 @@ export async function runZeroQuotaElentraGrab({
   const seenFileUrls = new Set();
   const seenPanoptoIds = new Set();
   const seenSectionKeys = new Set();
+  const pendingBridgeJobIds = [];
 
   const mergeScan = (scan, lessonLabel = '', sectionKey = '') => {
     for (const t of scan.titles || []) {
@@ -1255,6 +1333,8 @@ export async function runZeroQuotaElentraGrab({
         lessonSections.push(lessonLabel ? `=== ${lessonLabel} ===\n${joined}` : joined);
       }
     }
+    metrics.filesFound = discoveredFiles.length;
+    metrics.panoptoFound = discoveredPanopto.length;
   };
 
   // Check if current tab is already a standalone Panopto video page
@@ -1274,19 +1354,25 @@ export async function runZeroQuotaElentraGrab({
         lessonLabel: '',
         frameId: 0,
       });
+      metrics.panoptoFound = 1;
+      metrics.lessonsDone = 1;
+      metrics.lessonsTotal = 1;
     } else {
-      // Initial scan of the starting tab (grabs Elentra Event page attachments + detects module launch links)
       const initialScan = await scanAllFramesInTab(tabId);
       let riseInfo = await discoverRiseModuleFrame(tabId);
 
-      // If on an Elentra Event page (no Rise sidebar yet) and there's a module launch link ("Click HERE to Begin", /object/, link-event.php):
       const isElentraEventPage = /elentra\.schulich\.uwo\.ca\/events\?/i.test(startUrl);
       if (!riseInfo && isElentraEventPage && initialScan.moduleLinks.length > 0) {
-        // Keep any direct attachments & text from the event page first!
         mergeScan(initialScan, 'Elentra Event Page', '__elentra_event__');
 
         const launch = initialScan.moduleLinks[0];
-        report(2, `Opening linked module: "${(launch.label || 'Module').slice(0, 42)}"...`, launch.url);
+        report({
+          phase: 1,
+          phaseLabel: 'Opening Module',
+          percent: 8,
+          intent: `Opening linked module "${(launch.label || 'Module').slice(0, 40)}"...`,
+          detail: launch.url,
+        });
         const modTab = await chrome.tabs.create({
           windowId: windowId || tab.windowId,
           url: launch.url,
@@ -1296,7 +1382,7 @@ export async function runZeroQuotaElentraGrab({
           openedTempModuleTabId = modTab.id;
           activeModuleTabId = modTab.id;
           await waitForTabComplete(modTab.id, 14000);
-          await sleep(1600); // let Rise 360 React bundle mount
+          await sleep(1600);
           riseInfo = await discoverRiseModuleFrame(modTab.id);
         }
       }
@@ -1306,43 +1392,50 @@ export async function runZeroQuotaElentraGrab({
           candidateTitles.unshift(riseInfo.courseTitle);
         }
 
-        // Capture Overview (#/) first if currently on it
+        const total = riseInfo.lessons.length;
+        metrics.lessonsTotal = total;
+
         if (!riseInfo.originalHash || riseInfo.originalHash === '#/' || riseInfo.originalHash === '#') {
           const ovScan = await scanAllFramesInTab(activeModuleTabId);
           mergeScan(ovScan, 'Module Overview & Objectives', '__overview__');
         }
 
-        const total = riseInfo.lessons.length;
         for (let i = 0; i < total; i += 1) {
           if (shouldAbort()) break;
           const { hash, label } = riseInfo.lessons[i];
-          report(
-            i + 2,
-            `Scanning Rise lesson ${i + 1}/${total}: ${label.slice(0, 46)}`,
-            `${discoveredFiles.length} files · ${discoveredPanopto.length} Panopto videos found so far`
-          );
+          metrics.lessonsDone = i + 1;
+          report({
+            phase: 1,
+            phaseLabel: `Scanning Lessons (${i + 1}/${total})`,
+            percent: 10 + (i / Math.max(1, total)) * 22,
+            intent: `Lesson ${i + 1}/${total}: ${label.slice(0, 48)}`,
+            detail: `Found so far: ${discoveredFiles.length} file(s) · ${discoveredPanopto.length} Panopto video(s)`,
+          });
 
-          await chrome.scripting
-            .executeScript({
+          await withTimeout(
+            chrome.scripting.executeScript({
               target: { tabId: activeModuleTabId, frameIds: [riseInfo.frameId] },
               func: injectedNavigateRiseHash,
               args: [hash],
-            })
-            .catch(() => {});
+            }),
+            12000,
+            `Navigate to lesson ${i + 1}`
+          ).catch(() => {});
 
           const lessonScan = await scanAllFramesInTab(activeModuleTabId);
           mergeScan(lessonScan, label, hash);
         }
 
-        // Grab Module Overview if we didn't start on #/
         if (!seenSectionKeys.has('__overview__') && !shouldAbort()) {
-          await chrome.scripting
-            .executeScript({
+          await withTimeout(
+            chrome.scripting.executeScript({
               target: { tabId: activeModuleTabId, frameIds: [riseInfo.frameId] },
               func: injectedNavigateRiseHash,
               args: ['#/'],
-            })
-            .catch(() => {});
+            }),
+            8000,
+            'Navigate to overview'
+          ).catch(() => {});
           const ovScan = await scanAllFramesInTab(activeModuleTabId);
           const ovText = (ovScan.textBlocks || []).map((b) => b.text).join('\n\n').trim();
           if (ovText.length > 40) {
@@ -1350,7 +1443,6 @@ export async function runZeroQuotaElentraGrab({
           }
         }
 
-        // Restore Kevin's tab back to his original lesson if we walked his own open tab
         if (!openedTempModuleTabId && riseInfo.originalHash && riseInfo.originalHash.includes('#/lessons')) {
           await chrome.scripting
             .executeScript({
@@ -1363,26 +1455,36 @@ export async function runZeroQuotaElentraGrab({
             .catch(() => {});
         }
       } else {
-        // Non-Rise single-page module / lecture / OWL page
+        metrics.lessonsDone = 1;
+        metrics.lessonsTotal = 1;
         const finalScan = activeModuleTabId === tabId ? initialScan : await scanAllFramesInTab(activeModuleTabId);
         mergeScan(finalScan, '', '__single_page__');
       }
     }
 
-    if (shouldAbort()) {
-      return { aborted: true };
-    }
+    if (shouldAbort()) return { aborted: true };
 
-    // Resolve target Kevin-OS session card (use user selection OR auto-match from Kevin-OS!)
+    // Resolve target Kevin-OS session card
     let sessionId = String(autoFileConfig.sessionId || '').trim();
     let sessionTitle = String(autoFileConfig.sessionTitle || '').trim();
     let folderCategory = String(autoFileConfig.folderCategory || 'lecture').trim();
     const semesterTerm = String(autoFileConfig.semesterTerm || 'winter-2027').trim();
 
     if (!sessionId) {
-      report(90, 'Matching module to your Kevin-OS lecture card...', candidateTitles[0] || '');
+      report({
+        phase: 1,
+        phaseLabel: 'Matching Card',
+        percent: 33,
+        intent: 'Auto-matching module to your Kevin-OS card...',
+        detail: candidateTitles[0] || startTitle,
+        log: false,
+      });
       try {
-        const sRes = await fetch(`${KEVIN_OS_API}/api/school/sessions?semester=${encodeURIComponent(semesterTerm)}`);
+        const sRes = await withTimeout(
+          fetch(`${KEVIN_OS_API}/api/school/sessions?semester=${encodeURIComponent(semesterTerm)}`),
+          10000,
+          'Session lookup'
+        );
         const sData = await sRes.json().catch(() => ({}));
         const matched = findBestSessionMatch(sData?.sessions || [], startUrl, candidateTitles);
         if (matched) {
@@ -1402,7 +1504,7 @@ export async function runZeroQuotaElentraGrab({
     const summaryStats = {
       sessionId,
       sessionTitle,
-      lessonsWalked: Math.max(1, lessonSections.length),
+      lessonsWalked: Math.max(1, metrics.lessonsTotal),
       filesFound: discoveredFiles.length,
       filesSaved: 0,
       filesFailed: [],
@@ -1413,33 +1515,39 @@ export async function runZeroQuotaElentraGrab({
       panoptoNeedsAuth: false,
       panoptoWarnings: [],
       bridgeOnline,
+      syncedToVaultCount: 0,
     };
 
     // =========================================================================
-    // STEP 1: DOWNLOAD & SAVE EVERY DISCOVERED BINARY FILE (PDF / PPTX / DOCX)
+    // PHASE 2: DOWNLOAD & SAVE EVERY DISCOVERED BINARY FILE (NON-BLOCKING!)
     // =========================================================================
     for (let i = 0; i < discoveredFiles.length; i += 1) {
       if (shouldAbort()) break;
       const fl = discoveredFiles[i];
-      report(
-        100 + i,
-        `Downloading file ${i + 1}/${discoveredFiles.length}: ${(fl.label || fl.url).slice(0, 44)}`,
-        fl.lessonLabel ? `From "${fl.lessonLabel}"` : ''
-      );
+      const basePct = 35 + (i / Math.max(1, discoveredFiles.length)) * 22;
+      const shortLbl = (fl.label || fl.url).slice(0, 44);
+      report({
+        phase: 2,
+        phaseLabel: `Downloading Files (${i + 1}/${discoveredFiles.length})`,
+        percent: basePct,
+        intent: `Fetching file ${i + 1}/${discoveredFiles.length}: ${shortLbl}`,
+        detail: `Using Vivaldi SSO cookies${fl.lessonLabel ? ` · from "${fl.lessonLabel}"` : ''}`,
+      });
 
       const fetched = await fetchFileBytesWithFallback(activeModuleTabId, fl);
       if (!fetched?.ok || !fetched.base64Data) {
-        // Fallback: if not HTML, try triggering Vivaldi's native download so Kevin still gets the file!
         if (!fetched?.isHtml && /^https?:\/\//i.test(fl.url)) {
           try {
             await chrome.downloads.download({ url: fl.url, conflictAction: 'uniquify' });
             summaryStats.filesSaved += 1;
+            metrics.filesSaved = summaryStats.filesSaved;
             onFileSaved({
               fileName: sanitizeFileName(fl.label || 'Attachment', 'attachment.pdf'),
               destPath: 'Vivaldi Downloads (auto-filing...)',
               folderLabel: 'Vivaldi Downloads',
               ingested: false,
               status: 'downloaded',
+              syncStage: 'Browser download triggered',
               ts: Date.now(),
             });
             continue;
@@ -1452,29 +1560,46 @@ export async function runZeroQuotaElentraGrab({
         continue;
       }
 
+      report({
+        phase: 2,
+        phaseLabel: `Saving Files (${i + 1}/${discoveredFiles.length})`,
+        percent: basePct + 8 / Math.max(1, discoveredFiles.length),
+        intent: `Saving ${formatBytesShort(fetched.size)}: ${fetched.fileName.slice(0, 42)}`,
+        detail: bridgeOnline
+          ? 'Writing to OneDrive + queueing Kevin-OS & Drive sync...'
+          : 'Uploading directly to Kevin-OS Cloud + Google Drive...',
+        log: false,
+      });
+
       try {
         let saveRes;
         if (bridgeOnline) {
-          const bRes = await fetch(`${DESKTOP_BRIDGE_URL}/save-base64`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              fileName: fetched.fileName,
-              base64Data: fetched.base64Data,
-              targetFolderPath: autoFileConfig.targetFolderPath || '',
-              folderCategory,
-              semesterTerm,
-              sessionId: sessionId || null,
-              sessionTitle,
-              lessonLabel: fl.lessonLabel || '',
-              autoClassifySubfolder: true,
-              ingestToKevinOs: true,
+          const bRes = await withTimeout(
+            fetch(`${DESKTOP_BRIDGE_URL}/save-base64`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                fileName: fetched.fileName,
+                base64Data: fetched.base64Data,
+                targetFolderPath: autoFileConfig.targetFolderPath || '',
+                folderCategory,
+                semesterTerm,
+                sessionId: sessionId || null,
+                sessionTitle,
+                lessonLabel: fl.lessonLabel || '',
+                autoClassifySubfolder: true,
+                ingestToKevinOs: true,
+                asyncIngest: true, // Return immediately (<300ms!) so MV3 worker never stalls!
+              }),
             }),
-          });
+            25000,
+            `Bridge save "${fetched.fileName.slice(0, 28)}"`
+          );
           saveRes = await bRes.json().catch(() => ({}));
           if (!bRes.ok || !saveRes?.ok) {
             throw new Error(saveRes?.error || `Bridge HTTP ${bRes.status}`);
           }
+          if (saveRes.jobId) pendingBridgeJobIds.push(saveRes.jobId);
         } else {
           saveRes = await uploadBinaryToKevinOsCloud({
             base64Data: fetched.base64Data,
@@ -1483,16 +1608,24 @@ export async function runZeroQuotaElentraGrab({
             sessionId,
             category: folderCategory,
           });
+          if (saveRes.ingested) {
+            summaryStats.syncedToVaultCount += 1;
+            metrics.filesSynced += 1;
+          }
         }
 
         summaryStats.filesSaved += 1;
+        metrics.filesSaved = summaryStats.filesSaved;
         onFileSaved({
+          jobId: saveRes.jobId || null,
           fileName: saveRes.fileName || fetched.fileName,
           destPath: saveRes.destPath || '',
-          folderLabel: saveRes.folderLabel || 'OneDrive + Kevin-OS',
+          folderLabel: saveRes.folderLabel || 'OneDrive',
+          sizeLabel: formatBytesShort(fetched.size),
           gdriveLinked: Boolean(saveRes.gdriveLinked),
           ingested: Boolean(saveRes.ingested),
           slideCount: saveRes.slideCount || 0,
+          syncStage: saveRes.jobId ? 'Queued for slide rendering & Google Drive sync...' : '',
           status: 'filed',
           error: saveRes.ingestError || undefined,
           ts: Date.now(),
@@ -1506,35 +1639,44 @@ export async function runZeroQuotaElentraGrab({
     }
 
     // =========================================================================
-    // STEP 2: SAVE MULTI-LESSON MODULE CONTENT TEXT (.txt) -> ONEDRIVE + KEVIN-OS
+    // PHASE 3: SAVE MULTI-LESSON MODULE CONTENT TEXT (.txt)
     // =========================================================================
     const fullModuleText = lessonSections.join('\n\n---\n\n').trim();
+    metrics.textChars = fullModuleText.length;
     if (!shouldAbort() && fullModuleText.length >= 120) {
-      report(
-        200,
-        `Saving Module Text (${fullModuleText.length.toLocaleString()} chars) to Kevin-OS...`,
-        `${summaryStats.lessonsWalked} sections captured`
-      );
+      report({
+        phase: 3,
+        phaseLabel: 'Saving Module Text',
+        percent: 60,
+        intent: `Saving Module Text (${fullModuleText.length.toLocaleString()} chars)...`,
+        detail: `Captured across ${lessonSections.length} lesson sections → Module Content`,
+      });
       const txtFileName = sanitizeFileName(`${sessionTitle} - Module Content.txt`, 'module_content.txt');
       try {
         let txtSave;
         if (bridgeOnline) {
-          const bRes = await fetch(`${DESKTOP_BRIDGE_URL}/save-text`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              fileName: txtFileName,
-              textContent: fullModuleText,
-              folderCategory,
-              semesterTerm,
-              sessionId: sessionId || null,
-              sessionTitle,
-              fileType: 'module_txt',
-              ingestToKevinOs: true,
+          const bRes = await withTimeout(
+            fetch(`${DESKTOP_BRIDGE_URL}/save-text`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                fileName: txtFileName,
+                textContent: fullModuleText,
+                folderCategory,
+                semesterTerm,
+                sessionId: sessionId || null,
+                sessionTitle,
+                fileType: 'module_txt',
+                ingestToKevinOs: true,
+                asyncIngest: true,
+              }),
             }),
-          });
+            15000,
+            'Bridge save Module Content.txt'
+          );
           txtSave = await bRes.json().catch(() => ({}));
           if (!bRes.ok || !txtSave?.ok) throw new Error(txtSave?.error || `Bridge HTTP ${bRes.status}`);
+          if (txtSave.jobId) pendingBridgeJobIds.push(txtSave.jobId);
         } else {
           txtSave = await uploadTextToKevinOsCloud({
             fileName: txtFileName,
@@ -1544,14 +1686,21 @@ export async function runZeroQuotaElentraGrab({
             sessionTitle,
             category: folderCategory,
           });
+          if (txtSave.ingested) {
+            summaryStats.syncedToVaultCount += 1;
+            metrics.filesSynced += 1;
+          }
         }
         summaryStats.moduleTextSaved = true;
         summaryStats.moduleTextChars = fullModuleText.length;
+        metrics.textSaved = true;
         onFileSaved({
+          jobId: txtSave.jobId || null,
           fileName: txtSave.fileName || txtFileName,
           destPath: txtSave.destPath || '',
           folderLabel: txtSave.folderLabel || 'Module Content',
           ingested: Boolean(txtSave.ingested),
+          syncStage: txtSave.jobId ? 'Queued for Vault indexing...' : '',
           status: 'filed',
           error: txtSave.ingestError || undefined,
           ts: Date.now(),
@@ -1565,7 +1714,7 @@ export async function runZeroQuotaElentraGrab({
     }
 
     // =========================================================================
-    // STEP 3: OPEN & SCRAPE EVERY EMBEDDED PANOPTO VIDEO TRANSCRIPT (.srt)
+    // PHASE 4: OPEN & SCRAPE EVERY EMBEDDED PANOPTO VIDEO TRANSCRIPT (.srt)
     // =========================================================================
     let primaryPanoptoUrl = '';
     let primaryPanoptoId = '';
@@ -1579,16 +1728,31 @@ export async function runZeroQuotaElentraGrab({
             ? `${pan.lessonLabel}`
             : `Part ${i + 1}`
           : '';
-      report(
-        300 + i,
-        `Grabbing Panopto transcript ${i + 1}/${discoveredPanopto.length}${videoTag ? ` (${videoTag.slice(0, 28)})` : ''}...`,
-        'Opening Panopto Full Viewer with your Vivaldi SSO cookies'
-      );
+      const panPct = 64 + (i / Math.max(1, discoveredPanopto.length)) * 22;
+      const panHeader = `Panopto ${i + 1}/${discoveredPanopto.length}${videoTag ? ` (${videoTag.slice(0, 26)})` : ''}`;
+
+      report({
+        phase: 4,
+        phaseLabel: `Panopto Captions (${i + 1}/${discoveredPanopto.length})`,
+        percent: panPct,
+        intent: `Grabbing ${panHeader}...`,
+        detail: 'Opening Panopto Full Viewer with your Vivaldi SSO cookies',
+      });
 
       const scraped = await scrapePanoptoVideoWithVivaldiSession(
         pan,
         windowId || tab.windowId,
-        activeModuleTabId
+        activeModuleTabId,
+        (subDetail) => {
+          report({
+            phase: 4,
+            phaseLabel: `Panopto Captions (${i + 1}/${discoveredPanopto.length})`,
+            percent: panPct,
+            intent: `Grabbing ${panHeader}...`,
+            detail: subDetail,
+            log: false,
+          });
+        }
       );
 
       if (!scraped?.ok) {
@@ -1597,7 +1761,7 @@ export async function runZeroQuotaElentraGrab({
           summaryStats.panoptoWarnings.push(
             `Video ${i + 1}: Sign into Panopto in the opened Vivaldi tab, then click Grab again.`
           );
-          break; // Stop trying more videos until Kevin signs in once!
+          break;
         }
         summaryStats.panoptoWarnings.push(
           `Video ${i + 1}${videoTag ? ` (${videoTag})` : ''}: ${scraped?.reason || 'No captions available'}`
@@ -1623,24 +1787,30 @@ export async function runZeroQuotaElentraGrab({
       try {
         let srtSave;
         if (bridgeOnline) {
-          const bRes = await fetch(`${DESKTOP_BRIDGE_URL}/save-text`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              fileName: srtFileName,
-              textContent: scraped.srtText,
-              folderCategory,
-              semesterTerm,
-              sessionId: sessionId || null,
-              sessionTitle,
-              fileType: 'transcript_srt',
-              panoptoUrl: scraped.viewerUrl,
-              panoptoDeliveryId: scraped.deliveryId,
-              ingestToKevinOs: true,
+          const bRes = await withTimeout(
+            fetch(`${DESKTOP_BRIDGE_URL}/save-text`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                fileName: srtFileName,
+                textContent: scraped.srtText,
+                folderCategory,
+                semesterTerm,
+                sessionId: sessionId || null,
+                sessionTitle,
+                fileType: 'transcript_srt',
+                panoptoUrl: scraped.viewerUrl,
+                panoptoDeliveryId: scraped.deliveryId,
+                ingestToKevinOs: true,
+                asyncIngest: true,
+              }),
             }),
-          });
+            15000,
+            `Bridge save ${srtFileName}`
+          );
           srtSave = await bRes.json().catch(() => ({}));
           if (!bRes.ok || !srtSave?.ok) throw new Error(srtSave?.error || `Bridge HTTP ${bRes.status}`);
+          if (srtSave.jobId) pendingBridgeJobIds.push(srtSave.jobId);
         } else {
           srtSave = await uploadTextToKevinOsCloud({
             fileName: srtFileName,
@@ -1652,14 +1822,21 @@ export async function runZeroQuotaElentraGrab({
             panoptoUrl: scraped.viewerUrl,
             panoptoDeliveryId: scraped.deliveryId,
           });
+          if (srtSave.ingested) {
+            summaryStats.syncedToVaultCount += 1;
+            metrics.filesSynced += 1;
+          }
         }
 
         summaryStats.panoptoSaved += 1;
+        metrics.panoptoSaved = summaryStats.panoptoSaved;
         onFileSaved({
+          jobId: srtSave.jobId || null,
           fileName: srtSave.fileName || srtFileName,
           destPath: srtSave.destPath || '',
           folderLabel: `${srtSave.folderLabel || 'Transcripts'} (${scraped.cues.length} captions)`,
           ingested: Boolean(srtSave.ingested),
+          syncStage: srtSave.jobId ? 'Queued for Vault indexing...' : '',
           status: 'filed',
           error: srtSave.ingestError || undefined,
           ts: Date.now(),
@@ -1671,7 +1848,7 @@ export async function runZeroQuotaElentraGrab({
       }
     }
 
-    // Save primary Panopto link onto the Kevin-OS session card too!
+    // Save primary Panopto link onto the Kevin-OS session card
     if (sessionId && primaryPanoptoUrl) {
       await fetch(`${KEVIN_OS_API}/api/school/sessions`, {
         method: 'PATCH',
@@ -1683,6 +1860,78 @@ export async function runZeroQuotaElentraGrab({
         }),
       }).catch(() => {});
     }
+
+    // =========================================================================
+    // PHASE 5: LIVE POLL DESKTOP BRIDGE BACKGROUND SYNC (SLIDES + DRIVE + VAULT)
+    // =========================================================================
+    if (bridgeOnline && pendingBridgeJobIds.length > 0 && !shouldAbort() && !summaryStats.panoptoNeedsAuth) {
+      const pollStart = Date.now();
+      const maxPollMs = 150_000; // up to 2.5 min for multiple huge 25MB PDFs
+      const totalJobs = pendingBridgeJobIds.length;
+      const doneJobSet = new Set();
+
+      while (Date.now() - pollStart < maxPollMs && !shouldAbort()) {
+        try {
+          const jRes = await withTimeout(
+            fetch(`${DESKTOP_BRIDGE_URL}/job-status?ids=${encodeURIComponent(pendingBridgeJobIds.join(','))}`, {
+              cache: 'no-store',
+            }),
+            6000,
+            'Bridge job status'
+          );
+          const jData = await jRes.json().catch(() => ({}));
+          const jobs = Array.isArray(jData?.jobs) ? jData.jobs : [];
+
+          let runningJob = null;
+          for (const j of jobs) {
+            onFileUpdated(j.id, {
+              ingested: Boolean(j.ingested),
+              gdriveLinked: Boolean(j.gdriveLinked),
+              slideCount: j.slideCount || 0,
+              syncStage: j.status === 'done' ? '' : j.stage || '',
+              error: j.status === 'error' ? j.error : undefined,
+            });
+            if (j.status === 'done' || j.status === 'error') {
+              doneJobSet.add(j.id);
+            } else if (j.status === 'running' && !runningJob) {
+              runningJob = j;
+            }
+          }
+
+          metrics.filesSynced = jobs.filter((j) => j.status === 'done' && j.ingested).length;
+          summaryStats.syncedToVaultCount = metrics.filesSynced;
+
+          const activeLabel = runningJob
+            ? `${runningJob.fileName.slice(0, 34)}: ${runningJob.stage}`
+            : `Synced ${doneJobSet.size}/${totalJobs} files to Kevin-OS & Google Drive`;
+
+          report({
+            phase: 5,
+            phaseLabel: `Syncing to Kevin-OS (${doneJobSet.size}/${totalJobs})`,
+            percent: 87 + (doneJobSet.size / Math.max(1, totalJobs)) * 12,
+            intent: runningJob
+              ? `Syncing (${doneJobSet.size}/${totalJobs}): ${runningJob.fileName.slice(0, 36)}`
+              : `Finalizing Kevin-OS Vault sync (${doneJobSet.size}/${totalJobs})...`,
+            detail: activeLabel,
+            log: false,
+          });
+
+          if (doneJobSet.size >= totalJobs) break;
+        } catch {
+          // transient bridge poll hiccup — keep polling
+        }
+        await sleep(1100);
+      }
+    }
+
+    report({
+      phase: 5,
+      phaseLabel: 'Complete',
+      percent: 100,
+      intent: 'All files, module text & Panopto transcripts captured!',
+      detail: `${summaryStats.filesSaved} files · ${summaryStats.moduleTextSaved ? 'module text' : 'no text'} · ${summaryStats.panoptoSaved} Panopto transcripts · ${summaryStats.syncedToVaultCount} synced to Kevin-OS`,
+      log: false,
+    });
 
     return summaryStats;
   } finally {

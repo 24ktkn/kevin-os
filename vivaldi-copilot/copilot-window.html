@@ -135,10 +135,20 @@
       <!-- Live Controls (Running / Paused / Confirm / Need Human) -->
       <section id="flightDeck" class="card flight-deck hidden">
         <div class="flight-header">
-          <div>
+          <div class="row-between">
             <div class="flight-step" id="flightStep">Step 0</div>
-            <div class="flight-intent" id="flightIntent">Preparing...</div>
-            <div class="flight-meta" id="flightMeta"></div>
+            <div class="flight-timer" id="flightTimer">⏱ 0:00</div>
+          </div>
+          <div id="progressBarWrap" class="progress-wrap hidden">
+            <div id="progressBarFill" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <div class="flight-intent" id="flightIntent">Preparing...</div>
+          <div class="flight-meta" id="flightMeta"></div>
+          <div id="telemetryRow" class="telemetry-row hidden">
+            <span id="telLessons" class="tel-pill">📄 Lessons 0/0</span>
+            <span id="telFiles" class="tel-pill">📎 Files 0/0</span>
+            <span id="telText" class="tel-pill">📝 Text —</span>
+            <span id="telPanopto" class="tel-pill">🎬 Panopto 0/0</span>
           </div>
         </div>
 

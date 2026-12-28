@@ -440,11 +440,66 @@ body {
   background: linear-gradient(180deg, rgba(34, 211, 238, 0.08), var(--surface));
 }
 
+.flight-header {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
 .flight-step {
   font-size: 10.5px;
   font-weight: 700;
   color: var(--cyan);
   text-transform: uppercase;
+}
+
+.flight-timer {
+  font-family: Consolas, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  color: #a5f3fc;
+  background: rgba(34, 211, 238, 0.12);
+  border: 1px solid rgba(34, 211, 238, 0.3);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+
+.progress-wrap {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.16);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #10b981, #22d3ee, #6366f1);
+  transition: width 260ms ease;
+}
+
+.telemetry-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.tel-pill {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.7);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  color: #cbd5e1;
+}
+
+.tel-pill.tel-active {
+  border-color: rgba(52, 211, 153, 0.5);
+  color: #a7f3d0;
+  background: rgba(16, 185, 129, 0.14);
 }
 
 .flight-intent {
@@ -455,8 +510,8 @@ body {
 
 .flight-meta {
   font-size: 11px;
-  color: var(--muted);
-  margin-top: 2px;
+  color: #cbd5e1;
+  margin-top: 1px;
 }
 
 .alert {

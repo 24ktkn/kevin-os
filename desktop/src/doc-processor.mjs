@@ -193,12 +193,21 @@ export async function ingestLocalStudyFile(filePath, options = {}) {
     return { skipped: true, reason: 'Unsupported or missing file' };
   }
 
+  const reportStage = (stage) => {
+    try {
+      if (typeof options.onProgress === 'function') options.onProgress(stage);
+    } catch {
+      // ignore progress callback error
+    }
+  };
+
   const originalName = path.basename(filePath);
   // Ignore temporary Office lock files (`~$...`) and hidden files
   if (originalName.startsWith('~$') || originalName.startsWith('.')) {
     return { skipped: true, reason: 'Temp/hidden file' };
   }
 
+  reportStage('Hashing & reading file...');
   const sha256 = computeFileSha256(filePath);
   const category = options.category || inferCategoryFromPath(filePath);
   const fileType = options.fileType || inferFileType(filePath, category);
@@ -213,11 +222,14 @@ export async function ingestLocalStudyFile(filePath, options = {}) {
   } else if (ext === '.txt') {
     extractedText = fs.readFileSync(filePath, 'utf8');
   } else if (ext === '.docx') {
+    reportStage('Extracting Word document text...');
     extractedText = await extractDocxText(filePath);
   } else if (ext === '.pptx') {
+    reportStage('Extracting PowerPoint slides...');
     slides = await extractPptxSlides(filePath);
     extractedText = slides.map((s) => `=== Slide ${s.slideNumber} ===\n${s.text}`).join('\n\n');
   } else if (ext === '.pdf') {
+    reportStage('Extracting PDF text & rendering slide images...');
     const res = await extractPdfTextAndSlides(filePath, options.pdfRendererFn);
     extractedText = res.fullText;
     slides = res.slides;
@@ -228,31 +240,42 @@ export async function ingestLocalStudyFile(filePath, options = {}) {
     options.sessionTitle ||
     cleanFileName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
 
-  // Offload rendered slide JPEGs directly to Supabase Storage so Vercel Fast Origin Transfer
-  // never pays to proxy multi-megabyte base64 slide payloads!
+  // Offload rendered slide JPEGs in parallel batches of 6 directly to Supabase Storage (6x faster!)
   const trimmedSlides = slides.slice(0, 80);
-  if (directSb && trimmedSlides.some((s) => s.imageBase64)) {
+  const slidesWithImages = trimmedSlides.filter((s) => Boolean(s.imageBase64));
+  if (directSb && slidesWithImages.length > 0) {
     const prefix = `${options.blockId || 'general'}/${sha256.slice(0, 12)}`;
-    for (let i = 0; i < trimmedSlides.length; i += 1) {
-      const sl = trimmedSlides[i];
-      if (!sl.imageBase64) continue;
-      const slideNum = sl.slideNumber || i + 1;
-      const storagePath = `${prefix}/slide-${String(slideNum).padStart(3, '0')}.jpg`;
-      try {
-        const publicUrl = await directSb.uploadSlideJpegDirect(storagePath, sl.imageBase64);
-        if (publicUrl) {
-          sl.imageUrl = publicUrl;
-          delete sl.imageBase64;
-        }
-      } catch {
-        // fallback: keep base64 if direct storage upload fails
-      }
+    const BATCH = 6;
+    let uploadedCount = 0;
+    for (let start = 0; start < trimmedSlides.length; start += BATCH) {
+      const slice = trimmedSlides.slice(start, start + BATCH);
+      await Promise.all(
+        slice.map(async (sl, idx) => {
+          if (!sl.imageBase64) return;
+          const slideNum = sl.slideNumber || start + idx + 1;
+          const storagePath = `${prefix}/slide-${String(slideNum).padStart(3, '0')}.jpg`;
+          try {
+            const publicUrl = await directSb.uploadSlideJpegDirect(storagePath, sl.imageBase64);
+            if (publicUrl) {
+              sl.imageUrl = publicUrl;
+              delete sl.imageBase64;
+            }
+          } catch {
+            // fallback: keep base64 if direct storage upload fails
+          } finally {
+            uploadedCount += 1;
+          }
+        })
+      );
+      reportStage(`Uploading slide previews (${Math.min(uploadedCount, slidesWithImages.length)}/${slidesWithImages.length})...`);
     }
   }
 
   // Always mirror original PDF / PPTX / DOCX files to Kevin's Google Drive so they are viewable on both PC & iPhone!
   let gdriveFileId = '';
   if (['.pdf', '.pptx', '.docx'].includes(ext)) {
+    const sizeMb = (fs.statSync(filePath).size / (1024 * 1024)).toFixed(1);
+    reportStage(`Mirroring ${sizeMb} MB file to Google Drive...`);
     try {
       const signRes = await fetch(
         `${KEVIN_OS_URL}/api/school/materials/upload?action=signed_url&sessionId=${encodeURIComponent(
@@ -290,6 +313,7 @@ export async function ingestLocalStudyFile(filePath, options = {}) {
     }
   }
 
+  reportStage('Attaching to Kevin-OS card & indexing Clerkship Vault...');
   const res = await fetch(`${KEVIN_OS_URL}/api/school/materials`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

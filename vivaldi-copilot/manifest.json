@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Kevin-OS Live Co-Pilot (Vivaldi)",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "Zero-quota 1-Click Schulich Elentra / Rise 360 / Panopto grabber + Live steerable Gemini Vision Co-Pilot inside Vivaldi with automatic OneDrive, Google Drive & Kevin-OS Vault sync.",
   "icons": {
     "32": "icons/icon32.png",

@@ -9,6 +9,7 @@ let debuggerAttachedTabId = null;
 let loopRunning = false;
 let grabRunning = false;
 let grabAbortRequested = false;
+let keepaliveTimer = null;
 let activeGrabDownloadContext = null; // { sessionId, sessionTitle, folderCategory, semesterTerm, targetFolderPath, expiresAt }
 let currentStepElements = [];
 let currentViewport = { width: 1280, height: 800 };
@@ -22,6 +23,9 @@ const state = {
   goal: '',
   preset: 'general', // general | elentra | shopping | download
   stepCount: 0,
+  runStartedAt: 0,
+  elapsedSec: 0,
+  grabProgress: null, // { phase, totalPhases, phaseLabel, percent, metrics }
   lastIntent: '',
   lastThought: '',
   lastModel: '',
@@ -46,6 +50,39 @@ const state = {
     ingestToKevinOs: true,
   },
 };
+
+function startKeepaliveHeartbeat() {
+  stopKeepaliveHeartbeat();
+  state.runStartedAt = Date.now();
+  state.elapsedSec = 0;
+  let tick = 0;
+  keepaliveTimer = setInterval(() => {
+    tick += 1;
+    if (state.status === 'running' && state.runStartedAt > 0) {
+      state.elapsedSec = Math.max(0, Math.floor((Date.now() - state.runStartedAt) / 1000));
+      // Every 4s touch a Chrome extension API so MV3 Service Worker NEVER idles out during long fetches!
+      if (tick % 4 === 0) {
+        chrome.runtime.getPlatformInfo(() => {});
+      }
+      chrome.runtime
+        .sendMessage({
+          type: 'COPILOT_TICK',
+          elapsedSec: state.elapsedSec,
+          status: state.status,
+        })
+        .catch(() => {});
+    } else if (!loopRunning && !grabRunning) {
+      stopKeepaliveHeartbeat();
+    }
+  }, 1000);
+}
+
+function stopKeepaliveHeartbeat() {
+  if (keepaliveTimer) {
+    clearInterval(keepaliveTimer);
+    keepaliveTimer = null;
+  }
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -414,6 +451,8 @@ async function executePlannedActions(tabId, actions, intentLabel) {
 async function runLoop() {
   if (loopRunning) return;
   loopRunning = true;
+  state.grabProgress = null;
+  startKeepaliveHeartbeat();
 
   try {
     while (state.status === 'running') {
@@ -571,6 +610,7 @@ async function runLoop() {
     broadcastState();
   } finally {
     loopRunning = false;
+    stopKeepaliveHeartbeat();
     if (state.status === 'idle' || state.status === 'done') {
       await detachDebugger();
     }
@@ -581,6 +621,7 @@ async function runElentraGrabJob(autoFileOverride = null) {
   if (grabRunning || loopRunning) return;
   grabRunning = true;
   grabAbortRequested = false;
+  startKeepaliveHeartbeat();
 
   try {
     if (!state.targetTabId) await pickActiveBrowserTab();
@@ -607,6 +648,23 @@ async function runElentraGrabJob(autoFileOverride = null) {
     state.lastModel = '0 AI Quota (Local DOM + Vivaldi SSO)';
     state.lastIntent = 'Scanning module lessons, files & Panopto videos...';
     state.lastThought = 'Direct Vivaldi extraction — zero Gemini API calls used';
+    state.grabProgress = {
+      phase: 1,
+      totalPhases: 5,
+      phaseLabel: 'Starting Grab',
+      percent: 2,
+      metrics: {
+        lessonsDone: 0,
+        lessonsTotal: 1,
+        filesFound: 0,
+        filesSaved: 0,
+        filesSynced: 0,
+        textChars: 0,
+        textSaved: false,
+        panoptoFound: 0,
+        panoptoSaved: 0,
+      },
+    };
     broadcastState();
 
     activeGrabDownloadContext = {
@@ -615,7 +673,7 @@ async function runElentraGrabJob(autoFileOverride = null) {
       folderCategory: state.autoFileConfig.folderCategory || 'lecture',
       semesterTerm: state.autoFileConfig.semesterTerm || 'winter-2027',
       targetFolderPath: state.autoFileConfig.targetFolderPath || '',
-      expiresAt: Date.now() + 180_000,
+      expiresAt: Date.now() + 240_000,
     };
 
     await updatePageBanner(tab.id, 'running', '⚡ Grabbing module files, text & Panopto (0 Quota)...');
@@ -625,17 +683,27 @@ async function runElentraGrabJob(autoFileOverride = null) {
       windowId: tab.windowId,
       autoFileConfig: state.autoFileConfig,
       shouldAbort: () => grabAbortRequested || state.status !== 'running',
-      onProgress: ({ step, intent, detail }) => {
-        state.stepCount = Math.max(state.stepCount + 1, 1);
+      onProgress: ({ phase, totalPhases, phaseLabel, percent, intent, detail, metrics, log }) => {
+        state.grabProgress = {
+          phase: phase || 1,
+          totalPhases: totalPhases || 5,
+          phaseLabel: phaseLabel || 'Working',
+          percent: typeof percent === 'number' ? percent : 0,
+          metrics: metrics || state.grabProgress?.metrics || {},
+        };
         state.lastIntent = intent || 'Grabbing module...';
         state.lastThought = detail || 'Zero-quota direct Vivaldi extractor';
-        state.history.push({
-          step: state.history.length + 1,
-          intent: intent || 'Grab step',
-          actionSummary: detail || '0 AI quota',
-          result: 'OK',
-        });
-        void updatePageBanner(tab.id, 'running', intent || 'Grabbing module...');
+        if (log !== false) {
+          state.stepCount = state.history.length + 1;
+          state.history.push({
+            step: state.stepCount,
+            intent: intent || 'Grab step',
+            actionSummary: detail || '0 AI quota',
+            result: 'OK',
+            ts: Date.now(),
+          });
+        }
+        void updatePageBanner(tab.id, 'running', `[${Math.round(percent || 0)}%] ${intent || 'Grabbing module...'}`);
         broadcastState();
       },
       onFileSaved: (item) => {
@@ -645,16 +713,24 @@ async function runElentraGrabJob(autoFileOverride = null) {
         state.filedDownloads.unshift(item);
         broadcastState();
       },
+      onFileUpdated: (jobId, patch) => {
+        if (!jobId) return;
+        const target = state.filedDownloads.find((d) => d.jobId === jobId);
+        if (target) {
+          Object.assign(target, patch);
+          broadcastState();
+        }
+      },
     });
 
     if (res?.aborted || grabAbortRequested) {
       state.status = 'idle';
+      state.grabProgress = null;
       await updatePageBanner(tab.id, 'clear');
       broadcastState();
       return;
     }
 
-    // Keep download context updated with auto-matched sessionId for 30s in case a fallback download finishes slightly later
     if (activeGrabDownloadContext) {
       activeGrabDownloadContext.sessionId = res.sessionId || activeGrabDownloadContext.sessionId;
       activeGrabDownloadContext.sessionTitle = res.sessionTitle || activeGrabDownloadContext.sessionTitle;
@@ -672,7 +748,8 @@ async function runElentraGrabJob(autoFileOverride = null) {
       `• Files saved: ${res.filesSaved}/${res.filesFound}${res.bridgeOnline ? ' → OneDrive + Google Drive + Kevin-OS' : ' → Kevin-OS Cloud + Google Drive'}`,
       `• Module text: ${res.moduleTextSaved ? `Saved (${res.moduleTextChars.toLocaleString()} chars)` : 'None detected'}`,
       `• Panopto transcripts: ${res.panoptoSaved}/${res.panoptoFound} grabbed`,
-      `• Gemini API quota used: 0 calls`,
+      `• Synced to Kevin-OS Vault: ${res.syncedToVaultCount ?? 0} item(s)`,
+      `• Elapsed: ${state.elapsedSec}s · Gemini API quota used: 0 calls`,
     ];
     if (res.filesFailed?.length > 0) {
       lines.push(
@@ -686,9 +763,9 @@ async function runElentraGrabJob(autoFileOverride = null) {
     if (res.panoptoNeedsAuth) {
       state.status = 'need_human';
       state.needHumanReason =
-        'Panopto opened a Western SSO sign-in tab in Vivaldi. Sign in once there, then click "⚡ 1-Click Grab" again to pull the transcripts!';
+        'Panopto opened a Western SSO sign-in tab in Vivaldi. Sign in once there, then click "Done — Resume" to pull the transcripts!';
       state.summary = lines.join('\n');
-      await updatePageBanner(tab.id, 'need_human', 'Sign into Panopto tab once, then click Grab again');
+      await updatePageBanner(tab.id, 'need_human', 'Sign into Panopto tab once, then click Resume');
     } else {
       state.status = 'done';
       state.summary = lines.join('\n');
@@ -698,8 +775,9 @@ async function runElentraGrabJob(autoFileOverride = null) {
     state.history.push({
       step: state.history.length + 1,
       intent: 'Zero-Quota Module Grab Complete',
-      actionSummary: `${res.filesSaved} files · ${res.moduleTextSaved ? 'module text' : 'no text'} · ${res.panoptoSaved} Panopto transcripts`,
+      actionSummary: `${res.filesSaved} files · ${res.moduleTextSaved ? 'module text' : 'no text'} · ${res.panoptoSaved} Panopto · ${res.syncedToVaultCount ?? 0} synced`,
       result: res.sessionTitle || 'Done',
+      ts: Date.now(),
     });
     broadcastState();
   } catch (err) {
@@ -709,6 +787,7 @@ async function runElentraGrabJob(autoFileOverride = null) {
     broadcastState();
   } finally {
     grabRunning = false;
+    stopKeepaliveHeartbeat();
   }
 }
 
@@ -1051,7 +1130,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.type === 'COPILOT_STOP') {
       const prevTab = state.targetTabId;
       grabAbortRequested = true;
+      stopKeepaliveHeartbeat();
       state.status = 'idle';
+      state.grabProgress = null;
       state.pendingDecision = null;
       state.needHumanReason = '';
       state.steeringQueue = [];
