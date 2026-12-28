@@ -63,9 +63,22 @@ export const KEVIN_OS_URL = (
     : getConfig('KEVIN_OS_URL', 'https://kevin-os-xr4m.vercel.app')
 ).replace(/\/$/, '');
 
+function resolveDefaultOneDriveSchulichRoot() {
+  const candidates = [
+    path.join(os.homedir(), 'OneDrive - The University of Western Ontario', 'Schulich Medicine'),
+    // Modern macOS OneDrive File Provider path
+    path.join(os.homedir(), 'Library', 'CloudStorage', 'OneDrive-TheUniversityofWesternOntario', 'Schulich Medicine'),
+    path.join(os.homedir(), 'Library', 'CloudStorage', 'OneDrive - The University of Western Ontario', 'Schulich Medicine'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return candidates[0];
+}
+
 export const ONEDRIVE_SCHULICH_ROOT = getConfig(
   'ONEDRIVE_SCHULICH_ROOT',
-  path.join(os.homedir(), 'OneDrive - The University of Western Ontario', 'Schulich Medicine')
+  resolveDefaultOneDriveSchulichRoot()
 );
 
 export const ELENTRA_BASE_URL = getConfig('ELENTRA_BASE_URL', 'https://elentra.schulich.uwo.ca');

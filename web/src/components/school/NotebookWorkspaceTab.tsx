@@ -28,6 +28,7 @@ import {
   Pin,
   Plus,
   RefreshCw,
+  Rocket,
   Save,
   Search,
   Sparkles,
@@ -36,6 +37,7 @@ import {
   Upload,
   Video,
   X,
+  Zap,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -61,6 +63,8 @@ import type { WorkspaceSearchHit } from '@/app/api/school/workspace/search/route
 import ReassignMaterialModal from './ReassignMaterialModal';
 import RichNoteEditor, { RichFormatAction, RichNoteEditorHandle } from './RichNoteEditor';
 import { stripLeadingLinksHeader } from '@/lib/note-markdown-utils';
+import { useVivaldiGrabberBridge } from '@/hooks/useVivaldiGrabberBridge';
+import { GrabWeekModal, VivaldiGrabberLivePanel } from './VivaldiGrabberLivePanel';
 
 interface NotebookWorkspaceTabProps {
   initialSessionId?: string;
@@ -586,6 +590,10 @@ export default function NotebookWorkspaceTab({
   const [syncingDocTabs, setSyncingDocTabs] = useState(false);
   const [syncingBlockToVault, setSyncingBlockToVault] = useState(false);
   const [selectedSession, setSelectedSession] = useState<SchoolSession | null>(null);
+  const [grabWeekModalOpen, setGrabWeekModalOpen] = useState(false);
+  const [grabWeekInitialNum, setGrabWeekInitialNum] = useState<number | null>(null);
+  const selectedSessionRef = useRef<SchoolSession | null>(null);
+  selectedSessionRef.current = selectedSession;
 
   // Add New Lecture / Assignment Modal State
   const [addModalOpen, setAddModalOpen] = useState(false);
@@ -706,6 +714,20 @@ export default function NotebookWorkspaceTab({
   useEffect(() => {
     void loadSessions();
   }, [loadSessions]);
+
+  // Silent Web-Page <-> Vivaldi Extension Bridge (0 AI quota, live progress & auto-reload!)
+  const vivaldi = useVivaldiGrabberBridge({
+    onCompleted: () => {
+      void loadSessions();
+      const cur = selectedSessionRef.current;
+      if (cur) {
+        setTimeout(() => {
+          void selectSession(cur);
+        }, 400);
+      }
+      setWorkspaceStatus('✅ Vivaldi Grab finished — slides, module text & Panopto transcripts loaded!');
+    },
+  });
 
   // Select a session -> load BOTH Master Google Doc section AND Attached Resources!
   const selectSession = useCallback(
@@ -2617,6 +2639,29 @@ export default function NotebookWorkspaceTab({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
+              {selectedSession?.elentra_url && (
+                <button
+                  type="button"
+                  disabled={vivaldi.isRunning}
+                  onClick={() => {
+                    if (!vivaldi.extensionConnected) {
+                      setGrabWeekInitialNum(selectedSession.week_number || 1);
+                      setGrabWeekModalOpen(true);
+                      return;
+                    }
+                    vivaldi.grabSession(selectedSession);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-[11px] font-semibold text-emerald-200 disabled:opacity-45 cursor-pointer"
+                  title={
+                    vivaldi.extensionConnected
+                      ? 'Silently grab slides, Mini-Text notes, Module Text & Panopto transcripts in Vivaldi (0 AI quota)'
+                      : 'Reload Vivaldi Co-Pilot extension v1.4.0 to enable silent 1-click grabbing'
+                  }
+                >
+                  <Zap className="h-3 w-3 text-emerald-400" />
+                  <span>{vivaldi.isRunning ? 'Grabbing...' : 'Grab'}</span>
+                </button>
+              )}
               <input
                 ref={uploadInputRef}
                 type="file"
@@ -3163,6 +3208,40 @@ export default function NotebookWorkspaceTab({
             {fullScreenFocus ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
             <span>{fullScreenFocus ? 'Exit Full Screen' : 'Full Screen'}</span>
           </button>
+
+          {!fullScreenFocus && (
+            <button
+              type="button"
+              onClick={() => {
+                if (vivaldi.isRunning && !vivaldi.trackerVisible) {
+                  vivaldi.showTracker();
+                  return;
+                }
+                setGrabWeekInitialNum(currentTarget?.weekNumber || selectedSession?.week_number || 1);
+                setGrabWeekModalOpen(true);
+              }}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-semibold transition cursor-pointer ${
+                vivaldi.isRunning
+                  ? 'bg-cyan-500/20 border-cyan-400/55 text-cyan-100 animate-pulse'
+                  : 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-200'
+              }`}
+              title={
+                vivaldi.extensionConnected
+                  ? `Proactively grab all files, module text & Panopto transcripts for an entire week via silent Vivaldi Bridge v${vivaldi.extensionVersion}`
+                  : 'Proactively grab an entire week silently via Vivaldi Co-Pilot extension v1.4.0'
+              }
+            >
+              <Rocket className="h-3.5 w-3.5 text-emerald-400" />
+              <span>
+                {vivaldi.isRunning
+                  ? `Grabbing ${vivaldi.grabState?.grabProgress?.percent ?? 0}%`
+                  : 'Grab Week'}
+              </span>
+              {vivaldi.extensionConnected && !vivaldi.isRunning && (
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+              )}
+            </button>
+          )}
 
           {onJumpToAnkiInbox && !fullScreenFocus && (
             <button
@@ -3884,6 +3963,18 @@ export default function NotebookWorkspaceTab({
                                       type="button"
                                       onClick={(e) => {
                                         e.stopPropagation();
+                                        setGrabWeekInitialNum(wk.weekNumber);
+                                        setGrabWeekModalOpen(true);
+                                      }}
+                                      className="p-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/30 text-emerald-300 transition cursor-pointer"
+                                      title={`Grab all files & Panopto transcripts for Week ${wk.weekNumber} (0 AI quota)`}
+                                    >
+                                      <Zap className="h-3 w-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
                                         openAddItemModal({
                                           blockCode: blk.code,
                                           weekNumber: wk.weekNumber,
@@ -4396,6 +4487,33 @@ export default function NotebookWorkspaceTab({
             } · ${targetSess.title}`
           );
         }}
+      />
+
+      {/* Silent Vivaldi Whole-Week Grab Picker Modal */}
+      <GrabWeekModal
+        open={grabWeekModalOpen}
+        onClose={() => setGrabWeekModalOpen(false)}
+        sessions={semesterSessions}
+        initialWeekNumber={grabWeekInitialNum}
+        extensionConnected={vivaldi.extensionConnected}
+        extensionVersion={vivaldi.extensionVersion}
+        isRunning={vivaldi.isRunning}
+        onStartGrabWeek={(selected, weekLabel, semTerm) => {
+          vivaldi.grabWeek(selected, weekLabel, semTerm);
+        }}
+        onRefreshSessions={() => void loadSessions()}
+      />
+
+      {/* Floating Real-Time Grab Progress Tracker (Progress Bar, Timer, Queue, Files, Log) */}
+      <VivaldiGrabberLivePanel
+        visible={vivaldi.trackerVisible}
+        grabState={vivaldi.grabState}
+        extensionVersion={vivaldi.extensionVersion}
+        onPause={vivaldi.pauseGrab}
+        onResume={vivaldi.resumeGrab}
+        onStop={vivaldi.stopGrab}
+        onDismiss={vivaldi.dismissTracker}
+        onOpenFolder={vivaldi.openFolder}
       />
 
       {/* Full-Size Embedded Note Image Lightbox */}

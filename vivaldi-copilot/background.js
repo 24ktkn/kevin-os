@@ -53,6 +53,24 @@ const state = {
   },
 };
 
+function relayToKevinOsTabs(payload) {
+  try {
+    chrome.tabs.query(
+      { url: ['https://kevin-os-xr4m.vercel.app/*', 'http://localhost:3000/*'] },
+      (tabs) => {
+        if (!Array.isArray(tabs)) return;
+        for (const t of tabs) {
+          if (t?.id) {
+            chrome.tabs.sendMessage(t.id, payload).catch(() => {});
+          }
+        }
+      }
+    );
+  } catch {
+    // ignore
+  }
+}
+
 function startKeepaliveHeartbeat() {
   stopKeepaliveHeartbeat();
   state.runStartedAt = Date.now();
@@ -66,13 +84,13 @@ function startKeepaliveHeartbeat() {
       if (tick % 4 === 0) {
         chrome.runtime.getPlatformInfo(() => {});
       }
-      chrome.runtime
-        .sendMessage({
-          type: 'COPILOT_TICK',
-          elapsedSec: state.elapsedSec,
-          status: state.status,
-        })
-        .catch(() => {});
+      const tickMsg = {
+        type: 'COPILOT_TICK',
+        elapsedSec: state.elapsedSec,
+        status: state.status,
+      };
+      chrome.runtime.sendMessage(tickMsg).catch(() => {});
+      relayToKevinOsTabs(tickMsg);
     } else if (!loopRunning && !grabRunning) {
       stopKeepaliveHeartbeat();
     }
@@ -95,9 +113,11 @@ function broadcastState() {
     ...state,
     steeringQueueCount: state.steeringQueue.length,
   };
-  chrome.runtime.sendMessage({ type: 'COPILOT_STATE', state: snapshot }).catch(() => {
-    // Co-Pilot window may not be listening yet
+  const msg = { type: 'COPILOT_STATE', state: snapshot };
+  chrome.runtime.sendMessage(msg).catch(() => {
+    // Co-Pilot popup window may not be open (silent web-page bridge mode!)
   });
+  relayToKevinOsTabs(msg);
 }
 
 async function ensureOverlay(tabId) {
@@ -1173,6 +1193,37 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         pendingBridgeJobIds: [],
       });
       sendResponse({ ok: true, state });
+      return;
+    }
+
+    if (msg.type === 'COPILOT_GRAB_SESSION_BY_URL' && msg.session) {
+      const s = msg.session;
+      const title = String(s.title || 'Selected Module');
+      void runWeeklyBatchJob({
+        sessions: [
+          {
+            id: s.id,
+            title,
+            category: s.category || 'lecture',
+            elentra_url: s.elentra_url || '',
+          },
+        ],
+        weekLabel: title.slice(0, 42),
+        semesterTerm: String(msg.semesterTerm || 'winter-2027'),
+        resumeIndex: 0,
+        pendingBridgeJobIds: [],
+      });
+      sendResponse({ ok: true, state });
+      return;
+    }
+
+    if (msg.type === 'COPILOT_OPEN_FOLDER' && msg.folderPath) {
+      void fetch(`${DESKTOP_BRIDGE_URL}/open-folder`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folderPath: String(msg.folderPath) }),
+      }).catch(() => {});
+      sendResponse({ ok: true });
       return;
     }
 

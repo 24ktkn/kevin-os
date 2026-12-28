@@ -22,6 +22,7 @@ import {
   Paperclip,
   Plus,
   RefreshCw,
+  Rocket,
   Search,
   Sparkles,
   Tag,
@@ -29,6 +30,7 @@ import {
   Upload,
   Video,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   CurriculumSessionCategory,
@@ -47,6 +49,8 @@ import {
 } from '@/lib/schulich-curriculum';
 import type { SemesterMasterDocConfig } from '@/lib/google-docs-school';
 import ReassignMaterialModal from './ReassignMaterialModal';
+import { useVivaldiGrabberBridge } from '@/hooks/useVivaldiGrabberBridge';
+import { GrabWeekModal, VivaldiGrabberLivePanel } from './VivaldiGrabberLivePanel';
 
 interface NotebooksTabProps {
   initialSearch?: string;
@@ -136,6 +140,23 @@ export default function NotebooksTab({
   const [collapsedWeeks, setCollapsedWeeks] = useState<Record<string, boolean>>({});
 
   const [selectedSession, setSelectedSession] = useState<SchoolSession | null>(null);
+  const [grabWeekModalOpen, setGrabWeekModalOpen] = useState(false);
+  const [grabWeekInitialNum, setGrabWeekInitialNum] = useState<number | null>(null);
+  const selectedSessionRef = useRef<SchoolSession | null>(null);
+  selectedSessionRef.current = selectedSession;
+
+  const vivaldi = useVivaldiGrabberBridge({
+    onCompleted: () => {
+      void loadSessions();
+      const cur = selectedSessionRef.current;
+      if (cur) {
+        setTimeout(() => {
+          void loadSessionDetail(cur);
+        }, 400);
+      }
+      setStatusMsg('✅ Vivaldi Grab finished — slides, module text & Panopto transcripts synced!');
+    },
+  });
   const [materials, setMaterials] = useState<SchoolMaterial[]>([]);
   const [legacyNotebook, setLegacyNotebook] = useState<SchoolNotebook | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -1216,12 +1237,33 @@ export default function NotebooksTab({
 
           <div className="flex flex-wrap items-center gap-2">
             <button
-              onClick={() => openCompileWeekModal()}
+              onClick={() => {
+                if (vivaldi.extensionConnected) {
+                  setGrabWeekInitialNum(selectedSession?.week_number || weekGroups[0]?.weekNumber || 1);
+                  setGrabWeekModalOpen(true);
+                } else {
+                  openCompileWeekModal();
+                }
+              }}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-gradient-to-r from-emerald-500/25 to-cyan-500/25 text-emerald-100 border border-emerald-500/40 hover:from-emerald-500/35 hover:to-cyan-500/35 transition cursor-pointer"
-              title="Opens every module, lecture, and assignment for the selected week in Elentra, downloads all resources into Drive, and attaches them to your cards for verification before pre-writing Google Doc notes"
+              title={
+                vivaldi.extensionConnected
+                  ? 'Silently grabs all modules, lectures, slides, Mini-Text notes & Panopto transcripts for any week via Vivaldi (0 AI quota)'
+                  : 'Opens every module, lecture, and assignment for the selected week in Elentra, downloads all resources into Drive, and attaches them to your cards for verification before pre-writing Google Doc notes'
+              }
             >
-              <Download className="h-3.5 w-3.5 text-emerald-300" />
-              <span>Compile Resources for the Week</span>
+              {vivaldi.extensionConnected ? (
+                <Rocket className="h-3.5 w-3.5 text-emerald-300" />
+              ) : (
+                <Download className="h-3.5 w-3.5 text-emerald-300" />
+              )}
+              <span>
+                {vivaldi.isRunning
+                  ? `Grabbing Week (${vivaldi.grabState?.grabProgress?.percent ?? 0}%)`
+                  : vivaldi.extensionConnected
+                  ? 'Grab Week (Silent Vivaldi)'
+                  : 'Compile Resources for the Week'}
+              </span>
             </button>
 
             <button
@@ -1684,13 +1726,26 @@ export default function NotebooksTab({
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
-                            openCompileWeekModal(grp.key);
+                            if (vivaldi.extensionConnected) {
+                              setGrabWeekInitialNum(grp.weekNumber);
+                              setGrabWeekModalOpen(true);
+                            } else {
+                              openCompileWeekModal(grp.key);
+                            }
                           }}
                           className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 hover:bg-emerald-500/25 font-semibold cursor-pointer"
-                          title={`Compile all Elentra resources for Week ${grp.weekNumber}`}
+                          title={
+                            vivaldi.extensionConnected
+                              ? `Silently grab all files & Panopto transcripts for Week ${grp.weekNumber} via Vivaldi (0 AI quota)`
+                              : `Compile all Elentra resources for Week ${grp.weekNumber}`
+                          }
                         >
-                          <Download className="h-2.5 w-2.5" />
-                          <span>Compile</span>
+                          {vivaldi.extensionConnected ? (
+                            <Zap className="h-2.5 w-2.5" />
+                          ) : (
+                            <Download className="h-2.5 w-2.5" />
+                          )}
+                          <span>{vivaldi.extensionConnected ? 'Grab Wk' : 'Compile'}</span>
                         </button>
                         {grp.blockCodes.map((bc) => (
                           <span
@@ -1953,8 +2008,27 @@ export default function NotebooksTab({
                   </div>
                 </div>
 
-                {/* Quick External Links Row (Google Doc / Elentra / Capture Window / Panopto) */}
+                {/* Quick External Links Row (Google Doc / Elentra / Silent Vivaldi Grab / Capture Window / Panopto) */}
                 <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {selectedSession.elentra_url && (
+                    <button
+                      type="button"
+                      disabled={vivaldi.isRunning}
+                      onClick={() => {
+                        if (!vivaldi.extensionConnected) {
+                          setGrabWeekInitialNum(selectedSession.week_number || 1);
+                          setGrabWeekModalOpen(true);
+                          return;
+                        }
+                        vivaldi.grabSession(selectedSession);
+                      }}
+                      className="inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-gradient-to-r from-emerald-500/25 to-cyan-500/20 text-emerald-100 border border-emerald-400/50 hover:from-emerald-500/35 hover:to-cyan-500/30 disabled:opacity-45 cursor-pointer"
+                      title="Silently grab slides, Mini-Text notes, Module Text & Panopto captions via Vivaldi (0 AI quota)"
+                    >
+                      <Zap className="h-3 w-3 text-emerald-300" />
+                      <span>{vivaldi.isRunning ? 'Grabbing...' : 'Grab Files & Panopto (0 Quota)'}</span>
+                    </button>
+                  )}
                   {selectedSession.gdoc_url && (
                     <a
                       href={selectedSession.gdoc_url}
@@ -3105,6 +3179,33 @@ export default function NotebooksTab({
             } · ${targetSess.title}`
           );
         }}
+      />
+
+      {/* Silent Vivaldi Whole-Week Grab Modal */}
+      <GrabWeekModal
+        open={grabWeekModalOpen}
+        onClose={() => setGrabWeekModalOpen(false)}
+        sessions={semesterSessions}
+        initialWeekNumber={grabWeekInitialNum}
+        extensionConnected={vivaldi.extensionConnected}
+        extensionVersion={vivaldi.extensionVersion}
+        isRunning={vivaldi.isRunning}
+        onStartGrabWeek={(selected, weekLabel, semTerm) => {
+          vivaldi.grabWeek(selected, weekLabel, semTerm);
+        }}
+        onRefreshSessions={() => void loadSessions()}
+      />
+
+      {/* Floating Real-Time Grab Progress Tracker */}
+      <VivaldiGrabberLivePanel
+        visible={vivaldi.trackerVisible}
+        grabState={vivaldi.grabState}
+        extensionVersion={vivaldi.extensionVersion}
+        onPause={vivaldi.pauseGrab}
+        onResume={vivaldi.resumeGrab}
+        onStop={vivaldi.stopGrab}
+        onDismiss={vivaldi.dismissTracker}
+        onOpenFolder={vivaldi.openFolder}
       />
 
       {/* Zoomed Slide Lightbox */}
