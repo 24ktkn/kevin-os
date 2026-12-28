@@ -479,10 +479,8 @@ export function resolveCourseFolderName(
   const fn = `${fnOnly} ${titleLow}`;
 
   // Mini-Text PDF Notes (from Anatomy online modules) ALWAYS go to Anatomy
-  const isMiniTextNotes =
-    /\bmini[\s_-]*(?:text|pdf)\b|\bmini[\s_-]*text[\s_-]*pdf\b|\bmini[\s_-]*pdf[\s_-]*(?:text|notes?)\b|\btext[\s_-]*notes?\b/i.test(
-      fnOnly
-    );
+  const fnNorm = fnOnly.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
+  const isMiniTextNotes = /\bmini\s*(?:text|pdf)\b|\bminipdf\b|\btext\s*notes?\b/i.test(fnNorm);
   if (isMiniTextNotes) {
     return 'Anatomy';
   }

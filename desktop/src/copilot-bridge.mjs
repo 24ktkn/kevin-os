@@ -89,10 +89,11 @@ function getSemesterTermRoot(semesterTerm = 'winter-2027') {
 }
 
 function isMiniTextNotesFile(fileName = '', lessonLabel = '') {
-  const combined = `${String(fileName || '')} ${String(lessonLabel || '')}`.toLowerCase();
-  return /\bmini[\s_-]*(?:text|pdf)\b|\bmini[\s_-]*text[\s_-]*pdf\b|\bmini[\s_-]*pdf[\s_-]*(?:text|notes?)\b|\btext[\s_-]*notes?\b/i.test(
-    combined
-  );
+  const normalized = `${String(fileName || '')} ${String(lessonLabel || '')}`
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+  return /\bmini\s*(?:text|pdf)\b|\bminipdf\b|\btext\s*notes?\b/i.test(normalized);
 }
 
 function isTimedAnatomyModuleTitle(sessionTitle = '') {
