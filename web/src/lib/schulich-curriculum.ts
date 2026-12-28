@@ -31,6 +31,43 @@ export interface SessionCurriculumPlacement {
  * Verified Schulich Medicine 2026–2027 block boundaries derived directly from
  * Kevin's Elentra iCal curriculum & Progress Test milestones.
  */
+export const ACTIVE_SEMESTER_KEY: SchulichSemesterKey = 'winter-2027';
+export const ACTIVE_ACADEMIC_YEAR_LABEL = 'Winter 2027';
+export const ACTIVE_COURSE_NAME = 'Principles of Medicine';
+
+/**
+ * Returns true if an Anki deck name belongs to an archived/prior semester
+ * (e.g. Fall 2026 FoM / FoM_CLim / FoM Johnny / Archive::*).
+ * Used so Winter 2027 Anki audits, card matching, and Vault searches never
+ * accidentally pull or unsuspend last semester's cards!
+ */
+export function isArchivedSemesterAnkiDeck(deckName?: string | null): boolean {
+  const d = String(deckName || '').trim();
+  if (!d) return false;
+  return /^(?:archive(?:::|$)|fom(?:[\s_:]|$)|foundations\s+of\s+medicine(?:::|$))/i.test(d);
+}
+
+/**
+ * Determines whether a school_blocks row belongs to a given semester ('winter-2027' | 'fall-2026').
+ */
+export function isBlockInSemester(
+  block: { academic_year?: string | null; short_code?: string | null; name?: string | null },
+  semesterKey: 'winter-2027' | 'fall-2026' = 'winter-2027'
+): boolean {
+  const ay = String(block.academic_year || '').toLowerCase();
+  const sc = String(block.short_code || '').toLowerCase();
+  const nm = String(block.name || '').toLowerCase();
+  const isWinter =
+    ay.includes('winter') ||
+    ['cardio', 'resp', 'gi', 'gu', 'review', 'pom1', 'pom'].includes(sc) ||
+    nm.includes('principles of medicine');
+  const isFall =
+    ay.includes('fall') ||
+    ['b1', 'b2', 'b3', 'b4', 'fom', 'heme', 'i&i'].includes(sc) ||
+    nm.includes('foundations of medicine');
+  return semesterKey === 'winter-2027' ? isWinter && !isFall : isFall && !isWinter;
+}
+
 export const SCHULICH_2026_2027_BLOCKS: SchulichBlockDefinition[] = [
   // ── FALL 2026 (Foundations of Medicine — 4 Blocks, Weeks 1–15 + PT 1–3 & Final Exam) ──
   {

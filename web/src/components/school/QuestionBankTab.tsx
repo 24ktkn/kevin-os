@@ -62,7 +62,7 @@ export default function QuestionBankTab({
   const [genOpen, setGenOpen] = useState(false);
   const [genAction, setGenAction] = useState<'generate_oc' | 'generate_nbme' | 'parse_faculty_qbank'>('generate_oc');
   const [genSessionId, setGenSessionId] = useState('');
-  const [genCourseName, setGenCourseName] = useState('Foundations of Medicine');
+  const [genCourseName, setGenCourseName] = useState('Principles of Medicine');
   const [genWeekLabel, setGenWeekLabel] = useState('Week 1');
   const [genTopic, setGenTopic] = useState('');
   const [genCount, setGenCount] = useState(10);
@@ -74,8 +74,8 @@ export default function QuestionBankTab({
     setLoading(true);
     try {
       const [qRes, sRes] = await Promise.all([
-        fetch('/api/school/questions'),
-        fetch('/api/school/sessions?limit=150'),
+        fetch('/api/school/questions?semester=winter-2027'),
+        fetch('/api/school/sessions?semester=winter-2027'),
       ]);
       const qData = await qRes.json();
       const sData = await sRes.json();
@@ -536,11 +536,14 @@ export default function QuestionBankTab({
       {/* Top Filter & Generator Bar */}
       <div className="rounded-2xl border border-zinc-800 bg-[#121218] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <ClipboardCheck className="h-4.5 w-4.5 text-cyan-400" />
             <h2 className="text-sm font-semibold text-white">
               Schulich Question Bank ({filteredQuestions.length} shown · {questions.length} total)
             </h2>
+            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
+              Winter 2027 Only
+            </span>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">

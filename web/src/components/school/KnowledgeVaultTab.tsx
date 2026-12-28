@@ -29,6 +29,7 @@ interface KnowledgeVaultTabProps {
 
 export default function KnowledgeVaultTab({ onOpenSessionNotebook }: KnowledgeVaultTabProps) {
   const [query, setQuery] = useState('');
+  const [semesterScope, setSemesterScope] = useState<'winter-2027' | 'all'>('winter-2027');
   const [onlyCompleted, setOnlyCompleted] = useState(false);
   const [sourceType, setSourceType] = useState('all');
   const [searching, setSearching] = useState(false);
@@ -46,7 +47,7 @@ export default function KnowledgeVaultTab({ onOpenSessionNotebook }: KnowledgeVa
 
   const loadApproaches = useCallback(async () => {
     try {
-      const res = await fetch('/api/school/vault/search?mode=approaches');
+      const res = await fetch(`/api/school/vault/search?mode=approaches&semester=${encodeURIComponent(semesterScope)}`);
       const data = await res.json();
       if (data.success && Array.isArray(data.approaches)) {
         setApproaches(data.approaches);
@@ -54,7 +55,7 @@ export default function KnowledgeVaultTab({ onOpenSessionNotebook }: KnowledgeVa
     } catch {
       // ignore
     }
-  }, []);
+  }, [semesterScope]);
 
   const runSearch = useCallback(
     async (qStr: string) => {
@@ -62,6 +63,7 @@ export default function KnowledgeVaultTab({ onOpenSessionNotebook }: KnowledgeVa
       try {
         const params = new URLSearchParams({
           q: qStr,
+          semester: semesterScope,
           onlyCompleted: String(onlyCompleted),
           sourceType,
           limit: '30',
@@ -78,7 +80,7 @@ export default function KnowledgeVaultTab({ onOpenSessionNotebook }: KnowledgeVa
         setSearching(false);
       }
     },
-    [onlyCompleted, sourceType]
+    [semesterScope, onlyCompleted, sourceType]
   );
 
   useEffect(() => {
@@ -164,15 +166,42 @@ export default function KnowledgeVaultTab({ onOpenSessionNotebook }: KnowledgeVa
             ))}
           </div>
 
-          <label className="flex items-center gap-1.5 text-zinc-300 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={onlyCompleted}
-              onChange={(e) => setOnlyCompleted(e.target.checked)}
-              className="h-3.5 w-3.5 rounded border-zinc-700 bg-zinc-900 text-emerald-500"
-            />
-            <span>Completed modules only (Clerkship vetted)</span>
-          </label>
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="inline-flex p-0.5 rounded-lg bg-[#0A0B10] border border-zinc-800 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setSemesterScope('winter-2027')}
+                className={`px-2.5 py-1 rounded-md font-semibold transition cursor-pointer ${
+                  semesterScope === 'winter-2027'
+                    ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-500/40'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                Winter 2027 (Current)
+              </button>
+              <button
+                type="button"
+                onClick={() => setSemesterScope('all')}
+                className={`px-2.5 py-1 rounded-md font-semibold transition cursor-pointer ${
+                  semesterScope === 'all'
+                    ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-500/40'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                All Semesters (Include Fall 2026)
+              </button>
+            </div>
+
+            <label className="flex items-center gap-1.5 text-zinc-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={onlyCompleted}
+                onChange={(e) => setOnlyCompleted(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-zinc-700 bg-zinc-900 text-emerald-500"
+              />
+              <span>Completed modules only</span>
+            </label>
+          </div>
         </div>
       </form>
 

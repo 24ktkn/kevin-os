@@ -6,7 +6,12 @@ import {
   parseGeminiJson,
   runGeminiInteraction,
 } from '@/lib/gemini-client';
-import { classifySchulichSession } from '@/lib/schulich-curriculum';
+import {
+  ACTIVE_COURSE_NAME,
+  ACTIVE_SEMESTER_KEY,
+  classifySchulichSession,
+  isArchivedSemesterAnkiDeck,
+} from '@/lib/schulich-curriculum';
 import { buildSummaryPptxUint8Array, SummarySlideSpec } from '@/lib/pptx-builder';
 import { SchoolQuestion, SlideAsset, TranscriptSegment } from '@/types/school';
 
@@ -18,6 +23,8 @@ interface SourceContextBlock {
   label: string;
   kind: 'slides' | 'transcript' | 'module_txt' | 'reading' | 'doc' | 'gdoc_notes';
   sessionId: string;
+  blockId?: string | null;
+  semesterKey?: string;
   sessionTitle: string;
   blockName: string;
   weekNumber: number;
@@ -177,10 +184,12 @@ async function assembleCheckedSources(params: {
   materialIds: string[];
   notebookSessionIds: string[];
   maxTotalChars?: number;
-}): Promise<{ blocks: SourceContextBlock[]; redHighlightsAll: string[]; totalWords: number }> {
-  const { sb, materialIds, notebookSessionIds, maxTotalChars = 260_000 } = params;
+  currentSemesterOnly?: boolean;
+}): Promise<{ blocks: SourceContextBlock[]; redHighlightsAll: string[]; totalWords: number; skippedPriorSemesterCount: number }> {
+  const { sb, materialIds, notebookSessionIds, maxTotalChars = 260_000, currentSemesterOnly = false } = params;
   const blocks: SourceContextBlock[] = [];
   const redHighlightsAll: string[] = [];
+  let skippedPriorSemesterCount = 0;
 
   const [matsRes, nbsRes] = await Promise.all([
     materialIds.length > 0
@@ -206,17 +215,19 @@ async function assembleCheckedSources(params: {
 
   const sessionMetaMap = new Map<
     string,
-    { title: string; blockName: string; weekNumber: number; panoptoUrl: string }
+    { title: string; blockId: string | null; semesterKey: string; blockName: string; weekNumber: number; panoptoUrl: string }
   >();
   if (sessionIdsNeeded.length > 0) {
     const { data: sessRows } = await sb
       .from('school_sessions')
-      .select('id, title, session_date, week_number, panopto_url')
+      .select('id, block_id, title, session_date, week_number, panopto_url')
       .in('id', sessionIdsNeeded);
     for (const s of sessRows || []) {
       const p = classifySchulichSession(s.session_date, s.title);
       sessionMetaMap.set(s.id, {
         title: s.title,
+        blockId: s.block_id || null,
+        semesterKey: p.semesterKey,
         blockName: p.blockName,
         weekNumber: s.week_number || p.semesterWeekNumber,
         panoptoUrl: s.panopto_url || '',
@@ -228,10 +239,16 @@ async function assembleCheckedSources(params: {
   for (const nb of nbsRes.data || []) {
     const meta = sessionMetaMap.get(nb.session_id) || {
       title: nb.title || 'Session Notes',
+      blockId: null,
+      semesterKey: ACTIVE_SEMESTER_KEY,
       blockName: 'Schulich',
       weekNumber: 1,
       panoptoUrl: '',
     };
+    if (currentSemesterOnly && meta.semesterKey === 'fall-2026') {
+      skippedPriorSemesterCount += 1;
+      continue;
+    }
     const redArr = Array.isArray(nb.ai_generated_json?.red_highlights)
       ? (nb.ai_generated_json.red_highlights as string[])
       : [];
@@ -254,6 +271,8 @@ async function assembleCheckedSources(params: {
       label: `${meta.title} (Google Doc Notes)`,
       kind: 'gdoc_notes',
       sessionId: nb.session_id,
+      blockId: meta.blockId,
+      semesterKey: meta.semesterKey,
       sessionTitle: meta.title,
       blockName: meta.blockName,
       weekNumber: meta.weekNumber,
@@ -268,10 +287,16 @@ async function assembleCheckedSources(params: {
   for (const m of matsRes.data || []) {
     const meta = sessionMetaMap.get(m.session_id) || {
       title: m.file_name,
+      blockId: null,
+      semesterKey: ACTIVE_SEMESTER_KEY,
       blockName: 'Schulich',
       weekNumber: 1,
       panoptoUrl: '',
     };
+    if (currentSemesterOnly && meta.semesterKey === 'fall-2026') {
+      skippedPriorSemesterCount += 1;
+      continue;
+    }
 
     let text = '';
     let kind: SourceContextBlock['kind'] = 'doc';
@@ -307,6 +332,8 @@ async function assembleCheckedSources(params: {
       label: m.file_name,
       kind,
       sessionId: m.session_id || '',
+      blockId: meta.blockId,
+      semesterKey: meta.semesterKey,
       sessionTitle: meta.title,
       blockName: meta.blockName,
       weekNumber: meta.weekNumber,
@@ -328,7 +355,7 @@ async function assembleCheckedSources(params: {
   }
 
   const totalWords = blocks.reduce((sum, b) => sum + b.wordCount, 0);
-  return { blocks, redHighlightsAll: Array.from(new Set(redHighlightsAll)), totalWords };
+  return { blocks, redHighlightsAll: Array.from(new Set(redHighlightsAll)), totalWords, skippedPriorSemesterCount };
 }
 
 function formatSourcesPromptPayload(blocks: SourceContextBlock[], prioritizeRed: boolean): string {
@@ -422,12 +449,26 @@ export async function POST(req: NextRequest) {
 
     const strictSourcesOnly = body.strictSourcesOnly !== false;
     const prioritizeRed = body.prioritizeRed !== false;
+    const enforceCurrentSemester =
+      body.action === 'generate_quiz' || body.action === 'generate_flashcards';
 
-    const { blocks, redHighlightsAll, totalWords } = await assembleCheckedSources({
+    const { blocks, redHighlightsAll, totalWords, skippedPriorSemesterCount } = await assembleCheckedSources({
       sb,
       materialIds,
       notebookSessionIds,
+      currentSemesterOnly: enforceCurrentSemester,
     });
+
+    if (blocks.length === 0 && skippedPriorSemesterCount > 0) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            'Only Fall 2026 Archive sources were checked — quiz & flashcard generation is scoped strictly to your current semester (Winter 2027). Select Winter 2027 sources on the left.',
+        },
+        { status: 400 }
+      );
+    }
 
     if (blocks.length === 0) {
       return NextResponse.json(
@@ -719,9 +760,10 @@ ${sourcesPayload}`;
       const toInsert = rawQs
         .filter((q) => q.stem && Array.isArray(q.options) && q.options.length >= 2)
         .map((q) => ({
+          block_id: firstBlock.blockId || null,
           session_id: firstBlock.sessionId || null,
           source: 'ai_nbme',
-          course_name: firstBlock.blockName,
+          course_name: `${ACTIVE_COURSE_NAME} (${firstBlock.blockName})`,
           week_label: `Week ${firstBlock.weekNumber}`,
           topic: q.topic || firstBlock.sessionTitle,
           objective: q.objective || '',
@@ -764,19 +806,24 @@ ${sourcesPayload}`;
       const count = Math.min(25, Math.max(4, Number(body.cardCount) || 12));
       const focus = (body.focusTopic || '').trim();
       const firstBlock = blocks[0];
-      const deckName = (body.deckName || `Schulich::${firstBlock.blockName}`).trim();
+      const deckName = (body.deckName || `PoM1::${firstBlock.blockName}`).trim();
 
-      // Pull existing deck snippets to prevent duplicate Anki cards!
+      // Pull existing ACTIVE (non-suspended, non-archived-semester) deck snippets to prevent duplicate Anki cards!
       let existingCardsSummary = '';
       try {
         const { data: existingCards } = await sb
           .from('anki_cards')
-          .select('front_text')
+          .select('deck_name, front_text')
+          .eq('suspended', false)
           .ilike('deck_name', `%${firstBlock.blockName.slice(0, 10)}%`)
-          .limit(80);
-        if (existingCards && existingCards.length > 0) {
-          existingCardsSummary = existingCards
-            .map((c) => String(c.front_text || '').replace(/\s+/g, ' ').slice(0, 110))
+          .limit(100);
+        const activeCurrentCards = (existingCards || []).filter(
+          (c: { deck_name?: string }) => !isArchivedSemesterAnkiDeck(c.deck_name)
+        );
+        if (activeCurrentCards.length > 0) {
+          existingCardsSummary = activeCurrentCards
+            .slice(0, 80)
+            .map((c: { front_text?: string }) => String(c.front_text || '').replace(/\s+/g, ' ').slice(0, 110))
             .filter(Boolean)
             .join('\n');
         }

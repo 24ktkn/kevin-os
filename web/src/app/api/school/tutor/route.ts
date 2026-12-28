@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabase, supabaseAdmin } from '@/lib/supabase';
 import { runGeminiInteraction } from '@/lib/gemini-client';
+import { ACTIVE_SEMESTER_KEY, isBlockInSemester } from '@/lib/schulich-curriculum';
 import { MedTutorMode } from '@/types/school';
 
 export const dynamic = 'force-dynamic';
@@ -63,20 +64,33 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      // Include student's recent missed Q-bank topics so tutor prioritizes weak spots
-      const { data: missedAtts } = await sb
-        .from('school_question_attempts')
-        .select('question_id')
-        .eq('is_correct', false)
-        .limit(15);
-      if (missedAtts && missedAtts.length > 0) {
+      // Include student's recent CURRENT-SEMESTER (Winter 2027) missed Q-bank topics so tutor prioritizes active weak spots only!
+      const [missedAttsRes, blocksRes] = await Promise.all([
+        sb
+          .from('school_question_attempts')
+          .select('question_id')
+          .eq('is_correct', false)
+          .limit(30),
+        sb.from('school_blocks').select('id, academic_year, short_code, name'),
+      ]);
+      const winterBlockIds = new Set(
+        ((blocksRes.data || []) as Array<{ id: string; academic_year?: string; short_code?: string; name?: string }>)
+          .filter((b) => isBlockInSemester(b, ACTIVE_SEMESTER_KEY === 'fall-2026' ? 'fall-2026' : 'winter-2027'))
+          .map((b) => b.id)
+      );
+      const missedAtts = missedAttsRes.data || [];
+      if (missedAtts.length > 0) {
         const { data: missedQs } = await sb
           .from('school_questions')
-          .select('topic, ref')
+          .select('topic, ref, block_id, course_name')
           .in('id', missedAtts.map((a) => a.question_id));
-        if (missedQs?.length) {
-          const topics = Array.from(new Set(missedQs.map((q) => q.topic))).slice(0, 6);
-          weakSpotsSummary = `Student's current Q-Bank weak spots: ${topics.join(', ')}.`;
+        const currentSemQs = (missedQs || []).filter((q) => {
+          if (q.block_id) return winterBlockIds.has(q.block_id);
+          return !/foundations\s+of\s+medicine|\bfom\b|block\s*[1-4]\b/i.test(String(q.course_name || ''));
+        });
+        if (currentSemQs.length > 0) {
+          const topics = Array.from(new Set(currentSemQs.map((q) => q.topic))).slice(0, 6);
+          weakSpotsSummary = `Student's current Winter 2027 Q-Bank weak spots: ${topics.join(', ')}.`;
         }
       }
     }
@@ -85,6 +99,7 @@ export async function POST(req: NextRequest) {
 ${MODE_PROMPTS[mode]}
 
 GLOBAL TUTOR RULES:
+- CURRENT SEMESTER SCOPE (STRICT): Kevin is currently in Winter 2027 (Principles of Medicine 1: Cardiology, Respirology & ENT, GI, GU). Generate all quiz questions, vignettes, and practice prompts strictly from current Winter 2027 material — NEVER quiz from last semester (Fall 2026 Foundations of Medicine) unless Kevin explicitly asks.
 - Anchor facts strictly to Kevin's Schulich slides/notes when provided; flag anything outside the slides with †.
 - Lead with the high-yield clinical/mechanistic point; use crisp bullets and Markdown tables for 3+ moving parts.
 - Keep responses tight and interactive (one concept or question at a time in active modes).

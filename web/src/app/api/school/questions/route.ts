@@ -6,6 +6,12 @@ import {
   parseGeminiJson,
   runGeminiInteraction,
 } from '@/lib/gemini-client';
+import {
+  ACTIVE_COURSE_NAME,
+  ACTIVE_SEMESTER_KEY,
+  classifySchulichSession,
+  isBlockInSemester,
+} from '@/lib/schulich-curriculum';
 import { QuestionSource, SchoolQuestion, SchoolQuestionAttempt } from '@/types/school';
 
 export const dynamic = 'force-dynamic';
@@ -29,6 +35,7 @@ export async function GET(req: NextRequest) {
     const source = sp.get('source') || 'all';
     const topic = sp.get('topic') || 'all';
     const sessionId = sp.get('sessionId') || '';
+    const semester = (sp.get('semester') || ACTIVE_SEMESTER_KEY).toLowerCase(); // 'winter-2027' (default) | 'fall-2026' | 'all'
 
     let qQuery = sb
       .from('school_questions')
@@ -39,9 +46,15 @@ export async function GET(req: NextRequest) {
     if (topic && topic !== 'all') qQuery = qQuery.eq('topic', topic);
     if (sessionId) qQuery = qQuery.eq('session_id', sessionId);
 
-    const [qRes, aRes] = await Promise.all([
+    const [qRes, aRes, blocksRes, sessionsRes] = await Promise.all([
       qQuery,
       sb.from('school_question_attempts').select('*').limit(1000),
+      semester !== 'all'
+        ? sb.from('school_blocks').select('id, academic_year, short_code, name')
+        : Promise.resolve({ data: [] }),
+      semester !== 'all'
+        ? sb.from('school_sessions').select('id, session_date, title').limit(1500)
+        : Promise.resolve({ data: [] }),
     ]);
 
     if (qRes.error) {
@@ -58,7 +71,28 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ success: false, error: qRes.error.message }, { status: 500 });
     }
 
-    const questions = (qRes.data || []) as SchoolQuestion[];
+    let questions = (qRes.data || []) as SchoolQuestion[];
+    if (semester === 'winter-2027' || semester === 'fall-2026') {
+      const targetBlockIds = new Set<string>();
+      for (const b of (blocksRes.data || []) as Array<{ id: string; academic_year?: string; short_code?: string; name?: string }>) {
+        if (isBlockInSemester(b, semester)) targetBlockIds.add(b.id);
+      }
+      const sessionSemesterMap = new Map<string, string>();
+      for (const s of (sessionsRes.data || []) as Array<{ id: string; session_date?: string; title?: string }>) {
+        sessionSemesterMap.set(s.id, classifySchulichSession(s.session_date, s.title).semesterKey);
+      }
+      questions = questions.filter((q) => {
+        if (q.session_id && sessionSemesterMap.has(q.session_id)) {
+          return sessionSemesterMap.get(q.session_id) === semester;
+        }
+        if (q.block_id) {
+          return targetBlockIds.has(q.block_id);
+        }
+        const cn = String(q.course_name || '').toLowerCase();
+        const isFallName = /foundations\s+of\s+medicine|\bfom\b|block\s*[1-4]\b|heme|i&i/i.test(cn);
+        return semester === 'winter-2027' ? !isFallName : isFallName;
+      });
+    }
     const attemptsById: Record<string, SchoolQuestionAttempt> = {};
     for (const att of (aRes.data || []) as SchoolQuestionAttempt[]) {
       attemptsById[att.question_id] = att;
@@ -188,6 +222,7 @@ export async function POST(req: NextRequest) {
       raw_text?: string;
       count?: number;
       overrideModel?: string;
+      allowArchive?: boolean;
       // ask_question_ai
       user_prompt?: string;
       submitted?: boolean;
@@ -329,7 +364,7 @@ ${summaryText}`,
       });
 
       const cards = parseGeminiJson<Array<{ front: string; back?: string; extra?: string; tags?: string[] }>>(aiRes.text);
-      const deckName = body.target_deck?.trim() || 'Schulich::Weak Spots';
+      const deckName = body.target_deck?.trim() || 'PoM1::Weak Spots';
 
       const { data: proposal, error: pErr } = await sb
         .from('anki_staged_proposals')
@@ -373,21 +408,41 @@ ${summaryText}`,
       let sessionTitle = body.topic || 'Schulich Session';
       let sessionCode = 'S00';
       let weekLabel = body.week_label || 'Week 1';
-      let courseName = body.course_name || 'Foundations of Medicine';
+      let courseName = body.course_name || ACTIVE_COURSE_NAME;
+      let resolvedBlockId = body.block_id || null;
 
       if (body.session_id) {
         const [sessRes, nbRes, matRes] = await Promise.all([
           sb.from('school_sessions').select('*').eq('id', body.session_id).maybeSingle(),
-          sb.from('school_notebooks').select('ai_generated_json').eq('session_id', body.session_id).maybeSingle(),
+          sb.from('school_notebooks').select('ai_generated_json, user_notes_markdown').eq('session_id', body.session_id).maybeSingle(),
           sb.from('school_materials').select('extracted_text, file_name').eq('session_id', body.session_id),
         ]);
         if (sessRes.data) {
+          const placement = classifySchulichSession(sessRes.data.session_date, sessRes.data.title);
+          if (!body.allowArchive && placement.semesterKey === 'fall-2026') {
+            return NextResponse.json(
+              {
+                success: false,
+                error:
+                  'This session belongs to Fall 2026 Archive. Practice question generation is scoped strictly to your current semester (Winter 2027 — Principles of Medicine).',
+              },
+              { status: 400 }
+            );
+          }
           sessionTitle = sessRes.data.title;
           sessionCode = sessRes.data.session_code || 'S01';
           if (sessRes.data.week_number) weekLabel = `Week ${sessRes.data.week_number}`;
+          if (!resolvedBlockId && sessRes.data.block_id) resolvedBlockId = sessRes.data.block_id;
+          if (!body.course_name || body.course_name === 'Foundations of Medicine') {
+            courseName = ACTIVE_COURSE_NAME;
+          }
         }
         if (!contextText) {
-          const nbStr = nbRes.data?.ai_generated_json ? JSON.stringify(nbRes.data.ai_generated_json) : '';
+          const nbStr = nbRes.data?.user_notes_markdown
+            ? String(nbRes.data.user_notes_markdown)
+            : nbRes.data?.ai_generated_json
+            ? JSON.stringify(nbRes.data.ai_generated_json)
+            : '';
           const matStr = (matRes.data || []).map((m) => `${m.file_name}:\n${m.extracted_text || ''}`).join('\n\n');
           contextText = `${nbStr}\n\n${matStr}`.trim();
         }
@@ -493,7 +548,7 @@ ${contextText.slice(0, 38000)}`;
             .toUpperCase();
           return {
             id: `${prefix}-${q.num || idx + 1}-${stableHash}`,
-            block_id: body.block_id || null,
+            block_id: resolvedBlockId,
             session_id: body.session_id || null,
             course_name: courseName,
             week_label: weekLabel,

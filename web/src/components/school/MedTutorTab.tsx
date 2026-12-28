@@ -79,7 +79,7 @@ export default function MedTutorTab() {
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    fetch('/api/school/sessions?limit=120')
+    fetch('/api/school/sessions?semester=winter-2027')
       .then((r) => r.json())
       .then((d) => {
         if (d.success && Array.isArray(d.sessions)) setSessions(d.sessions);

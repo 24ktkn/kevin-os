@@ -32,6 +32,11 @@ import {
 } from '@/lib/kevin-os-tools';
 import { loadStudyTimerData } from '@/lib/study-timer-store';
 import { addDaysToDateStr, getTodayDateStr, titlesMatch } from '@/lib/date-utils';
+import {
+  ACTIVE_SEMESTER_KEY,
+  classifySchulichSession,
+  isBlockInSemester,
+} from '@/lib/schulich-curriculum';
 import { CalendarName } from '@/types/task';
 import { KnowledgeSearchHit } from '@/types/school';
 
@@ -386,8 +391,13 @@ async function retrieveStrictSchoolSources(
   const combinedQuery = historyText ? `${effectiveQuery} ${historyText.slice(-300)}` : effectiveQuery;
   const terms = extractSearchTerms(effectiveQuery);
   const broadTerms = terms.length > 0 ? terms : extractSearchTerms(combinedQuery);
+  // Scope strictly to the active semester (Winter 2027) unless Kevin explicitly asks about Fall 2026 / Foundations / FoM
+  const explicitlyAsksFallArchive =
+    /\bfall\s*2026\b|\bfoundations\s+of\s+medicine\b|\bfom\b|\bblock\s*[1-4]\b|\bheme\b|\bhematolog|\bi&i\b|\blast\s+semester\b|\bprevious\s+semester\b/i.test(
+      combinedQuery
+    );
 
-  const [chunkHits, notebooksRes, materialsRes, weakSpotsRes] = await Promise.all([
+  const [chunkHitsRaw, notebooksResRaw, materialsResRaw, weakSpotsRes, blocksRows, sessionsRows] = await Promise.all([
     (async (): Promise<KnowledgeSearchHit[]> => {
       try {
         const emb = await embedMultimodalContent({
@@ -399,7 +409,7 @@ async function retrieveStrictSchoolSources(
           const rpc = await sb.rpc('search_school_knowledge', {
             query_text: effectiveQuery.slice(0, 300),
             query_embedding: emb,
-            match_count: 14,
+            match_count: explicitlyAsksFallArchive ? 14 : 36,
             only_completed: false,
             source_filter: null,
           });
@@ -418,7 +428,7 @@ async function retrieveStrictSchoolSources(
               'id, block_id, session_id, source_type, source_id, title, subtitle, content, slide_number, image_url, panopto_url, mcc_tags, is_completed_source'
             )
             .or(orClauses)
-            .limit(12);
+            .limit(explicitlyAsksFallArchive ? 12 : 30);
           return (fb || []).map((r: Record<string, unknown>) => ({
             ...(r as unknown as Omit<KnowledgeSearchHit, 'keyword_score' | 'semantic_score' | 'combined_score'>),
             keyword_score: 0.6,
@@ -434,20 +444,64 @@ async function retrieveStrictSchoolSources(
 
     sb
       .from('school_notebooks')
-      .select('id, session_id, title, user_notes_markdown, md_mirror_path, ai_generated_json, is_completed')
+      .select('id, session_id, block_id, title, user_notes_markdown, md_mirror_path, ai_generated_json, is_completed')
       .limit(1000)
       .then((r: { data: unknown[] | null }) => r.data || [])
       .catch(() => []),
 
     sb
       .from('school_materials')
-      .select('id, session_id, file_name, file_type, category, page_count, extracted_text, gdrive_file_id')
+      .select('id, session_id, block_id, file_name, file_type, category, page_count, extracted_text, gdrive_file_id')
       .limit(1200)
       .then((r: { data: unknown[] | null }) => r.data || [])
       .catch(() => []),
 
     getWeakSpotsAndErrata().catch(() => null),
+
+    explicitlyAsksFallArchive
+      ? Promise.resolve([])
+      : sb
+          .from('school_blocks')
+          .select('id, academic_year, short_code, name')
+          .then((r: { data: unknown[] | null }) => r.data || [])
+          .catch(() => []),
+
+    explicitlyAsksFallArchive
+      ? Promise.resolve([])
+      : sb
+          .from('school_sessions')
+          .select('id, session_date, title')
+          .limit(1500)
+          .then((r: { data: unknown[] | null }) => r.data || [])
+          .catch(() => []),
   ]);
+
+  let chunkHits = chunkHitsRaw;
+  let notebooksRes = notebooksResRaw;
+  let materialsRes = materialsResRaw;
+
+  if (!explicitlyAsksFallArchive) {
+    const activeBlockIds = new Set(
+      (blocksRows as Array<{ id: string; academic_year?: string; short_code?: string; name?: string }>)
+        .filter((b) => isBlockInSemester(b, ACTIVE_SEMESTER_KEY === 'fall-2026' ? 'fall-2026' : 'winter-2027'))
+        .map((b) => b.id)
+    );
+    const activeSessionIds = new Set(
+      (sessionsRows as Array<{ id: string; session_date?: string; title?: string }>)
+        .filter((s) => classifySchulichSession(s.session_date, s.title).semesterKey === ACTIVE_SEMESTER_KEY)
+        .map((s) => s.id)
+    );
+    const isActiveItem = (sessionId?: string | null, blockId?: string | null) =>
+      Boolean((sessionId && activeSessionIds.has(sessionId)) || (blockId && activeBlockIds.has(blockId)));
+
+    chunkHits = chunkHitsRaw.filter((h) => isActiveItem(h.session_id, h.block_id));
+    notebooksRes = (notebooksResRaw as Array<{ session_id?: string | null; block_id?: string | null }>).filter((n) =>
+      isActiveItem(n.session_id, n.block_id)
+    );
+    materialsRes = (materialsResRaw as Array<{ session_id?: string | null; block_id?: string | null }>).filter((m) =>
+      isActiveItem(m.session_id, m.block_id)
+    );
+  }
 
   const excerpts: Array<{
     tag: string;

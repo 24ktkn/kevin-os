@@ -250,7 +250,7 @@ export default function StudyStudioTab({
   const [loading, setLoading] = useState(true);
   const [fullScreenStudio, setFullScreenStudio] = useState(false);
   const [catalog, setCatalog] = useState<StudioSessionCatalogItem[]>([]);
-  const [semesterFilter, setSemesterFilter] = useState<'all' | 'winter-2027' | 'fall-2026'>('all');
+  const [semesterFilter, setSemesterFilter] = useState<'all' | 'winter-2027' | 'fall-2026'>('winter-2027');
   const [sourceSearch, setSourceSearch] = useState('');
   const [sourceTypeFilter, setSourceTypeFilter] = useState<'all' | 'slides' | 'notes' | 'transcript' | 'reading'>('all');
   const [collapsedBlocks, setCollapsedBlocks] = useState<Record<string, boolean>>({});
@@ -300,20 +300,21 @@ export default function StudyStudioTab({
       if (data.success && Array.isArray(data.sessions)) {
         const list = data.sessions as StudioSessionCatalogItem[];
         setCatalog(list);
-        // Auto-select the first session's sources if nothing checked yet so Studio is immediately usable!
+        // Auto-select the first current-semester (Winter 2027) session's sources so Studio NEVER starts on Fall 2026!
+        const defaultSess = list.find((s) => s.semesterKey === 'winter-2027') || list[0];
         setCheckedMaterialIds((prev) => {
-          if (prev.size > 0 || list.length === 0) return prev;
+          if (prev.size > 0 || !defaultSess) return prev;
           const next = new Set<string>();
-          for (const m of list[0].materials) {
+          for (const m of defaultSess.materials) {
             if (m.fileType !== 'reading') next.add(m.id);
           }
-          if (next.size === 0 && list[0].materials[0]) next.add(list[0].materials[0].id);
+          if (next.size === 0 && defaultSess.materials[0]) next.add(defaultSess.materials[0].id);
           return next;
         });
         setCheckedNotebookSessionIds((prev) => {
-          if (prev.size > 0 || list.length === 0) return prev;
+          if (prev.size > 0 || !defaultSess) return prev;
           const next = new Set<string>();
-          if (list[0].notebook) next.add(list[0].id);
+          if (defaultSess.notebook) next.add(defaultSess.id);
           return next;
         });
       }
@@ -708,15 +709,27 @@ export default function StudyStudioTab({
             <div className="grid grid-cols-3 gap-1 p-0.5 rounded-xl bg-[#0A0A0F] border border-zinc-800 text-[10px]">
               {(
                 [
-                  ['all', 'All'],
                   ['winter-2027', 'Winter 27'],
+                  ['all', 'All'],
                   ['fall-2026', 'Fall 26'],
                 ] as const
               ).map(([k, lbl]) => (
                 <button
                   key={k}
                   type="button"
-                  onClick={() => setSemesterFilter(k)}
+                  onClick={() => {
+                    setSemesterFilter(k);
+                    if (k === 'winter-2027') {
+                      const winterMatIds = new Set(
+                        catalog.filter((s) => s.semesterKey === 'winter-2027').flatMap((s) => s.materials.map((m) => m.id))
+                      );
+                      const winterSessIds = new Set(
+                        catalog.filter((s) => s.semesterKey === 'winter-2027').map((s) => s.id)
+                      );
+                      setCheckedMaterialIds((prev) => new Set(Array.from(prev).filter((id) => winterMatIds.has(id))));
+                      setCheckedNotebookSessionIds((prev) => new Set(Array.from(prev).filter((id) => winterSessIds.has(id))));
+                    }
+                  }}
                   className={`py-1 rounded-lg font-semibold transition cursor-pointer ${
                     semesterFilter === k ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
                   }`}

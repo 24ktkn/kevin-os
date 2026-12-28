@@ -8,6 +8,7 @@ import {
   rankMatchingCards,
   stripClozeMarkup,
 } from '@/lib/anki-utils';
+import { isArchivedSemesterAnkiDeck } from '@/lib/schulich-curriculum';
 import { AnkiCard, StagedNewCardDraft } from '@/types/anki';
 
 export const dynamic = 'force-dynamic';
@@ -162,7 +163,12 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: errMsg }, { status: 500 });
     }
 
-    const allCards = cardsData;
+    const explicitlyRequestedArchivedDeck = Boolean(
+      body.deckFilter && isArchivedSemesterAnkiDeck(body.deckFilter)
+    );
+    const allCards = explicitlyRequestedArchivedDeck
+      ? cardsData
+      : cardsData.filter((c) => !isArchivedSemesterAnkiDeck(c.deck_name));
     const expandedConcepts =
       body.useAiExpansion !== false ? await expandMedicalConceptsWithAI(combinedText) : [];
 
@@ -192,7 +198,7 @@ export async function POST(req: NextRequest) {
       });
 
       const existingSnippets = activeMatchRes.matches.map((m) => m.frontSnippet);
-      const targetDeck = (body.targetDeck || body.deckFilter || 'Schulich').trim();
+      const targetDeck = (body.targetDeck || body.deckFilter || 'PoM1').trim();
       const modelName: 'Cloze' | 'Basic' = body.modelName === 'Basic' ? 'Basic' : 'Cloze';
       const baseSlug = (body.sourceTitle || 'notebooklm')
         .toLowerCase()

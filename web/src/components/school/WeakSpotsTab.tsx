@@ -41,7 +41,7 @@ export default function WeakSpotsTab({ onRetryMisses, onOpenAnkiInbox }: WeakSpo
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/school/questions');
+      const res = await fetch('/api/school/questions?semester=winter-2027');
       const data = await res.json();
       if (data.success) {
         setQuestions(data.questions || []);

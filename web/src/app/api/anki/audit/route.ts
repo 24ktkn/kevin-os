@@ -7,6 +7,7 @@ import {
   stripClozeMarkup,
 } from '@/lib/anki-utils';
 import { parseGeminiJson, runGeminiInteraction } from '@/lib/gemini-client';
+import { isArchivedSemesterAnkiDeck } from '@/lib/schulich-curriculum';
 import {
   AnkiCard,
   StagedCardEditDiff,
@@ -85,7 +86,8 @@ export async function POST(req: NextRequest) {
     }
 
     // 1. Load existing cards from the target Schulich deck (both active AND suspended!)
-    const { data: deckCards, error: cErr } = await fetchAllAnkiCards<AnkiCard>(
+    // Exclude archived prior-semester decks (FoM / FoM_CLim / FoM Johnny / Archive::*) unless explicitly requested in deckPrefix!
+    const { data: rawDeckCards, error: cErr } = await fetchAllAnkiCards<AnkiCard>(
       'card_id, note_id, deck_name, model_name, front_html, front_text, back_text, extra_text, tags, suspended',
       deckPrefix ? { deckPrefix } : {}
     );
@@ -95,6 +97,10 @@ export async function POST(req: NextRequest) {
       }
       return NextResponse.json({ success: false, error: 'Failed to load Anki cards.' }, { status: 500 });
     }
+    const explicitlyRequestedArchivedDeck = Boolean(deckPrefix && isArchivedSemesterAnkiDeck(deckPrefix));
+    const deckCards = explicitlyRequestedArchivedDeck
+      ? rawDeckCards
+      : rawDeckCards.filter((c) => !isArchivedSemesterAnkiDeck(c.deck_name));
 
     // 2. Load this year's slides, slide thumbnails, Panopto signals, edited Google Doc notes & RED highlights
     let sessionTitle = body.session_title || deckPrefix || 'Schulich Lecture';

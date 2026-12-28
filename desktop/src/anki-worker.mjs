@@ -39,6 +39,7 @@ export class AnkiDesktopWorker {
     this.lastHeartbeatWriteMs = 0;
     this.lastStatsFingerprint = '';
     this.lastKnownCardCount = null;
+    this.lastKnownSuspendedCount = null;
     this.yieldedToOtherProcess = false;
     this.directSb = createDirectSupabaseClient({
       supabaseUrl: SUPABASE_URL,
@@ -467,10 +468,21 @@ export class AnkiDesktopWorker {
       }
 
       let cardCountChanged = false;
-      const liveIds = await this.ankiInvoke('findCards', { query: 'deck:*' }, 10_000).catch(() => null);
+      const [liveIds, suspendedIds] = await Promise.all([
+        this.ankiInvoke('findCards', { query: 'deck:*' }, 10_000).catch(() => null),
+        this.ankiInvoke('findCards', { query: 'is:suspended' }, 10_000).catch(() => null),
+      ]);
       if (Array.isArray(liveIds)) {
         if (this.lastKnownCardCount !== null && liveIds.length !== this.lastKnownCardCount) {
           cardCountChanged = true;
+        }
+      }
+      if (Array.isArray(suspendedIds)) {
+        if (this.lastKnownSuspendedCount !== null && suspendedIds.length !== this.lastKnownSuspendedCount) {
+          cardCountChanged = true;
+          this.log(
+            `Detected Anki suspension change (${this.lastKnownSuspendedCount} -> ${suspendedIds.length} suspended) — syncing immediately!`
+          );
         }
       }
 
@@ -505,6 +517,7 @@ export class AnkiDesktopWorker {
           );
           saveCardHashCache(nextHashes);
           this.lastKnownCardCount = snapshot.cards.length;
+          this.lastKnownSuspendedCount = snapshot.cards.filter((c) => c.suspended).length;
           this.lastFullCardSyncMs = Date.now();
           await this.directSb.updateSyncState({
             bridgeVersion: BRIDGE_VERSION,
@@ -566,6 +579,7 @@ export class AnkiDesktopWorker {
           }
           saveCardHashCache(nextHashes);
           this.lastKnownCardCount = snapshot.cards.length;
+          this.lastKnownSuspendedCount = snapshot.cards.filter((c) => c.suspended).length;
           this.lastFullCardSyncMs = Date.now();
         }
         pending = Array.isArray(syncRes.pendingActions) ? syncRes.pendingActions : [];
