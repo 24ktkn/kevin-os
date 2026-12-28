@@ -295,6 +295,7 @@ export async function POST(req: NextRequest) {
           if (connected && drive) {
             let termFolder = 'Principles of Medicine';
             let effectiveCat = category;
+            let sessTitleForFolder = '';
             if (sessionId) {
               const { data: sessRow } = await sb
                 .from('school_sessions')
@@ -305,12 +306,13 @@ export async function POST(req: NextRequest) {
                 const p = classifySchulichSession(sessRow.session_date, sessRow.title);
                 termFolder =
                   p.semesterKey === 'fall-2026' ? 'Foundations of Medicine' : 'Principles of Medicine';
+                sessTitleForFolder = sessRow.title || '';
                 if (!effectiveCat || effectiveCat === 'lecture') {
                   effectiveCat = sessRow.category || effectiveCat;
                 }
               }
             }
-            const courseFolder = resolveCourseFolderName(effectiveCat, mirrorType, fileName);
+            const courseFolder = resolveCourseFolderName(effectiveCat, mirrorType, fileName, sessTitleForFolder);
             const mimeByExt: Record<string, string> = {
               '.pdf': 'application/pdf',
               '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
@@ -368,6 +370,7 @@ export async function POST(req: NextRequest) {
       if (connected && drive) {
         let termFolder = 'Principles of Medicine';
         let effectiveCat = category;
+        let sessTitleForFolder = '';
         if (sessionId) {
           const { data: sessRow } = await sb
             .from('school_sessions')
@@ -378,12 +381,13 @@ export async function POST(req: NextRequest) {
             const p = classifySchulichSession(sessRow.session_date, sessRow.title);
             termFolder =
               p.semesterKey === 'fall-2026' ? 'Foundations of Medicine' : 'Principles of Medicine';
+            sessTitleForFolder = sessRow.title || '';
             if (!effectiveCat || effectiveCat === 'lecture') {
               effectiveCat = sessRow.category || effectiveCat;
             }
           }
         }
-        const courseFolder = resolveCourseFolderName(effectiveCat, fileType, fileName);
+        const courseFolder = resolveCourseFolderName(effectiveCat, fileType, fileName, sessTitleForFolder);
         const folderSegments = ['First Year', termFolder, courseFolder];
         const mimeByExt: Record<string, string> = {
           '.pdf': 'application/pdf',

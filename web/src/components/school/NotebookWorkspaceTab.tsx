@@ -44,6 +44,10 @@ import {
   SESSION_CATEGORY_OPTIONS,
   getBlockReviewTabTitle,
   getSessionCategoryMeta,
+  isAnatomySession,
+  isOnlineModuleSession,
+  isTimedAnatomyModule,
+  sessionMatchesCategoryFilter,
 } from '@/lib/schulich-curriculum';
 import type {
   CurriculumSessionCategory,
@@ -818,6 +822,13 @@ export default function NotebookWorkspaceTab({
     const map: Record<string, number> = {};
     for (const s of semesterSessions) {
       map[s.category] = (map[s.category] || 0) + 1;
+      // Timed Anatomy online modules belong to BOTH `module` and `anatomy` counts!
+      if (s.category !== 'module' && isOnlineModuleSession(s)) {
+        map.module = (map.module || 0) + 1;
+      }
+      if (s.category !== 'anatomy' && isAnatomySession(s)) {
+        map.anatomy = (map.anatomy || 0) + 1;
+      }
     }
     return map;
   }, [semesterSessions]);
@@ -840,7 +851,7 @@ export default function NotebookWorkspaceTab({
 
   const filteredSemesterSessions = useMemo(() => {
     return semesterSessions.filter((s) => {
-      if (categoryFilter !== 'all' && s.category !== categoryFilter) return false;
+      if (categoryFilter !== 'all' && !sessionMatchesCategoryFilter(s, categoryFilter)) return false;
       const isDone = Boolean(s.status_flags?.completed);
       if (statusFilter === 'complete' && !isDone) return false;
       if (statusFilter === 'incomplete' && isDone) return false;
@@ -878,7 +889,7 @@ export default function NotebookWorkspaceTab({
           return (uid.includes('dedicated:') && uid.includes('clinical_skills')) || s.category === 'clinical_skills';
         }
         if (def.key === 'anatomy') {
-          return (uid.includes('dedicated:') && uid.includes('anatomy')) || s.category === 'anatomy';
+          return isAnatomySession(s);
         }
         return (uid.includes('dedicated:') && uid.includes('isgl')) || s.category === 'isgl';
       });
@@ -1336,7 +1347,7 @@ export default function NotebookWorkspaceTab({
         body: JSON.stringify({
           action: 'write_session_notes',
           sessionId: selectedSession.id,
-          runAnkiAudit: selectedSession.category === 'module',
+          runAnkiAudit: isOnlineModuleSession(selectedSession),
           excludeMaterialIds: excludedPrewriteIds,
           customInstructions: customInstructions?.trim() || undefined,
         }),
@@ -3582,6 +3593,18 @@ export default function NotebookWorkspaceTab({
                           <span className={`text-[9px] font-bold px-1 py-0.2 rounded border shrink-0 leading-tight ${catMeta.badgeClass}`}>
                             {catMeta.icon} {catMeta.shortLabel}
                           </span>
+                          {isTimedAnatomyModule(sess) && (
+                            <span
+                              className={`text-[9px] font-bold px-1 py-0.2 rounded border shrink-0 leading-tight ${
+                                sess.category === 'module'
+                                  ? getSessionCategoryMeta('anatomy').badgeClass
+                                  : getSessionCategoryMeta('module').badgeClass
+                              }`}
+                              title="Timed Anatomy Online Module"
+                            >
+                              {sess.category === 'module' ? '🦴 ANAT' : '💻 MOD'}
+                            </span>
+                          )}
                           <span className="truncate flex-1" title={sess.title}>
                             {sess.title}
                           </span>
@@ -3922,6 +3945,18 @@ export default function NotebookWorkspaceTab({
                                             >
                                               {catMeta.icon} {catMeta.shortLabel}
                                             </span>
+                                            {isTimedAnatomyModule(sess) && (
+                                              <span
+                                                className={`text-[9px] font-bold px-1 py-0.2 rounded border shrink-0 leading-tight ${
+                                                  sess.category === 'module'
+                                                    ? getSessionCategoryMeta('anatomy').badgeClass
+                                                    : getSessionCategoryMeta('module').badgeClass
+                                                }`}
+                                                title="Timed Anatomy Online Module"
+                                              >
+                                                {sess.category === 'module' ? '🦴 ANAT' : '💻 MOD'}
+                                              </span>
+                                            )}
                                             <span className="truncate flex-1" title={sess.title}>
                                               {sess.title}
                                             </span>

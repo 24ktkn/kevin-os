@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { addDaysToDateStr, getTodayDateStr } from '@/lib/date-utils';
+import { isOnlineModuleSession } from '@/lib/schulich-curriculum';
 import { SchoolSession } from '@/types/school';
 
 interface WeeklyPrepWizardModalProps {
@@ -147,7 +148,7 @@ export default function WeeklyPrepWizardModal({
         for (const s of targets) {
           // Prefer Master Semester Google Doc when connected & initialized; fallback to internal notebook
           // 2-Pass Smart Diff rule: Online Modules audit Anki on Pass 1; live lectures/DSSG/ISGL wait for Pass 2 red highlights!
-          const runPass1Anki = doAnkiAudit && s.category === 'module';
+          const runPass1Anki = doAnkiAudit && isOnlineModuleSession(s);
           const gRes = await fetch('/api/school/gdoc', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },

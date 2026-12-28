@@ -93,13 +93,19 @@ function resolveStudyDestination({
   semesterTerm = 'winter-2027',
   folderCategory = 'lecture',
   fileName = 'document.pdf',
+  sessionTitle = '',
   lessonLabel = '',
   explicitFileType = '',
   autoClassifySubfolder = false,
 }) {
-  const classified = classifyModuleAttachment(fileName, lessonLabel, folderCategory || 'lecture');
+  const isAnatomyTitle = /\banatomy\b|cadaver|dissection|bell\s*ringer/i.test(`${sessionTitle} ${fileName}`);
+  const effectiveCategory =
+    folderCategory === 'anatomy' || (isAnatomyTitle && (!folderCategory || folderCategory === 'module' || folderCategory === 'lecture'))
+      ? 'anatomy'
+      : folderCategory || 'lecture';
+  const classified = classifyModuleAttachment(fileName, lessonLabel, effectiveCategory);
   const fileType = explicitFileType || classified.fileType;
-  const category = classified.category || folderCategory || 'lecture';
+  const category = classified.category || effectiveCategory;
 
   const termRoot = getSemesterTermRoot(semesterTerm);
   const termLabel = semesterTerm === 'fall-2026' ? 'Fall 2026' : 'Winter 2027';
@@ -117,11 +123,11 @@ function resolveStudyDestination({
   // When auto-classifying inside Schulich Elentra grabber, keep Readings in Readings, Anatomy in Anatomy, etc.
   if (autoClassifySubfolder) {
     let sub = classified.subfolder || 'Lecture Slides';
-    if (sub === 'Lecture Slides' && folderCategory === 'anatomy') sub = 'Anatomy';
-    else if (sub === 'Lecture Slides' && folderCategory === 'clinical_skills') sub = 'Clinical Skills';
-    else if (sub === 'Lecture Slides' && folderCategory === 'dssg') sub = 'DSSG';
-    else if (sub === 'Lecture Slides' && folderCategory === 'isgl') sub = 'ISGL';
-    else if (sub === 'Lecture Slides' && folderCategory === 'practice') sub = 'Practice';
+    if (sub === 'Lecture Slides' && effectiveCategory === 'anatomy') sub = 'Anatomy';
+    else if (sub === 'Lecture Slides' && effectiveCategory === 'clinical_skills') sub = 'Clinical Skills';
+    else if (sub === 'Lecture Slides' && effectiveCategory === 'dssg') sub = 'DSSG';
+    else if (sub === 'Lecture Slides' && effectiveCategory === 'isgl') sub = 'ISGL';
+    else if (sub === 'Lecture Slides' && effectiveCategory === 'practice') sub = 'Practice';
     const destDir = path.join(termRoot, sub);
     return { destDir, folderLabel: `${termLabel} · ${sub}`, fileType, category };
   }
@@ -410,6 +416,7 @@ export class LocalCoPilotBridge {
             semesterTerm: body.semesterTerm || 'winter-2027',
             folderCategory: body.folderCategory || 'lecture',
             fileName: safeName,
+            sessionTitle: body.sessionTitle || '',
             lessonLabel: body.lessonLabel || '',
             explicitFileType: body.fileType || '',
             autoClassifySubfolder: body.autoClassifySubfolder !== false,

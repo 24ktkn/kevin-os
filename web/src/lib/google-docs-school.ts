@@ -11,6 +11,7 @@ import {
   getBlockReviewSectionTitles,
   getBlockReviewTabTitle,
   getMondayOfDate,
+  isAnatomySession,
   parseOneNoteCompletionFromHeading,
 } from '@/lib/schulich-curriculum';
 
@@ -159,7 +160,7 @@ export function resolveTargetDocAndTab(
         return { documentId: dId, tabId: dt.tabId, tabTitle: dt.title, tabUrl: buildGoogleDocTabUrl(dId, dt.tabId) };
       }
     }
-    if ((uid.includes('dedicated:') && uid.includes('anatomy')) || cat === 'anatomy') {
+    if ((uid.includes('dedicated:') && uid.includes('anatomy')) || cat === 'anatomy' || isAnatomySession(sessionMeta)) {
       const dt = docCfg.dedicatedTabs.anatomy;
       if (dt?.tabId) {
         const dId = dt.documentId || dedicatedFallbackDoc;

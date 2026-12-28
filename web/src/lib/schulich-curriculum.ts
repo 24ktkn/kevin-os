@@ -364,6 +364,93 @@ export function extractElentraModuleMinutes(summary: string): number | null {
 }
 
 /**
+ * Returns true if a session is an Anatomy topic (either primary category `anatomy`,
+ * tagged `#Anatomy`, dedicated Anatomy hub, or Anatomy/cadaver/dissection title).
+ */
+export function isAnatomySession(session?: {
+  title?: string | null;
+  category?: string | null;
+  tags?: string[] | null;
+  elentra_uid?: string | null;
+} | null): boolean {
+  if (!session) return false;
+  const cat = String(session.category || '').toLowerCase();
+  const uid = String(session.elentra_uid || '').toLowerCase();
+  if (cat === 'anatomy') return true;
+  if (uid.includes('dedicated:') && uid.includes('anatomy')) return true;
+  if (
+    Array.isArray(session.tags) &&
+    session.tags.some((t) => /^anatomy$/i.test(String(t || '').trim()))
+  ) {
+    return true;
+  }
+  return /\banatomy\b|cadaver|dissection|bell\s*ringer/i.test(String(session.title || ''));
+}
+
+/**
+ * Returns true if a session is an Online Module — either primary category `module`,
+ * tagged `#Online Module` / `#Module`, OR carrying a bracketed Elentra minute duration
+ * like `(118 minutes)` / `(83 min)` (including timed Anatomy online modules!).
+ */
+export function isOnlineModuleSession(session?: {
+  title?: string | null;
+  category?: string | null;
+  tags?: string[] | null;
+} | null): boolean {
+  if (!session) return false;
+  const cat = String(session.category || '').toLowerCase();
+  if (cat === 'module') return true;
+  if (
+    Array.isArray(session.tags) &&
+    session.tags.some((t) => /^(?:online\s*module|module)$/i.test(String(t || '').trim()))
+  ) {
+    return true;
+  }
+  // Any Anatomy / Lecture / Class session with timed minutes in brackets is an Online Module
+  if (
+    (cat === '' || cat === 'anatomy' || cat === 'lecture' || cat === 'class') &&
+    extractElentraModuleMinutes(session.title || '') !== null
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * True specifically when a session is BOTH an Online Module (bracketed minutes) AND Anatomy
+ * — distinct from scheduled in-class Anatomy sessions like "Clinical Anatomy of the Heart".
+ */
+export function isTimedAnatomyModule(session?: {
+  title?: string | null;
+  category?: string | null;
+  tags?: string[] | null;
+  elentra_uid?: string | null;
+} | null): boolean {
+  if (!session) return false;
+  return isAnatomySession(session) && isOnlineModuleSession(session);
+}
+
+/**
+ * Matches a session against a category filter chip/dropdown so timed Anatomy modules
+ * appear under BOTH `module` AND `anatomy` filters!
+ */
+export function sessionMatchesCategoryFilter(
+  session: {
+    title?: string | null;
+    category?: string | null;
+    tags?: string[] | null;
+    elentra_uid?: string | null;
+  },
+  filter: string
+): boolean {
+  if (!filter || filter === 'all') return true;
+  if (session.category === filter) return true;
+  if (filter === 'module' && isOnlineModuleSession(session)) return true;
+  if (filter === 'anatomy' && isAnatomySession(session)) return true;
+  return false;
+}
+
+/**
  * Kevin's exact 7 flat course folder headings inside OneDrive & Google Drive:
  * Anatomy | Clinical Skills | DSSG | ISGL | Lecture Slides | Practice | Readings
  */
@@ -382,11 +469,12 @@ export type KevinCourseFolder = (typeof KEVIN_COURSE_FOLDERS)[number];
 export function resolveCourseFolderName(
   category?: string | null,
   fileType?: string | null,
-  fileName = ''
+  fileName = '',
+  sessionTitle = ''
 ): KevinCourseFolder {
   const cat = String(category || '').toLowerCase();
   const ft = String(fileType || '').toLowerCase();
-  const fn = String(fileName || '').toLowerCase();
+  const fn = `${String(fileName || '')} ${String(sessionTitle || '')}`.toLowerCase();
 
   if (cat === 'anatomy' || ft === 'anatomy_lab' || /\banatomy\b|cadaver|dissection|bell\s*ringer/.test(fn)) {
     return 'Anatomy';

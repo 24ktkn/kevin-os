@@ -8,6 +8,10 @@ import {
   SCHULICH_2026_2027_BLOCKS,
   classifySchulichSession,
   extractElentraModuleMinutes,
+  isAnatomySession,
+  isOnlineModuleSession,
+  isTimedAnatomyModule,
+  sessionMatchesCategoryFilter,
 } from '@/lib/schulich-curriculum';
 import {
   loadSemesterGdocStore,
@@ -40,13 +44,15 @@ function inferSchulichCategory(summary: string, baseCategory?: string): Curricul
   const s = summary.toLowerCase();
   if (/\bdssg\b|case of the week|\bcotw\b|\bcow\b|small group/i.test(s)) return 'dssg';
   if (/\bisgl\b/i.test(s)) return 'isgl';
+  // Timed sessions with minutes in brackets (e.g. "(118 minutes) Anatomy of the Heart and Mediastinum")
+  // are Online Modules (and timed Anatomy modules also get auto-tagged #Anatomy so they belong to both!)
+  if (baseCategory === 'module' || extractElentraModuleMinutes(summary) !== null) return 'module';
   if (/\banatomy\b|cadaver|dissection|bell\s*ringer/i.test(s)) return 'anatomy';
   if (/clinical skills|\bcs1\b|\bcs2\b|\btosce\b|\bosce\b|interview|pocus/i.test(s)) return 'clinical_skills';
   if (/reading|pre-?read/i.test(s)) return 'reading';
   if (/quiz|practice|jeopardy|review session|consolidation|progress\s*test|summative|integrated\s*assessment|readiness\s*assessment/i.test(s)) {
     return 'practice';
   }
-  if (baseCategory === 'module' || extractElentraModuleMinutes(summary) !== null) return 'module';
   if (baseCategory === 'assignment' || /\bassignment\b|\bdue:/i.test(s) || /\bdue\b/i.test(s)) return 'assignment';
   return 'lecture';
 }
@@ -186,9 +192,15 @@ export async function GET(req: NextRequest) {
         ? s.week_number
         : placement.semesterWeekNumber;
 
-      const customTags = sanitizeCustomTags(
+      let customTags = sanitizeCustomTags(
         (s.status_flags as { custom_tags?: unknown } | null)?.custom_tags
       );
+      if (
+        isTimedAnatomyModule({ title: s.title, category: s.category, tags: customTags, elentra_uid: s.elentra_uid }) &&
+        !customTags.some((t) => t.toLowerCase() === 'anatomy')
+      ) {
+        customTags = sanitizeCustomTags([...customTags, 'Anatomy']);
+      }
 
       let gdocUrl = gdocUrlBySession.get(s.id) || '';
       if (!gdocUrl && (effectiveSemesterKey === 'winter-2027' || effectiveSemesterKey === 'fall-2026')) {
@@ -233,7 +245,7 @@ export async function GET(req: NextRequest) {
       );
     }
     if (categoryFilter && categoryFilter !== 'all') {
-      filtered = filtered.filter((s) => s.category === categoryFilter);
+      filtered = filtered.filter((s) => sessionMatchesCategoryFilter(s, categoryFilter));
     }
     if (weekFilter && Number.isFinite(weekFilter)) {
       filtered = filtered.filter((s) => s.week_number === weekFilter);
@@ -354,14 +366,17 @@ export async function POST(req: NextRequest) {
       let fallCount = 0;
       let winterCount = 0;
 
-      // Fetch existing custom elentra_url / panopto_url values so syncing the iCal feed NEVER clobbers
-      // a manually linked Rise 360 /object/ URL or discovered Panopto Viewer.aspx URL!
-      const existingUrlMap = new Map<string, { elentra_url: string; panopto_url: string }>();
+      // Fetch existing custom elentra_url / panopto_url / status_flags values so syncing the iCal feed NEVER clobbers
+      // a manually linked Rise 360 /object/ URL, discovered Panopto Viewer.aspx URL, or custom tags/completion!
+      const existingUrlMap = new Map<
+        string,
+        { elentra_url: string; panopto_url: string; status_flags: Record<string, unknown> }
+      >();
       let exOffset = 0;
       while (true) {
         const { data: exRows } = await sb
           .from('school_sessions')
-          .select('elentra_uid, elentra_url, panopto_url')
+          .select('elentra_uid, elentra_url, panopto_url, status_flags')
           .not('elentra_uid', 'is', null)
           .range(exOffset, exOffset + 999);
         if (!exRows || exRows.length === 0) break;
@@ -370,6 +385,10 @@ export async function POST(req: NextRequest) {
             existingUrlMap.set(String(r.elentra_uid), {
               elentra_url: String(r.elentra_url || ''),
               panopto_url: String(r.panopto_url || ''),
+              status_flags:
+                r.status_flags && typeof r.status_flags === 'object'
+                  ? (r.status_flags as Record<string, unknown>)
+                  : {},
             });
           }
         }
@@ -401,14 +420,21 @@ export async function POST(req: NextRequest) {
         const hasCustomElentra = Boolean(
           prev?.elentra_url && /\/object\/|resource_files|rise\.articulate/i.test(prev.elentra_url)
         );
+        const cleanTitle = ev.summary.replace(/\\,/g, ',').trim();
+        const inferredCategory = inferSchulichCategory(ev.summary, ev.category);
+        const prevTags = sanitizeCustomTags(prev?.status_flags?.custom_tags);
+        const needsAnatomyTag =
+          modMins !== null &&
+          isAnatomySession({ title: cleanTitle, category: inferredCategory, tags: prevTags }) &&
+          !prevTags.some((t) => t.toLowerCase() === 'anatomy');
 
         return {
           block_id: matchedBlockId,
           elentra_uid: ev.uid,
           session_code: `${placement.blockShortCode.toUpperCase()}-W${String(placement.semesterWeekNumber).padStart(2, '0')}-${String(seqNum).padStart(2, '0')}`,
           week_number: placement.semesterWeekNumber,
-          title: ev.summary.replace(/\\,/g, ',').trim(),
-          category: inferSchulichCategory(ev.summary, ev.category),
+          title: cleanTitle,
+          category: inferredCategory,
           session_date: cleanDate,
           duration_mins: modMins ?? ev.duration ?? 60,
           elentra_url: hasCustomElentra
@@ -416,6 +442,14 @@ export async function POST(req: NextRequest) {
             : directEventUrl || (!isPanopto ? descUrl : '') || prev?.elentra_url || '',
           panopto_url: prev?.panopto_url || (isPanopto ? descUrl : ''),
           ...(objectives.length > 0 ? { objectives } : {}),
+          ...(needsAnatomyTag
+            ? {
+                status_flags: {
+                  ...(prev?.status_flags || {}),
+                  custom_tags: sanitizeCustomTags([...prevTags, 'Anatomy']),
+                },
+              }
+            : {}),
           updated_at: new Date().toISOString(),
         };
       });
@@ -457,7 +491,16 @@ export async function POST(req: NextRequest) {
     const placement = classifySchulichSession(s.session_date, s.title);
     const modMins = extractElentraModuleMinutes(s.title);
 
-    const cleanTags = s.tags !== undefined ? sanitizeCustomTags(s.tags) : undefined;
+    const resolvedCat = s.category || inferSchulichCategory(s.title);
+    const baseTags = s.tags !== undefined ? sanitizeCustomTags(s.tags) : [];
+    const autoAnatomyTag =
+      modMins !== null &&
+      isAnatomySession({ title: s.title, category: resolvedCat, tags: baseTags }) &&
+      !baseTags.some((t) => t.toLowerCase() === 'anatomy');
+    const cleanTags =
+      s.tags !== undefined || autoAnatomyTag
+        ? sanitizeCustomTags([...baseTags, ...(autoAnatomyTag ? ['Anatomy'] : [])])
+        : undefined;
     const mergedStatusFlags =
       s.status_flags || cleanTags !== undefined
         ? {
@@ -473,7 +516,7 @@ export async function POST(req: NextRequest) {
       session_code: s.session_code || `${placement.blockShortCode.toUpperCase()}-W${String(placement.semesterWeekNumber).padStart(2, '0')}`,
       week_number: s.week_number ?? placement.semesterWeekNumber,
       title: s.title.trim(),
-      category: s.category || inferSchulichCategory(s.title),
+      category: resolvedCat,
       lecturer: s.lecturer || '',
       session_date: s.session_date || null,
       duration_mins: s.duration_mins || modMins || 60,
@@ -616,7 +659,7 @@ export async function PATCH(req: NextRequest) {
               uid: data.elentra_uid,
               title: data.title,
               category:
-                data.category === 'module'
+                isOnlineModuleSession(data)
                   ? 'module'
                   : data.category === 'assignment' || data.category === 'dssg' || data.category === 'isgl'
                   ? 'assignment'

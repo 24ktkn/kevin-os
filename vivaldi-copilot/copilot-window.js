@@ -146,9 +146,13 @@ function findBestSessionMatch(url = '', title = '') {
   return bestScore >= 0.45 ? best : null;
 }
 
-function selectFolderForCategory(cat = 'lecture') {
+function selectFolderForCategory(cat = 'lecture', sess = null) {
   if (!availableFolders.length) return;
-  const targetCat = cat === 'module' ? 'lecture' : cat;
+  const isAnatomy =
+    cat === 'anatomy' ||
+    /\banatomy\b|cadaver|dissection|bell\s*ringer/i.test(String(sess?.title || '')) ||
+    (Array.isArray(sess?.tags) && sess.tags.some((t) => /^anatomy$/i.test(String(t || ''))));
+  const targetCat = isAnatomy ? 'anatomy' : cat === 'module' ? 'lecture' : cat;
   const folder = availableFolders.find((f) => f.semester === 'winter-2027' && f.category === targetCat)
     || availableFolders.find((f) => f.semester === 'winter-2027' && f.category === 'lecture');
   if (folder && els.folderSelect.value !== folder.path) {
@@ -191,7 +195,7 @@ function maybeAutoMatchSession() {
         renderSessionOptions('');
       }
       els.sessionSelect.value = matched.id;
-      selectFolderForCategory(matched.category || 'lecture');
+      selectFolderForCategory(matched.category || 'lecture', matched);
       if (prevSession !== els.sessionSelect.value || prevFolder !== els.folderSelect.value) {
         pushAutoFileConfig();
       }
@@ -723,7 +727,7 @@ els.sessionFilterInput.addEventListener('input', (e) => renderSessionOptions(e.t
 els.sessionSelect.addEventListener('change', () => {
   userManuallyPickedSession = Boolean(els.sessionSelect.value);
   const sessMatch = allSessions.find((s) => s.id === els.sessionSelect.value);
-  if (sessMatch?.category) selectFolderForCategory(sessMatch.category);
+  if (sessMatch?.category) selectFolderForCategory(sessMatch.category, sessMatch);
   updateGrabCardVisibility();
   pushAutoFileConfig();
 });

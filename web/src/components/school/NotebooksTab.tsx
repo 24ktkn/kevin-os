@@ -41,6 +41,9 @@ import {
   SESSION_CATEGORY_OPTIONS,
   formatSessionDocHeadingTitle,
   getSessionCategoryMeta,
+  isOnlineModuleSession,
+  isTimedAnatomyModule,
+  sessionMatchesCategoryFilter,
 } from '@/lib/schulich-curriculum';
 import type { SemesterMasterDocConfig } from '@/lib/google-docs-school';
 import ReassignMaterialModal from './ReassignMaterialModal';
@@ -271,7 +274,7 @@ export default function NotebooksTab({
     setEditPanoptoUrl(sess.panopto_url || '');
     // 2-Pass Smart Default: Online Modules (all black text = high-yield) audit on pre-write;
     // Live Lectures, DSSGs & ISGLs wait for Pass 2 after Kevin annotates & marks RED in Google Docs!
-    setCoupleAnkiOnWrite(sess.category === 'module');
+    setCoupleAnkiOnWrite(isOnlineModuleSession(sess));
     try {
       const res = await fetch(`/api/school/notebooks?sessionId=${encodeURIComponent(sess.id)}`);
       const data = await res.json();
@@ -882,7 +885,7 @@ export default function NotebooksTab({
     const q = searchQuery.trim().toLowerCase();
     return semesterSessions.filter((s) => {
       if (blockFilter !== 'all' && (s.block_short_code || 'Other') !== blockFilter) return false;
-      if (categoryFilter !== 'all' && s.category !== categoryFilter) return false;
+      if (categoryFilter !== 'all' && !sessionMatchesCategoryFilter(s, categoryFilter)) return false;
       const isDone = Boolean(s.status_flags?.completed);
       if (statusFilter === 'complete' && !isDone) return false;
       if (statusFilter === 'incomplete' && isDone) return false;
@@ -1757,10 +1760,21 @@ export default function NotebooksTab({
                               <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
                                 <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${catMeta.badgeClass}`}>
                                   {catMeta.icon} {catMeta.label}
-                                  {sess.category === 'module' && sess.duration_mins > 0
+                                  {isOnlineModuleSession(sess) && sess.duration_mins > 0
                                     ? ` · ${sess.duration_mins}m`
                                     : ''}
                                 </span>
+                                {isTimedAnatomyModule(sess) && (
+                                  <span
+                                    className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                                      sess.category === 'module'
+                                        ? getSessionCategoryMeta('anatomy').badgeClass
+                                        : getSessionCategoryMeta('module').badgeClass
+                                    }`}
+                                  >
+                                    {sess.category === 'module' ? '🦴 Anatomy' : '💻 Module'}
+                                  </span>
+                                )}
                                 <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-900 text-zinc-400 border border-zinc-800 font-mono">
                                   Wk {sess.week_number || grp.weekNumber}
                                 </span>
@@ -2446,7 +2460,7 @@ export default function NotebooksTab({
                       className="rounded border-zinc-700 bg-zinc-900 accent-cyan-400"
                     />
                     <span>
-                      {selectedSession.category === 'module'
+                      {isOnlineModuleSession(selectedSession)
                         ? 'Pass 1: Audit in-house Anki deck now (Online Module — all black text is high-yield)'
                         : 'Pass 1: Audit Anki on pre-write (unchecked by default — wait for Pass 2 after marking RED in class)'}
                     </span>
