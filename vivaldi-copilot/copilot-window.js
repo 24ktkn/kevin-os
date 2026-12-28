@@ -148,11 +148,15 @@ function findBestSessionMatch(url = '', title = '') {
 
 function selectFolderForCategory(cat = 'lecture', sess = null) {
   if (!availableFolders.length) return;
+  const titleStr = String(sess?.title || '');
+  const hasTimedMins = /\(\s*\d{1,3}\s*(?:minutes?|mins?)\s*\)/i.test(titleStr);
   const isAnatomy =
     cat === 'anatomy' ||
-    /\banatomy\b|cadaver|dissection|bell\s*ringer/i.test(String(sess?.title || '')) ||
+    /\banatomy\b|cadaver|dissection|bell\s*ringer/i.test(titleStr) ||
     (Array.isArray(sess?.tags) && sess.tags.some((t) => /^anatomy$/i.test(String(t || ''))));
-  const targetCat = isAnatomy ? 'anatomy' : cat === 'module' ? 'lecture' : cat;
+  // Timed Anatomy Online Modules default to Lecture Slides (and auto-route Mini-Text PDF Notes to Anatomy!)
+  // Scheduled in-class Anatomy labs/sessions (no bracketed minutes) default to Anatomy.
+  const targetCat = isAnatomy && !hasTimedMins ? 'anatomy' : cat === 'module' ? 'lecture' : cat;
   const folder = availableFolders.find((f) => f.semester === 'winter-2027' && f.category === targetCat)
     || availableFolders.find((f) => f.semester === 'winter-2027' && f.category === 'lecture');
   if (folder && els.folderSelect.value !== folder.path) {

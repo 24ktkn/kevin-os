@@ -474,7 +474,32 @@ export function resolveCourseFolderName(
 ): KevinCourseFolder {
   const cat = String(category || '').toLowerCase();
   const ft = String(fileType || '').toLowerCase();
-  const fn = `${String(fileName || '')} ${String(sessionTitle || '')}`.toLowerCase();
+  const fnOnly = String(fileName || '').toLowerCase();
+  const titleLow = String(sessionTitle || '').toLowerCase();
+  const fn = `${fnOnly} ${titleLow}`;
+
+  // Mini-Text PDF Notes (from Anatomy online modules) ALWAYS go to Anatomy
+  const isMiniTextNotes =
+    /\bmini[\s_-]*(?:text|pdf)\b|\bmini[\s_-]*text[\s_-]*pdf\b|\bmini[\s_-]*pdf[\s_-]*(?:text|notes?)\b|\btext[\s_-]*notes?\b/i.test(
+      fnOnly
+    );
+  if (isMiniTextNotes) {
+    return 'Anatomy';
+  }
+
+  // Timed Anatomy Online Modules (e.g. "(118 minutes) Anatomy of the Heart and Mediastinum"):
+  //   - Mini-Text PDF Notes -> Anatomy (handled above)
+  //   - Readings / Case Reports -> Readings
+  //   - Lecture / Slides PDF/PPTX -> Lecture Slides!
+  const isTimedAnatomyMod =
+    extractElentraModuleMinutes(sessionTitle) !== null &&
+    /\banatomy\b|cadaver|dissection|bell\s*ringer/i.test(titleLow);
+  if (isTimedAnatomyMod) {
+    if (cat === 'reading' || ft === 'reading' || /\breadings?\b|\bcase\s*reports?\b|\barticles?\b/.test(fnOnly)) {
+      return 'Readings';
+    }
+    return 'Lecture Slides';
+  }
 
   if (cat === 'anatomy' || ft === 'anatomy_lab' || /\banatomy\b|cadaver|dissection|bell\s*ringer/.test(fn)) {
     return 'Anatomy';

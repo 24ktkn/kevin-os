@@ -772,7 +772,7 @@ chrome.downloads.onChanged.addListener(async (delta) => {
       state.filedDownloads.unshift({
         fileName: data.fileName || baseName,
         destPath: data.destPath || item.filename,
-        folderLabel: cfg.targetFolderLabel || cfg.targetFolderPath,
+        folderLabel: data.folderLabel || cfg.targetFolderLabel || cfg.targetFolderPath,
         gdriveLinked: Boolean(data.gdriveLinked),
         ingested: Boolean(data.ingested),
         slideCount: data.slideCount || 0,

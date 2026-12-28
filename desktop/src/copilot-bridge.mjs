@@ -88,6 +88,21 @@ function getSemesterTermRoot(semesterTerm = 'winter-2027') {
     : path.join(firstYearRoot, 'Principles of Medicine');
 }
 
+function isMiniTextNotesFile(fileName = '', lessonLabel = '') {
+  const combined = `${String(fileName || '')} ${String(lessonLabel || '')}`.toLowerCase();
+  return /\bmini[\s_-]*(?:text|pdf)\b|\bmini[\s_-]*text[\s_-]*pdf\b|\bmini[\s_-]*pdf[\s_-]*(?:text|notes?)\b|\btext[\s_-]*notes?\b/i.test(
+    combined
+  );
+}
+
+function isTimedAnatomyModuleTitle(sessionTitle = '') {
+  const s = String(sessionTitle || '');
+  return (
+    /\(\s*\d{1,3}\s*(?:minutes?|mins?)\s*\)/i.test(s) &&
+    /\banatomy\b|cadaver|dissection|bell\s*ringer/i.test(s)
+  );
+}
+
 function resolveStudyDestination({
   targetFolderPath = '',
   semesterTerm = 'winter-2027',
@@ -98,7 +113,72 @@ function resolveStudyDestination({
   explicitFileType = '',
   autoClassifySubfolder = false,
 }) {
+  const timedAnatomy = isTimedAnatomyModuleTitle(sessionTitle);
+  const miniText = isMiniTextNotesFile(fileName, lessonLabel);
   const isAnatomyTitle = /\banatomy\b|cadaver|dissection|bell\s*ringer/i.test(`${sessionTitle} ${fileName}`);
+
+  const termRoot = getSemesterTermRoot(semesterTerm);
+  const termLabel = semesterTerm === 'fall-2026' ? 'Fall 2026' : 'Winter 2027';
+
+  // Special Schulich rule for timed Anatomy Online Modules (e.g. "(118 minutes) Anatomy of the Heart and Mediastinum"):
+  //   - Mini-Text PDF Notes -> Anatomy folder
+  //   - Lecture / Slides file -> Lecture Slides folder
+  //   - Readings / Case Reports -> Readings folder
+  //   - Transcripts (.srt) -> Transcripts, Module Content (.txt) -> Module Content
+  if (timedAnatomy) {
+    const baseClassified = classifyModuleAttachment(fileName, lessonLabel, 'module');
+    const fileType = explicitFileType || baseClassified.fileType;
+
+    if (fileType === 'transcript_srt' || fileType === 'transcript_txt') {
+      return {
+        destDir: path.join(termRoot, 'Transcripts'),
+        folderLabel: `${termLabel} · Transcripts`,
+        fileType,
+        category: 'module',
+      };
+    }
+    if (fileType === 'module_txt') {
+      return {
+        destDir: path.join(termRoot, 'Module Content'),
+        folderLabel: `${termLabel} · Module Content`,
+        fileType,
+        category: 'module',
+      };
+    }
+    if (miniText) {
+      return {
+        destDir: path.join(termRoot, 'Anatomy'),
+        folderLabel: `${termLabel} · Anatomy`,
+        fileType: explicitFileType || 'handout',
+        category: 'anatomy',
+      };
+    }
+    if (baseClassified.subfolder === 'Readings') {
+      return {
+        destDir: path.join(termRoot, 'Readings'),
+        folderLabel: `${termLabel} · Readings`,
+        fileType: 'reading',
+        category: 'reading',
+      };
+    }
+    return {
+      destDir: path.join(termRoot, 'Lecture Slides'),
+      folderLabel: `${termLabel} · Lecture Slides`,
+      fileType: fileType === 'anatomy_lab' ? 'slides_pdf' : fileType,
+      category: 'module',
+    };
+  }
+
+  // Standalone Mini-Text PDF Notes even when sessionTitle wasn't passed still belong in Anatomy
+  if (miniText && autoClassifySubfolder) {
+    return {
+      destDir: path.join(termRoot, 'Anatomy'),
+      folderLabel: `${termLabel} · Anatomy`,
+      fileType: explicitFileType || 'handout',
+      category: 'anatomy',
+    };
+  }
+
   const effectiveCategory =
     folderCategory === 'anatomy' || (isAnatomyTitle && (!folderCategory || folderCategory === 'module' || folderCategory === 'lecture'))
       ? 'anatomy'
@@ -106,9 +186,6 @@ function resolveStudyDestination({
   const classified = classifyModuleAttachment(fileName, lessonLabel, effectiveCategory);
   const fileType = explicitFileType || classified.fileType;
   const category = classified.category || effectiveCategory;
-
-  const termRoot = getSemesterTermRoot(semesterTerm);
-  const termLabel = semesterTerm === 'fall-2026' ? 'Fall 2026' : 'Winter 2027';
 
   // Always place transcripts and module text cleanly in dedicated subfolders under the semester term
   if (fileType === 'transcript_srt' || fileType === 'transcript_txt') {
@@ -313,12 +390,34 @@ export class LocalCoPilotBridge {
             return;
           }
 
-          fs.mkdirSync(targetFolderPath, { recursive: true });
           const baseName = path.basename(sourcePath);
+          let resolvedDestDir = targetFolderPath;
+          let resolvedFolderLabel = '';
+          let resolvedCategory = body.folderCategory || undefined;
+          let resolvedFileType = undefined;
+
+          // Apply smart timed-Anatomy split (Lecture file -> Lecture Slides, Mini-Text PDF Notes -> Anatomy)
+          // even for manual/fallback Vivaldi downloads!
+          if (body.ingestToKevinOs && (isTimedAnatomyModuleTitle(body.sessionTitle || '') || isMiniTextNotesFile(baseName))) {
+            const smartDest = resolveStudyDestination({
+              targetFolderPath,
+              semesterTerm: body.semesterTerm || 'winter-2027',
+              folderCategory: body.folderCategory || 'module',
+              fileName: baseName,
+              sessionTitle: body.sessionTitle || '',
+              autoClassifySubfolder: true,
+            });
+            resolvedDestDir = smartDest.destDir;
+            resolvedFolderLabel = smartDest.folderLabel;
+            resolvedCategory = smartDest.category;
+            resolvedFileType = smartDest.fileType;
+          }
+
+          fs.mkdirSync(resolvedDestDir, { recursive: true });
           const destPath =
-            path.resolve(path.dirname(sourcePath)).toLowerCase() === path.resolve(targetFolderPath).toLowerCase()
+            path.resolve(path.dirname(sourcePath)).toLowerCase() === path.resolve(resolvedDestDir).toLowerCase()
               ? sourcePath
-              : resolveUniqueDestPath(targetFolderPath, baseName);
+              : resolveUniqueDestPath(resolvedDestDir, baseName);
 
           // Mark path managed BEFORE moving so OneDriveFolderWatcher doesn't double-ingest it!
           markManagedFilePath(destPath, 240_000);
@@ -336,7 +435,8 @@ export class LocalCoPilotBridge {
               const ingestRes = await ingestLocalStudyFile(destPath, {
                 sessionId: body.sessionId || null,
                 sessionTitle: body.sessionTitle || undefined,
-                category: body.folderCategory || undefined,
+                category: resolvedCategory,
+                fileType: resolvedFileType,
                 pdfRendererFn: this.pdfRendererFn,
                 runVisionOcrOnDiagrams: false,
               });
@@ -359,6 +459,7 @@ export class LocalCoPilotBridge {
             ok: true,
             fileName: path.basename(destPath),
             destPath,
+            folderLabel: resolvedFolderLabel || undefined,
             ingested,
             gdriveLinked,
             slideCount,
