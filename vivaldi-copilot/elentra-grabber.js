@@ -1253,6 +1253,7 @@ export async function runZeroQuotaElentraGrab({
   tabId,
   windowId,
   autoFileConfig = {},
+  deferBridgePoll = false,
   onProgress = () => {},
   onFileSaved = () => {},
   onFileUpdated = () => {},
@@ -1337,8 +1338,12 @@ export async function runZeroQuotaElentraGrab({
     metrics.panoptoFound = discoveredPanopto.length;
   };
 
-  // Check if current tab is already a standalone Panopto video page
+  // Check if current tab is already a standalone Panopto video page or direct file viewer URL
   const isDirectPanopto = /panopto\.com/i.test(startUrl) && Boolean(extractPanoptoDeliveryId(startUrl));
+  const isDirectFileUrl =
+    /resource_files\?section=(?:view-file|download)|file-event\.php|\.(?:pdf|pptx?|docx?|xlsx?)(\?|#|$)/i.test(
+      startUrl
+    );
   let activeModuleTabId = tabId;
   let openedTempModuleTabId = null;
 
@@ -1355,6 +1360,18 @@ export async function runZeroQuotaElentraGrab({
         frameId: 0,
       });
       metrics.panoptoFound = 1;
+      metrics.lessonsDone = 1;
+      metrics.lessonsTotal = 1;
+    } else if (isDirectFileUrl) {
+      seenFileUrls.add(startUrl);
+      discoveredFiles.push({
+        url: startUrl,
+        label: autoFileConfig.sessionTitle || startTitle || 'Course File',
+        lessonLabel: '',
+        frameId: 0,
+        refererUrl: startUrl,
+      });
+      metrics.filesFound = 1;
       metrics.lessonsDone = 1;
       metrics.lessonsTotal = 1;
     } else {
@@ -1864,79 +1881,447 @@ export async function runZeroQuotaElentraGrab({
     // =========================================================================
     // PHASE 5: LIVE POLL DESKTOP BRIDGE BACKGROUND SYNC (SLIDES + DRIVE + VAULT)
     // =========================================================================
-    if (bridgeOnline && pendingBridgeJobIds.length > 0 && !shouldAbort() && !summaryStats.panoptoNeedsAuth) {
-      const pollStart = Date.now();
-      const maxPollMs = 150_000; // up to 2.5 min for multiple huge 25MB PDFs
-      const totalJobs = pendingBridgeJobIds.length;
-      const doneJobSet = new Set();
-
-      while (Date.now() - pollStart < maxPollMs && !shouldAbort()) {
-        try {
-          const jRes = await withTimeout(
-            fetch(`${DESKTOP_BRIDGE_URL}/job-status?ids=${encodeURIComponent(pendingBridgeJobIds.join(','))}`, {
-              cache: 'no-store',
-            }),
-            6000,
-            'Bridge job status'
-          );
-          const jData = await jRes.json().catch(() => ({}));
-          const jobs = Array.isArray(jData?.jobs) ? jData.jobs : [];
-
-          let runningJob = null;
-          for (const j of jobs) {
-            onFileUpdated(j.id, {
-              ingested: Boolean(j.ingested),
-              gdriveLinked: Boolean(j.gdriveLinked),
-              slideCount: j.slideCount || 0,
-              syncStage: j.status === 'done' ? '' : j.stage || '',
-              error: j.status === 'error' ? j.error : undefined,
-            });
-            if (j.status === 'done' || j.status === 'error') {
-              doneJobSet.add(j.id);
-            } else if (j.status === 'running' && !runningJob) {
-              runningJob = j;
-            }
-          }
-
-          metrics.filesSynced = jobs.filter((j) => j.status === 'done' && j.ingested).length;
-          summaryStats.syncedToVaultCount = metrics.filesSynced;
-
+    if (!deferBridgePoll && bridgeOnline && pendingBridgeJobIds.length > 0 && !shouldAbort() && !summaryStats.panoptoNeedsAuth) {
+      const synced = await pollBridgeJobsToCompletion({
+        jobIds: pendingBridgeJobIds,
+        shouldAbort,
+        onFileUpdated,
+        onPollProgress: ({ doneCount, totalJobs, runningJob }) => {
+          metrics.filesSynced = doneCount;
+          summaryStats.syncedToVaultCount = doneCount;
           const activeLabel = runningJob
             ? `${runningJob.fileName.slice(0, 34)}: ${runningJob.stage}`
-            : `Synced ${doneJobSet.size}/${totalJobs} files to Kevin-OS & Google Drive`;
-
+            : `Synced ${doneCount}/${totalJobs} files to Kevin-OS & Google Drive`;
           report({
             phase: 5,
-            phaseLabel: `Syncing to Kevin-OS (${doneJobSet.size}/${totalJobs})`,
-            percent: 87 + (doneJobSet.size / Math.max(1, totalJobs)) * 12,
+            phaseLabel: `Syncing to Kevin-OS (${doneCount}/${totalJobs})`,
+            percent: 87 + (doneCount / Math.max(1, totalJobs)) * 12,
             intent: runningJob
-              ? `Syncing (${doneJobSet.size}/${totalJobs}): ${runningJob.fileName.slice(0, 36)}`
-              : `Finalizing Kevin-OS Vault sync (${doneJobSet.size}/${totalJobs})...`,
+              ? `Syncing (${doneCount}/${totalJobs}): ${runningJob.fileName.slice(0, 36)}`
+              : `Finalizing Kevin-OS Vault sync (${doneCount}/${totalJobs})...`,
             detail: activeLabel,
             log: false,
           });
-
-          if (doneJobSet.size >= totalJobs) break;
-        } catch {
-          // transient bridge poll hiccup — keep polling
-        }
-        await sleep(1100);
-      }
+        },
+      });
+      metrics.filesSynced = synced;
+      summaryStats.syncedToVaultCount = synced;
     }
 
-    report({
-      phase: 5,
-      phaseLabel: 'Complete',
-      percent: 100,
-      intent: 'All files, module text & Panopto transcripts captured!',
-      detail: `${summaryStats.filesSaved} files · ${summaryStats.moduleTextSaved ? 'module text' : 'no text'} · ${summaryStats.panoptoSaved} Panopto transcripts · ${summaryStats.syncedToVaultCount} synced to Kevin-OS`,
-      log: false,
-    });
+    summaryStats.pendingBridgeJobIds = pendingBridgeJobIds;
+
+    if (!deferBridgePoll) {
+      report({
+        phase: 5,
+        phaseLabel: 'Complete',
+        percent: 100,
+        intent: 'All files, module text & Panopto transcripts captured!',
+        detail: `${summaryStats.filesSaved} files · ${summaryStats.moduleTextSaved ? 'module text' : 'no text'} · ${summaryStats.panoptoSaved} Panopto transcripts · ${summaryStats.syncedToVaultCount} synced to Kevin-OS`,
+        log: false,
+      });
+    }
 
     return summaryStats;
   } finally {
     if (openedTempModuleTabId) {
       await chrome.tabs.remove(openedTempModuleTabId).catch(() => {});
+    }
+  }
+}
+
+export async function pollBridgeJobsToCompletion({
+  jobIds = [],
+  maxPollMs = 240_000,
+  shouldAbort = () => false,
+  onFileUpdated = () => {},
+  onPollProgress = () => {},
+}) {
+  if (!Array.isArray(jobIds) || jobIds.length === 0) return 0;
+  const pollStart = Date.now();
+  const totalJobs = jobIds.length;
+  const doneJobSet = new Set();
+  let syncedCount = 0;
+
+  while (Date.now() - pollStart < maxPollMs && !shouldAbort()) {
+    try {
+      // Query in chunks of 40 IDs so URL query string stays crisp even for 50+ weekly files
+      const allJobs = [];
+      for (let start = 0; start < jobIds.length; start += 40) {
+        const chunk = jobIds.slice(start, start + 40);
+        const jRes = await withTimeout(
+          fetch(`${DESKTOP_BRIDGE_URL}/job-status?ids=${encodeURIComponent(chunk.join(','))}`, {
+            cache: 'no-store',
+          }),
+          6000,
+          'Bridge job status'
+        );
+        const jData = await jRes.json().catch(() => ({}));
+        if (Array.isArray(jData?.jobs)) allJobs.push(...jData.jobs);
+      }
+
+      let runningJob = null;
+      for (const j of allJobs) {
+        onFileUpdated(j.id, {
+          ingested: Boolean(j.ingested),
+          gdriveLinked: Boolean(j.gdriveLinked),
+          slideCount: j.slideCount || 0,
+          syncStage: j.status === 'done' ? '' : j.stage || '',
+          error: j.status === 'error' ? j.error : undefined,
+        });
+        if (j.status === 'done' || j.status === 'error') {
+          doneJobSet.add(j.id);
+        } else if (j.status === 'running' && !runningJob) {
+          runningJob = j;
+        }
+      }
+
+      syncedCount = allJobs.filter((j) => j.status === 'done' && j.ingested).length;
+      onPollProgress({ doneCount: doneJobSet.size, syncedCount, totalJobs, runningJob });
+
+      if (doneJobSet.size >= totalJobs) break;
+    } catch {
+      // transient bridge poll hiccup — keep polling
+    }
+    await sleep(1200);
+  }
+
+  return syncedCount;
+}
+
+function isInteractiveSsoLoginUrl(url = '') {
+  return /login\.microsoftonline|idp\.uwo|shibboleth|duosecurity|elentra\.schulich\.uwo\.ca\/login|\/Panopto\/Pages\/Auth\/Login/i.test(
+    String(url || '')
+  );
+}
+
+/**
+ * Proactive Zero-Quota WHOLE-WEEK Batch Grabber!
+ * Opens ONE reusable inactive background tab in Kevin's Vivaldi window, visits every selected
+ * session's Elentra URL sequentially, walks every Rise 360 lesson, downloads all PDFs/PPTXs/DOCXs
+ * (splitting timed Anatomy slides -> Lecture Slides & Mini-Text PDF Notes -> Anatomy!), captures
+ * Module Content .txt + ALL Panopto .srt transcripts, and pipelines every file into Desktop Bridge!
+ */
+export async function runWeeklyBatchGrab({
+  sessions = [],
+  startIndex = 0,
+  weekLabel = 'Selected Week',
+  semesterTerm = 'winter-2027',
+  windowId,
+  existingPendingJobIds = [],
+  onProgress = () => {},
+  onBatchQueueUpdate = () => {},
+  onFileSaved = () => {},
+  onFileUpdated = () => {},
+  shouldAbort = () => false,
+}) {
+  const bridgeOnline = await checkBridgeOnline();
+  const totalSessions = sessions.length;
+  const allPendingJobIds = [...existingPendingJobIds];
+
+  const queueItems = sessions.map((s, idx) => ({
+    id: s.id,
+    title: s.title,
+    category: s.category || 'lecture',
+    elentraUrl: s.elentra_url || '',
+    status: idx < startIndex ? 'done' : 'queued', // queued | running | done | empty | auth | error | skipped
+    detail: idx < startIndex ? 'Completed earlier' : 'Waiting...',
+  }));
+  onBatchQueueUpdate(queueItems);
+
+  const totals = {
+    weekLabel,
+    sessionsTotal: totalSessions,
+    sessionsProcessed: startIndex,
+    filesSaved: 0,
+    moduleTextSaved: 0,
+    panoptoSaved: 0,
+    syncedToVaultCount: 0,
+    warnings: [],
+    needsAuth: false,
+    authReason: '',
+    resumeIndex: startIndex,
+    pendingBridgeJobIds: allPendingJobIds,
+    bridgeOnline,
+  };
+
+  if (totalSessions === 0) {
+    return totals;
+  }
+
+  let workerTabId = null;
+  let keepWorkerOpenForAuth = false;
+
+  const emitProgress = ({ idx, subPhase, subIntent, subDetail, subPct = 0, log = false }) => {
+    const overallPct = Math.min(
+      88,
+      Math.round(((idx + subPct / 100) / Math.max(1, totalSessions)) * 86) + 2
+    );
+    onProgress({
+      phase: Math.min(totalSessions, idx + 1),
+      totalPhases: totalSessions,
+      phaseLabel: `${weekLabel} · ${idx + 1}/${totalSessions}${subPhase ? ` · ${subPhase}` : ''}`,
+      percent: overallPct,
+      intent: subIntent,
+      detail: subDetail,
+      metrics: {
+        lessonsDone: totals.sessionsProcessed,
+        lessonsTotal: totalSessions,
+        filesFound: totals.filesSaved,
+        filesSaved: totals.filesSaved,
+        filesSynced: totals.syncedToVaultCount,
+        textChars: totals.moduleTextSaved,
+        textSaved: totals.moduleTextSaved > 0,
+        panoptoFound: totals.panoptoSaved,
+        panoptoSaved: totals.panoptoSaved,
+        isBatch: true,
+      },
+      log,
+    });
+  };
+
+  try {
+    // Open ONE single reusable background Vivaldi tab so we never spam Kevin's tab bar!
+    const firstUrl = sessions[startIndex]?.elentra_url || 'https://elentra.schulich.uwo.ca/';
+    const created = await chrome.tabs.create({
+      windowId: windowId || undefined,
+      url: firstUrl,
+      active: false,
+    });
+    if (!created?.id) throw new Error('Could not open background Vivaldi tab for weekly grab.');
+    workerTabId = created.id;
+
+    for (let i = startIndex; i < totalSessions; i += 1) {
+      if (shouldAbort()) {
+        totals.resumeIndex = i;
+        return { ...totals, aborted: true };
+      }
+
+      const sess = sessions[i];
+      const targetUrl = String(sess.elentra_url || '').trim();
+      if (!/^https?:\/\//i.test(targetUrl)) {
+        queueItems[i].status = 'skipped';
+        queueItems[i].detail = 'No Elentra URL';
+        totals.sessionsProcessed = i + 1;
+        onBatchQueueUpdate([...queueItems]);
+        continue;
+      }
+
+      queueItems[i].status = 'running';
+      queueItems[i].detail = 'Opening Elentra page...';
+      onBatchQueueUpdate([...queueItems]);
+
+      emitProgress({
+        idx: i,
+        subPhase: 'Loading',
+        subIntent: `[${i + 1}/${totalSessions}] ${sess.title.slice(0, 48)}`,
+        subDetail: `Opening ${targetUrl.slice(0, 62)}`,
+        subPct: 5,
+        log: true,
+      });
+
+      // Navigate reusable tab (first session already opened to firstUrl)
+      if (i > startIndex) {
+        await chrome.tabs.update(workerTabId, { url: targetUrl }).catch(() => {});
+      }
+
+      // Wait up to 14s for page load + any automatic Western SAML SSO redirect
+      let loadedTab = null;
+      let hitLoginWall = false;
+      for (let tick = 0; tick < 24; tick += 1) {
+        if (shouldAbort()) break;
+        await sleep(550);
+        try {
+          loadedTab = await chrome.tabs.get(workerTabId);
+        } catch {
+          throw new Error('Background Vivaldi grab tab was closed.');
+        }
+        const curUrl = String(loadedTab.url || '');
+        if (isInteractiveSsoLoginUrl(curUrl)) {
+          if (tick >= 7) {
+            hitLoginWall = true;
+            break;
+          }
+          continue;
+        }
+        if (loadedTab.status === 'complete' && /^https?:\/\//i.test(curUrl)) {
+          await sleep(750);
+          break;
+        }
+      }
+
+      if (shouldAbort()) {
+        totals.resumeIndex = i;
+        return { ...totals, aborted: true };
+      }
+
+      if (hitLoginWall || isInteractiveSsoLoginUrl(loadedTab?.url || '')) {
+        keepWorkerOpenForAuth = true;
+        await chrome.tabs.update(workerTabId, { active: true }).catch(() => {});
+        queueItems[i].status = 'auth';
+        queueItems[i].detail = 'Sign into Western SSO, then click Resume';
+        onBatchQueueUpdate([...queueItems]);
+        totals.needsAuth = true;
+        totals.authReason =
+          'Elentra needs a quick Western SSO sign-in in the tab we just opened. Sign in once there, then click "▶ Done — Resume" to continue the week automatically!';
+        totals.resumeIndex = i;
+        return totals;
+      }
+
+      try {
+        const res = await runZeroQuotaElentraGrab({
+          tabId: workerTabId,
+          windowId: windowId || loadedTab?.windowId,
+          deferBridgePoll: true,
+          autoFileConfig: {
+            sessionId: sess.id,
+            sessionTitle: sess.title,
+            folderCategory: sess.category || 'lecture',
+            semesterTerm,
+            ingestToKevinOs: true,
+          },
+          shouldAbort,
+          onProgress: ({ phaseLabel, percent, intent, detail }) => {
+            queueItems[i].detail = intent || detail || phaseLabel || 'Scanning...';
+            onBatchQueueUpdate([...queueItems]);
+            emitProgress({
+              idx: i,
+              subPhase: phaseLabel,
+              subIntent: `[${i + 1}/${totalSessions}] ${sess.title.slice(0, 36)}`,
+              subDetail: `${intent}${detail ? ` · ${detail}` : ''}`,
+              subPct: Math.min(95, percent || 20),
+              log: false,
+            });
+          },
+          onFileSaved,
+          onFileUpdated,
+        });
+
+        if (res?.aborted || shouldAbort()) {
+          totals.resumeIndex = i;
+          return { ...totals, aborted: true };
+        }
+
+        if (Array.isArray(res?.pendingBridgeJobIds) && res.pendingBridgeJobIds.length > 0) {
+          allPendingJobIds.push(...res.pendingBridgeJobIds);
+        }
+
+        totals.filesSaved += res?.filesSaved || 0;
+        if (res?.moduleTextSaved) totals.moduleTextSaved += 1;
+        totals.panoptoSaved += res?.panoptoSaved || 0;
+        if (!bridgeOnline) {
+          totals.syncedToVaultCount += res?.syncedToVaultCount || 0;
+        }
+
+        if (res?.panoptoNeedsAuth) {
+          queueItems[i].status = 'auth';
+          queueItems[i].detail = 'Sign into Panopto tab once, then click Resume';
+          onBatchQueueUpdate([...queueItems]);
+          totals.needsAuth = true;
+          totals.authReason =
+            'Panopto opened a Western SSO sign-in tab in Vivaldi. Sign in once there, then click "▶ Done — Resume" to finish grabbing this session & the rest of the week!';
+          totals.resumeIndex = i;
+          return totals;
+        }
+
+        const gotAnything =
+          (res?.filesSaved || 0) > 0 || Boolean(res?.moduleTextSaved) || (res?.panoptoSaved || 0) > 0;
+        const summaryBits = [];
+        if (res?.filesSaved) summaryBits.push(`${res.filesSaved} file${res.filesSaved > 1 ? 's' : ''}`);
+        if (res?.moduleTextSaved) summaryBits.push('module text');
+        if (res?.panoptoSaved) summaryBits.push(`${res.panoptoSaved} Panopto`);
+
+        queueItems[i].status = gotAnything ? 'done' : 'empty';
+        queueItems[i].detail = gotAnything ? summaryBits.join(' · ') : 'No files/videos posted yet';
+        totals.sessionsProcessed = i + 1;
+        onBatchQueueUpdate([...queueItems]);
+
+        emitProgress({
+          idx: i,
+          subPhase: 'Saved',
+          subIntent: `✓ [${i + 1}/${totalSessions}] ${sess.title.slice(0, 44)}`,
+          subDetail: queueItems[i].detail,
+          subPct: 100,
+          log: true,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        queueItems[i].status = 'error';
+        queueItems[i].detail = msg.slice(0, 70);
+        totals.warnings.push(`${sess.title}: ${msg}`);
+        totals.sessionsProcessed = i + 1;
+        onBatchQueueUpdate([...queueItems]);
+      }
+
+      // Brief polite breathing pause between sessions so Elentra never rate-limits Vivaldi
+      await sleep(450);
+    }
+
+    // Drain ALL pipelined Desktop Bridge slide-render + Google Drive mirror + Vault jobs at the end!
+    if (bridgeOnline && allPendingJobIds.length > 0 && !shouldAbort()) {
+      const synced = await pollBridgeJobsToCompletion({
+        jobIds: allPendingJobIds,
+        maxPollMs: 360_000, // up to 6 minutes for an entire week of slide decks!
+        shouldAbort,
+        onFileUpdated,
+        onPollProgress: ({ doneCount, syncedCount, totalJobs, runningJob }) => {
+          totals.syncedToVaultCount = syncedCount;
+          onProgress({
+            phase: totalSessions,
+            totalPhases: totalSessions,
+            phaseLabel: `Syncing Week to Kevin-OS (${doneCount}/${totalJobs})`,
+            percent: 88 + (doneCount / Math.max(1, totalJobs)) * 11,
+            intent: runningJob
+              ? `Syncing (${doneCount}/${totalJobs}): ${runningJob.fileName.slice(0, 36)}`
+              : `Finalizing ${weekLabel} sync (${doneCount}/${totalJobs})...`,
+            detail: runningJob
+              ? `${runningJob.fileName.slice(0, 34)}: ${runningJob.stage}`
+              : `Synced ${doneCount}/${totalJobs} items to OneDrive + Google Drive + Kevin-OS`,
+            metrics: {
+              lessonsDone: totals.sessionsProcessed,
+              lessonsTotal: totalSessions,
+              filesFound: totals.filesSaved,
+              filesSaved: totals.filesSaved,
+              filesSynced: syncedCount,
+              textChars: totals.moduleTextSaved,
+              textSaved: totals.moduleTextSaved > 0,
+              panoptoFound: totals.panoptoSaved,
+              panoptoSaved: totals.panoptoSaved,
+              isBatch: true,
+            },
+            log: false,
+          });
+        },
+      });
+      totals.syncedToVaultCount = synced;
+    }
+
+    onProgress({
+      phase: totalSessions,
+      totalPhases: totalSessions,
+      phaseLabel: `${weekLabel} Complete`,
+      percent: 100,
+      intent: `${weekLabel} batch grab complete!`,
+      detail: `${totals.sessionsProcessed}/${totalSessions} sessions · ${totals.filesSaved} files · ${totals.moduleTextSaved} module texts · ${totals.panoptoSaved} Panopto transcripts · ${totals.syncedToVaultCount} synced`,
+      metrics: {
+        lessonsDone: totals.sessionsProcessed,
+        lessonsTotal: totalSessions,
+        filesFound: totals.filesSaved,
+        filesSaved: totals.filesSaved,
+        filesSynced: totals.syncedToVaultCount,
+        textChars: totals.moduleTextSaved,
+        textSaved: totals.moduleTextSaved > 0,
+        panoptoFound: totals.panoptoSaved,
+        panoptoSaved: totals.panoptoSaved,
+        isBatch: true,
+      },
+      log: false,
+    });
+
+    totals.resumeIndex = totalSessions;
+    return totals;
+  } finally {
+    if (workerTabId && !keepWorkerOpenForAuth) {
+      await chrome.tabs.remove(workerTabId).catch(() => {});
     }
   }
 }

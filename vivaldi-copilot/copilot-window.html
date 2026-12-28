@@ -43,26 +43,67 @@
         <button class="preset-btn" data-preset="download">📁 File</button>
       </section>
 
-      <!-- Zero-Quota 1-Click Schulich Module / Rise 360 / Panopto Grabber -->
+      <!-- Zero-Quota 1-Click Schulich Module / Whole-Week Grabber -->
       <section id="elentraGrabCard" class="card grab-card hidden">
         <div class="row-between">
-          <div class="section-label">🎓 1-CLICK SCHULICH GRABBER</div>
-          <span class="badge-inline badge-green">0 AI QUOTA</span>
+          <div class="grab-title-wrap">
+            <span class="section-label">🎓 SCHULICH GRABBER</span>
+            <span class="badge-inline badge-green" style="margin:0">0 QUOTA</span>
+          </div>
+          <div class="seg-toggle" role="tablist">
+            <button id="grabModeTabBtn" class="seg-btn active" type="button">📄 This Tab</button>
+            <button id="grabModeWeekBtn" class="seg-btn" type="button">📅 Whole Week</button>
+          </div>
         </div>
-        <div id="grabMatchedRow" class="grab-match-row">
-          <span id="grabMatchedText" class="grab-match-text">Auto-matching Kevin-OS lecture card...</span>
-          <button id="toggleAutoFileBtn" class="btn-link" type="button">Change card</button>
+
+        <!-- Mode A: Single Active Tab Grab -->
+        <div id="grabTabPanel" class="stack-sm">
+          <div id="grabMatchedRow" class="grab-match-row">
+            <span id="grabMatchedText" class="grab-match-text">Auto-matching Kevin-OS lecture card...</span>
+            <button id="toggleAutoFileBtn" class="btn-link" type="button">Change card</button>
+          </div>
+          <div class="action-row">
+            <button id="grabModuleBtn" class="btn btn-grab flex-1" type="button">
+              ⚡ Grab All Files, Text &amp; Panopto
+            </button>
+            <button id="openKevinOsBtn" class="btn btn-ghost btn-sm" type="button" title="Open Kevin-OS Med School Notebook Workspace">
+              🔗 Kevin-OS
+            </button>
+          </div>
+          <div class="grab-hint">
+            Walks all Rise lessons, downloads slides/notes + Module Text + Panopto .srt using your Vivaldi SSO → OneDrive &amp; Kevin-OS.
+          </div>
         </div>
-        <div class="action-row">
-          <button id="grabModuleBtn" class="btn btn-grab flex-1" type="button">
-            ⚡ Grab All Files, Text &amp; Panopto
-          </button>
-          <button id="openKevinOsBtn" class="btn btn-ghost btn-sm" type="button" title="Open Kevin-OS Med School Notebook Workspace">
-            🔗 Kevin-OS
-          </button>
-        </div>
-        <div class="grab-hint">
-          Walks all Rise lessons, downloads PDFs/PPTX/DOCX + Module Text + Panopto .srt captions using your Vivaldi SSO cookies → OneDrive &amp; Kevin-OS (0 Gemini quota).
+
+        <!-- Mode B: Proactive Whole-Week Batch Grab -->
+        <div id="grabWeekPanel" class="stack-sm hidden">
+          <div class="week-controls-row">
+            <select id="batchWeekSelect" class="select select-sm flex-1">
+              <option value="">Loading Winter 2027 weeks...</option>
+            </select>
+            <button id="refreshWeeksBtn" class="btn btn-ghost btn-sm" type="button" title="Refresh session file counts from Kevin-OS">↻</button>
+          </div>
+          <div class="week-controls-row">
+            <select id="batchFilterSelect" class="select select-sm flex-1">
+              <option value="incomplete_files">Missing files/transcripts (&lt; 2 files)</option>
+              <option value="empty_only">Only empty sessions (0 files)</option>
+              <option value="modules_only">Online Modules &amp; Anatomy only</option>
+              <option value="all">All sessions in week (re-grab all)</option>
+            </select>
+            <button id="batchToggleAllBtn" class="btn-link" type="button" style="white-space:nowrap">Toggle all</button>
+          </div>
+          <div id="batchSessionChecklist" class="batch-checklist"></div>
+          <div class="action-row">
+            <button id="grabWeekBtn" class="btn btn-grab flex-1" type="button">
+              🚀 Grab Selected Week (0 Sessions)
+            </button>
+            <button id="openKevinOsWeekBtn" class="btn btn-ghost btn-sm" type="button" title="Open Kevin-OS Med School Notebook Workspace">
+              🔗 Kevin-OS
+            </button>
+          </div>
+          <div class="grab-hint">
+            Proactively opens each Elentra session in 1 background tab, downloads slides/mini-text notes + Module Text + Panopto captions, and pipelines sync to OneDrive &amp; Kevin-OS (0 AI quota).
+          </div>
         </div>
       </section>
 
@@ -201,6 +242,15 @@
         <section id="summaryCard" class="card summary-card hidden">
           <div class="section-label">✅ CO-PILOT SUMMARY</div>
           <div id="summaryText" class="summary-text"></div>
+        </section>
+
+        <!-- Live Whole-Week Batch Queue Status -->
+        <section id="batchQueueCard" class="card hidden">
+          <div class="row-between">
+            <div class="section-label">📅 WEEKLY GRAB QUEUE</div>
+            <span id="batchQueueCount" class="badge-inline badge-cyan" style="margin:0">0/0</span>
+          </div>
+          <div id="batchQueueList" class="batch-queue-list"></div>
         </section>
 
         <!-- Extracted Comparison Links / Deals -->

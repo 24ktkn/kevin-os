@@ -31,10 +31,24 @@ const els = {
   pickTabBtn: document.getElementById('pickTabBtn'),
   presetBtns: Array.from(document.querySelectorAll('.preset-btn')),
   elentraGrabCard: document.getElementById('elentraGrabCard'),
+  grabModeTabBtn: document.getElementById('grabModeTabBtn'),
+  grabModeWeekBtn: document.getElementById('grabModeWeekBtn'),
+  grabTabPanel: document.getElementById('grabTabPanel'),
+  grabWeekPanel: document.getElementById('grabWeekPanel'),
   grabMatchedText: document.getElementById('grabMatchedText'),
   toggleAutoFileBtn: document.getElementById('toggleAutoFileBtn'),
   grabModuleBtn: document.getElementById('grabModuleBtn'),
   openKevinOsBtn: document.getElementById('openKevinOsBtn'),
+  batchWeekSelect: document.getElementById('batchWeekSelect'),
+  refreshWeeksBtn: document.getElementById('refreshWeeksBtn'),
+  batchFilterSelect: document.getElementById('batchFilterSelect'),
+  batchToggleAllBtn: document.getElementById('batchToggleAllBtn'),
+  batchSessionChecklist: document.getElementById('batchSessionChecklist'),
+  grabWeekBtn: document.getElementById('grabWeekBtn'),
+  openKevinOsWeekBtn: document.getElementById('openKevinOsWeekBtn'),
+  batchQueueCard: document.getElementById('batchQueueCard'),
+  batchQueueCount: document.getElementById('batchQueueCount'),
+  batchQueueList: document.getElementById('batchQueueList'),
   autoFileCard: document.getElementById('autoFileCard'),
   autoFileEnabled: document.getElementById('autoFileEnabled'),
   autoFileFields: document.getElementById('autoFileFields'),
@@ -104,9 +118,183 @@ let latestTabTitle = '';
 let lastAutoMatchedUrl = '';
 let userManuallyPickedSession = false;
 let forceShowAutoFile = false;
+let grabSubMode = 'tab'; // 'tab' | 'week'
+let userPickedGrabMode = false;
+let batchCheckedIds = new Set();
+let lastRenderedStatus = 'idle';
+
+function isDirectSchoolModuleUrl(url = '') {
+  return /elentra\.schulich\.uwo\.ca|panopto\.com|rise\.articulate|\/object\/|owl\.uwo\.ca/i.test(String(url || ''));
+}
 
 function isSchoolTabUrl(url = '') {
-  return /elentra\.schulich\.uwo\.ca|panopto\.com|rise\.articulate|\/object\/|owl\.uwo\.ca/i.test(String(url || ''));
+  return isDirectSchoolModuleUrl(url) || /kevin-os-xr4m\.vercel\.app/i.test(String(url || ''));
+}
+
+const CAT_ICON = {
+  module: '💻',
+  lecture: '🎓',
+  anatomy: '🦴',
+  dssg: '👥',
+  isgl: '🔬',
+  clinical_skills: '🩺',
+  practice: '📝',
+  reading: '📖',
+  assignment: '📋',
+};
+
+function setGrabSubMode(mode, byUser = false) {
+  grabSubMode = mode === 'week' ? 'week' : 'tab';
+  if (byUser) userPickedGrabMode = true;
+  els.grabModeTabBtn.classList.toggle('active', grabSubMode === 'tab');
+  els.grabModeWeekBtn.classList.toggle('active', grabSubMode === 'week');
+  els.grabTabPanel.classList.toggle('hidden', grabSubMode !== 'tab');
+  els.grabWeekPanel.classList.toggle('hidden', grabSubMode !== 'week');
+}
+
+function getWeeksSummaryList() {
+  const byWk = new Map();
+  for (const s of allSessions) {
+    const wk = Number(s.week_number || 0);
+    if (wk <= 0 || !s.elentra_url) continue;
+    let entry = byWk.get(wk);
+    if (!entry) {
+      entry = {
+        weekNumber: wk,
+        block: s.block_short_code || s.block_name || 'Cardio',
+        range: s.week_range_label || '',
+        weekMonday: s.week_monday || '',
+        sessions: [],
+      };
+      byWk.set(wk, entry);
+    }
+    entry.sessions.push(s);
+  }
+  return Array.from(byWk.values()).sort((a, b) => a.weekNumber - b.weekNumber);
+}
+
+function pickDefaultWeekNumber(weeks) {
+  if (!weeks.length) return '';
+  const todayIso = new Date().toISOString().slice(0, 10);
+  // Find active week containing today, or nearest upcoming week (defaults to Week 1 before term starts!)
+  for (const w of weeks) {
+    if (w.weekMonday && todayIso >= w.weekMonday) {
+      const endDate = new Date(`${w.weekMonday}T00:00:00Z`);
+      endDate.setUTCDate(endDate.getUTCDate() + 6);
+      if (todayIso <= endDate.toISOString().slice(0, 10)) {
+        return String(w.weekNumber);
+      }
+    }
+  }
+  const upcoming = weeks.find((w) => w.weekMonday && w.weekMonday >= todayIso);
+  return String((upcoming || weeks[0]).weekNumber);
+}
+
+function populateBatchWeeksDropdown() {
+  const weeks = getWeeksSummaryList();
+  const prev = els.batchWeekSelect.value;
+  els.batchWeekSelect.innerHTML = '';
+  if (weeks.length === 0) {
+    els.batchWeekSelect.innerHTML = '<option value="">No Winter 2027 weeks loaded</option>';
+    renderBatchChecklist(true);
+    return;
+  }
+  for (const w of weeks) {
+    const missingCount = w.sessions.filter((s) => (s.material_count || 0) < 2).length;
+    const opt = document.createElement('option');
+    opt.value = String(w.weekNumber);
+    opt.textContent = `Wk ${w.weekNumber} · ${w.block}${w.range ? ` (${w.range})` : ''} · ${missingCount}/${w.sessions.length} need files`;
+    els.batchWeekSelect.appendChild(opt);
+  }
+  if (prev && weeks.some((w) => String(w.weekNumber) === prev)) {
+    els.batchWeekSelect.value = prev;
+  } else {
+    els.batchWeekSelect.value = pickDefaultWeekNumber(weeks);
+  }
+  renderBatchChecklist(true);
+}
+
+function getSelectedWeekSessions() {
+  const wkNum = parseInt(els.batchWeekSelect.value || '0', 10);
+  if (!wkNum) return [];
+  return allSessions.filter((s) => Number(s.week_number || 0) === wkNum && Boolean(s.elentra_url));
+}
+
+function sessionMatchesBatchScope(s, scope) {
+  const cnt = Number(s.material_count || 0);
+  if (scope === 'empty_only') return cnt === 0;
+  if (scope === 'incomplete_files') return cnt < 2;
+  if (scope === 'modules_only') {
+    return (
+      s.category === 'module' ||
+      s.category === 'anatomy' ||
+      /\(\s*\d{1,3}\s*(?:minutes?|mins?)\s*\)/i.test(s.title || '')
+    );
+  }
+  return true;
+}
+
+function updateGrabWeekButtonLabel() {
+  const wkNum = els.batchWeekSelect.value || '?';
+  const count = batchCheckedIds.size;
+  els.grabWeekBtn.textContent =
+    count > 0 ? `🚀 Grab Week ${wkNum} (${count} Selected · 0 Quota)` : `🚀 Select sessions above to grab`;
+  els.grabWeekBtn.disabled = count === 0 || lastRenderedStatus === 'running';
+}
+
+function renderBatchChecklist(resetChecksFromScope = false) {
+  const weekSessions = getSelectedWeekSessions();
+  const scope = els.batchFilterSelect.value || 'incomplete_files';
+
+  if (resetChecksFromScope) {
+    batchCheckedIds = new Set(
+      weekSessions.filter((s) => sessionMatchesBatchScope(s, scope)).map((s) => s.id)
+    );
+  }
+
+  els.batchSessionChecklist.innerHTML = '';
+  if (weekSessions.length === 0) {
+    els.batchSessionChecklist.innerHTML =
+      '<div style="font-size:11px;color:#94a3b8;padding:4px">No sessions with Elentra links found in this week.</div>';
+    updateGrabWeekButtonLabel();
+    return;
+  }
+
+  for (const s of weekSessions) {
+    const label = document.createElement('label');
+    label.className = 'batch-check-row';
+    label.title = s.title;
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = batchCheckedIds.has(s.id);
+    cb.addEventListener('change', () => {
+      if (cb.checked) batchCheckedIds.add(s.id);
+      else batchCheckedIds.delete(s.id);
+      updateGrabWeekButtonLabel();
+    });
+
+    const icon = document.createElement('span');
+    icon.textContent = CAT_ICON[s.category] || '📄';
+
+    const titleSpan = document.createElement('span');
+    titleSpan.className = 'batch-check-title';
+    titleSpan.textContent = s.title;
+
+    const cnt = Number(s.material_count || 0);
+    const pill = document.createElement('span');
+    pill.className = `mat-pill ${cnt === 0 ? 'mat-pill-zero' : cnt === 1 ? 'mat-pill-low' : 'mat-pill-ok'}`;
+    pill.textContent = `${cnt}f`;
+    pill.title = `${cnt} file(s) currently attached in Kevin-OS`;
+
+    label.appendChild(cb);
+    label.appendChild(icon);
+    label.appendChild(titleSpan);
+    label.appendChild(pill);
+    els.batchSessionChecklist.appendChild(label);
+  }
+
+  updateGrabWeekButtonLabel();
 }
 
 function normalizeTitleTokens(str = '') {
@@ -197,8 +385,13 @@ function maybeAutoMatchSession() {
   if (latestTabUrl && latestTabUrl !== lastAutoMatchedUrl) {
     lastAutoMatchedUrl = latestTabUrl;
     userManuallyPickedSession = false;
+    // Automatically pick the most helpful sub-mode when switching tabs (unless user toggled manually!)
+    if (!userPickedGrabMode) {
+      if (isDirectSchoolModuleUrl(latestTabUrl)) setGrabSubMode('tab', false);
+      else if (/kevin-os-xr4m\.vercel\.app/i.test(latestTabUrl)) setGrabSubMode('week', false);
+    }
   }
-  if (!userManuallyPickedSession && allSessions.length > 0 && (isSchoolTabUrl(latestTabUrl) || currentPreset === 'elentra')) {
+  if (!userManuallyPickedSession && allSessions.length > 0 && (isDirectSchoolModuleUrl(latestTabUrl) || currentPreset === 'elentra')) {
     const matched = findBestSessionMatch(latestTabUrl, latestTabTitle);
     if (matched) {
       const prevSession = els.sessionSelect.value;
@@ -300,6 +493,9 @@ function setPreset(preset) {
       'For Elentra/Rise/Panopto modules, click the green ⚡ 1-Click Grab button above (0 AI quota!) — or type a custom AI instruction here.';
   }
 
+  if (preset === 'elentra' && !userPickedGrabMode && !isDirectSchoolModuleUrl(latestTabUrl)) {
+    setGrabSubMode('week', false);
+  }
   renderExampleChips();
   updateGrabCardVisibility();
   pushAutoFileConfig();
@@ -366,6 +562,7 @@ async function loadSchoolSessions() {
     if (!res.ok || !Array.isArray(data?.sessions)) return;
     allSessions = data.sessions.filter((s) => s.title);
     renderSessionOptions('');
+    populateBatchWeeksDropdown();
     maybeAutoMatchSession();
   } catch {
     // ignore
@@ -428,6 +625,12 @@ function renderState(st) {
   maybeAutoMatchSession();
 
   const status = st.status || 'idle';
+  const prevStatus = lastRenderedStatus;
+  lastRenderedStatus = status;
+  if (prevStatus === 'running' && status === 'done' && (st.lastEngine === 'zero_quota_week_batch' || st.lastEngine === 'zero_quota_grabber')) {
+    void loadSchoolSessions();
+  }
+
   els.statusBadge.textContent = status.replace('_', ' ').toUpperCase();
   els.statusBadge.className = `status-badge status-${status}`;
 
@@ -435,28 +638,43 @@ function renderState(st) {
   els.flightDeck.classList.toggle('hidden', !activeRun);
   els.startBtn.disabled = status === 'running';
   els.grabModuleBtn.disabled = status === 'running';
+  updateGrabWeekButtonLabel();
 
   if (activeRun) {
     const gp = st.grabProgress;
-    if (gp && st.lastEngine === 'zero_quota_grabber') {
-      els.flightStep.textContent = `Phase ${gp.phase}/${gp.totalPhases} · ${gp.phaseLabel} · ${gp.percent}%`;
+    if (gp && (st.lastEngine === 'zero_quota_grabber' || st.lastEngine === 'zero_quota_week_batch')) {
+      els.flightStep.textContent =
+        st.lastEngine === 'zero_quota_week_batch'
+          ? `${gp.phaseLabel} · ${gp.percent}%`
+          : `Phase ${gp.phase}/${gp.totalPhases} · ${gp.phaseLabel} · ${gp.percent}%`;
       els.progressBarWrap.classList.remove('hidden');
       els.progressBarFill.style.width = `${Math.max(2, Math.min(100, gp.percent || 0))}%`;
 
       const m = gp.metrics || {};
       els.telemetryRow.classList.remove('hidden');
-      els.telLessons.textContent = `📄 Lessons ${m.lessonsDone || 0}/${m.lessonsTotal || 1}`;
-      els.telLessons.classList.toggle('tel-active', (m.lessonsDone || 0) > 0);
-      els.telFiles.textContent = `📎 Files ${m.filesSaved || 0}/${m.filesFound || 0}`;
-      els.telFiles.classList.toggle('tel-active', (m.filesSaved || 0) > 0);
-      els.telText.textContent = m.textSaved
-        ? `📝 Text ${(m.textChars / 1000).toFixed(1)}k ✓`
-        : m.textChars > 0
-        ? `📝 Text ${(m.textChars / 1000).toFixed(1)}k`
-        : '📝 Text —';
-      els.telText.classList.toggle('tel-active', Boolean(m.textSaved));
-      els.telPanopto.textContent = `🎬 Panopto ${m.panoptoSaved || 0}/${m.panoptoFound || 0}`;
-      els.telPanopto.classList.toggle('tel-active', (m.panoptoSaved || 0) > 0);
+      if (m.isBatch) {
+        els.telLessons.textContent = `📅 Sessions ${m.lessonsDone || 0}/${m.lessonsTotal || 1}`;
+        els.telLessons.classList.toggle('tel-active', (m.lessonsDone || 0) > 0);
+        els.telFiles.textContent = `📎 Files ${m.filesSaved || 0}`;
+        els.telFiles.classList.toggle('tel-active', (m.filesSaved || 0) > 0);
+        els.telText.textContent = `📝 Texts ${m.textChars || 0}`;
+        els.telText.classList.toggle('tel-active', (m.textChars || 0) > 0);
+        els.telPanopto.textContent = `🎬 Panopto ${m.panoptoSaved || 0}`;
+        els.telPanopto.classList.toggle('tel-active', (m.panoptoSaved || 0) > 0);
+      } else {
+        els.telLessons.textContent = `📄 Lessons ${m.lessonsDone || 0}/${m.lessonsTotal || 1}`;
+        els.telLessons.classList.toggle('tel-active', (m.lessonsDone || 0) > 0);
+        els.telFiles.textContent = `📎 Files ${m.filesSaved || 0}/${m.filesFound || 0}`;
+        els.telFiles.classList.toggle('tel-active', (m.filesSaved || 0) > 0);
+        els.telText.textContent = m.textSaved
+          ? `📝 Text ${(m.textChars / 1000).toFixed(1)}k ✓`
+          : m.textChars > 0
+          ? `📝 Text ${(m.textChars / 1000).toFixed(1)}k`
+          : '📝 Text —';
+        els.telText.classList.toggle('tel-active', Boolean(m.textSaved));
+        els.telPanopto.textContent = `🎬 Panopto ${m.panoptoSaved || 0}/${m.panoptoFound || 0}`;
+        els.telPanopto.classList.toggle('tel-active', (m.panoptoSaved || 0) > 0);
+      }
     } else {
       els.flightStep.textContent = `Step ${st.stepCount || 0} · ${status.replace('_', ' ')}`;
       els.progressBarWrap.classList.add('hidden');
@@ -466,7 +684,9 @@ function renderState(st) {
     els.flightTimer.textContent = formatElapsedClock(st.elapsedSec || 0);
     els.flightIntent.textContent = st.lastIntent || 'Working...';
     const engineLabel =
-      st.lastEngine === 'zero_quota_grabber'
+      st.lastEngine === 'zero_quota_week_batch'
+        ? '🚀 Proactive Weekly Batch Grabber'
+        : st.lastEngine === 'zero_quota_grabber'
         ? '⚡ Zero-Quota Vivaldi Grabber'
         : st.lastEngine === 'native_computer_use'
         ? 'Gemini Computer Use'
@@ -514,6 +734,43 @@ function renderState(st) {
     els.summaryCard.classList.add('hidden');
   }
 
+  // Live Weekly Batch Queue Checklist
+  const bq = Array.isArray(st.batchQueue) ? st.batchQueue : [];
+  els.batchQueueCard.classList.toggle('hidden', bq.length === 0);
+  if (bq.length > 0) {
+    const doneCnt = bq.filter((x) => x.status === 'done' || x.status === 'empty' || x.status === 'skipped').length;
+    els.batchQueueCount.textContent = `${doneCnt}/${bq.length}`;
+    els.batchQueueList.innerHTML = '';
+    const iconByStatus = {
+      queued: '⏳',
+      running: '🔄',
+      done: '✅',
+      empty: '⚪',
+      auth: '🔐',
+      error: '⚠️',
+      skipped: '⏭️',
+    };
+    for (const item of bq) {
+      const row = document.createElement('div');
+      row.className = `bq-row bq-${item.status || 'queued'}`;
+      const ic = document.createElement('span');
+      ic.textContent = iconByStatus[item.status] || '⏳';
+      const main = document.createElement('div');
+      main.className = 'bq-main';
+      const t = document.createElement('div');
+      t.className = 'bq-title';
+      t.textContent = item.title;
+      const d = document.createElement('div');
+      d.className = 'bq-detail';
+      d.textContent = item.detail || '';
+      main.appendChild(t);
+      main.appendChild(d);
+      row.appendChild(ic);
+      row.appendChild(main);
+      els.batchQueueList.appendChild(row);
+    }
+  }
+
   // Extracted Links / Comparison Table
   const links = Array.isArray(st.extractedLinks) ? st.extractedLinks : [];
   els.linksCard.classList.toggle('hidden', links.length === 0);
@@ -554,7 +811,7 @@ function renderState(st) {
   els.downloadsCard.classList.toggle('hidden', dls.length === 0);
   if (dls.length > 0) {
     els.downloadsList.innerHTML = '';
-    for (const dl of dls.slice(0, 12)) {
+    for (const dl of dls.slice(0, 50)) {
       const row = document.createElement('div');
       row.className = 'item-row';
       const main = document.createElement('div');
@@ -807,6 +1064,46 @@ els.grabModuleBtn.addEventListener('click', () => {
 
 els.openKevinOsBtn.addEventListener('click', () => {
   void rpc({ type: 'COPILOT_OPEN_URL', url: `${KEVIN_OS_API}/school`, newTab: true });
+});
+
+els.openKevinOsWeekBtn.addEventListener('click', () => {
+  void rpc({ type: 'COPILOT_OPEN_URL', url: `${KEVIN_OS_API}/school`, newTab: true });
+});
+
+els.grabModeTabBtn.addEventListener('click', () => setGrabSubMode('tab', true));
+els.grabModeWeekBtn.addEventListener('click', () => setGrabSubMode('week', true));
+
+els.batchWeekSelect.addEventListener('change', () => renderBatchChecklist(true));
+els.batchFilterSelect.addEventListener('change', () => renderBatchChecklist(true));
+els.refreshWeeksBtn.addEventListener('click', () => void loadSchoolSessions());
+
+els.batchToggleAllBtn.addEventListener('click', () => {
+  const weekSessions = getSelectedWeekSessions();
+  if (batchCheckedIds.size >= weekSessions.length) {
+    batchCheckedIds = new Set();
+  } else {
+    batchCheckedIds = new Set(weekSessions.map((s) => s.id));
+  }
+  renderBatchChecklist(false);
+});
+
+els.grabWeekBtn.addEventListener('click', () => {
+  const weekSessions = getSelectedWeekSessions().filter((s) => batchCheckedIds.has(s.id));
+  if (weekSessions.length === 0) return;
+  const wkNum = els.batchWeekSelect.value || '1';
+  const blk = weekSessions[0]?.block_short_code || 'Week';
+  const weekLabel = `Wk ${wkNum} · ${blk}`;
+  void rpc({
+    type: 'COPILOT_GRAB_WEEK',
+    sessions: weekSessions.map((s) => ({
+      id: s.id,
+      title: s.title,
+      category: s.category,
+      elentra_url: s.elentra_url,
+    })),
+    weekLabel,
+    semesterTerm: 'winter-2027',
+  }).then((r) => renderState(r?.state));
 });
 
 els.openFolderBtn.addEventListener('click', () => {

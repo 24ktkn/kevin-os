@@ -1,4 +1,4 @@
-import { runZeroQuotaElentraGrab } from './elentra-grabber.js';
+import { runWeeklyBatchGrab, runZeroQuotaElentraGrab } from './elentra-grabber.js';
 
 const KEVIN_OS_API = 'https://kevin-os-xr4m.vercel.app';
 const DESKTOP_BRIDGE_URL = 'http://127.0.0.1:43127';
@@ -10,6 +10,7 @@ let loopRunning = false;
 let grabRunning = false;
 let grabAbortRequested = false;
 let keepaliveTimer = null;
+let pendingBatchJob = null; // { sessions, weekLabel, semesterTerm, resumeIndex, pendingBridgeJobIds }
 let activeGrabDownloadContext = null; // { sessionId, sessionTitle, folderCategory, semesterTerm, targetFolderPath, expiresAt }
 let currentStepElements = [];
 let currentViewport = { width: 1280, height: 800 };
@@ -26,6 +27,7 @@ const state = {
   runStartedAt: 0,
   elapsedSec: 0,
   grabProgress: null, // { phase, totalPhases, phaseLabel, percent, metrics }
+  batchQueue: [], // [{ id, title, category, status, detail }]
   lastIntent: '',
   lastThought: '',
   lastModel: '',
@@ -641,6 +643,7 @@ async function runElentraGrabJob(autoFileOverride = null) {
     state.needHumanReason = '';
     state.pendingDecision = null;
     state.history = [];
+    state.batchQueue = [];
     state.steeringQueue = [];
     state.extractedLinks = [];
     state.downloadedFileNames = [];
@@ -784,6 +787,180 @@ async function runElentraGrabJob(autoFileOverride = null) {
     state.status = 'error';
     state.errorMessage = err instanceof Error ? err.message : String(err);
     await updatePageBanner(state.targetTabId, 'paused', `Grab error: ${state.errorMessage.slice(0, 50)}`);
+    broadcastState();
+  } finally {
+    grabRunning = false;
+    stopKeepaliveHeartbeat();
+  }
+}
+
+async function runWeeklyBatchJob({
+  sessions = [],
+  weekLabel = 'Selected Week',
+  semesterTerm = 'winter-2027',
+  resumeIndex = 0,
+  pendingBridgeJobIds = [],
+} = {}) {
+  if (grabRunning || loopRunning) return;
+  if (!Array.isArray(sessions) || sessions.length === 0) return;
+
+  grabRunning = true;
+  grabAbortRequested = false;
+  pendingBatchJob = {
+    sessions,
+    weekLabel,
+    semesterTerm,
+    resumeIndex,
+    pendingBridgeJobIds: [...pendingBridgeJobIds],
+  };
+  startKeepaliveHeartbeat();
+
+  try {
+    if (!state.targetWindowId) {
+      await pickActiveBrowserTab();
+    }
+
+    state.status = 'running';
+    state.stepCount = resumeIndex + 1;
+    state.errorMessage = '';
+    state.summary = '';
+    state.needHumanReason = '';
+    state.pendingDecision = null;
+    if (resumeIndex === 0) {
+      state.history = [];
+      state.extractedLinks = [];
+      state.downloadedFileNames = [];
+    }
+    state.steeringQueue = [];
+    state.lastEngine = 'zero_quota_week_batch';
+    state.lastModel = '0 AI Quota (Proactive Weekly Batch)';
+    state.lastIntent = `Starting ${weekLabel} batch grab (${sessions.length} sessions)...`;
+    state.lastThought = 'Reuses 1 background Vivaldi tab · 0 Gemini API calls';
+    state.grabProgress = {
+      phase: Math.min(sessions.length, resumeIndex + 1),
+      totalPhases: sessions.length,
+      phaseLabel: `${weekLabel} · Starting`,
+      percent: Math.round((resumeIndex / Math.max(1, sessions.length)) * 86) + 2,
+      metrics: {
+        lessonsDone: resumeIndex,
+        lessonsTotal: sessions.length,
+        filesFound: 0,
+        filesSaved: 0,
+        filesSynced: 0,
+        textChars: 0,
+        textSaved: false,
+        panoptoFound: 0,
+        panoptoSaved: 0,
+        isBatch: true,
+      },
+    };
+    broadcastState();
+
+    const res = await runWeeklyBatchGrab({
+      sessions,
+      startIndex: resumeIndex,
+      weekLabel,
+      semesterTerm,
+      windowId: state.targetWindowId || undefined,
+      existingPendingJobIds: pendingBridgeJobIds,
+      shouldAbort: () => grabAbortRequested || state.status !== 'running',
+      onBatchQueueUpdate: (queueItems) => {
+        state.batchQueue = queueItems;
+        broadcastState();
+      },
+      onProgress: ({ phase, totalPhases, phaseLabel, percent, intent, detail, metrics, log }) => {
+        state.grabProgress = {
+          phase: phase || 1,
+          totalPhases: totalPhases || sessions.length,
+          phaseLabel: phaseLabel || weekLabel,
+          percent: typeof percent === 'number' ? percent : 0,
+          metrics: metrics || state.grabProgress?.metrics || {},
+        };
+        state.lastIntent = intent || `Grabbing ${weekLabel}...`;
+        state.lastThought = detail || 'Zero-quota weekly batch extractor';
+        if (log) {
+          state.stepCount = state.history.length + 1;
+          state.history.push({
+            step: state.stepCount,
+            intent: intent || 'Week grab step',
+            actionSummary: detail || '0 AI quota',
+            result: 'OK',
+            ts: Date.now(),
+          });
+        }
+        broadcastState();
+      },
+      onFileSaved: (item) => {
+        if (item.fileName && !state.downloadedFileNames.includes(item.fileName)) {
+          state.downloadedFileNames.push(item.fileName);
+        }
+        state.filedDownloads.unshift(item);
+        broadcastState();
+      },
+      onFileUpdated: (jobId, patch) => {
+        if (!jobId) return;
+        const target = state.filedDownloads.find((d) => d.jobId === jobId);
+        if (target) {
+          Object.assign(target, patch);
+          broadcastState();
+        }
+      },
+    });
+
+    if (res?.aborted || grabAbortRequested) {
+      if (state.status === 'paused' && pendingBatchJob) {
+        pendingBatchJob.resumeIndex = res.resumeIndex ?? resumeIndex;
+        pendingBatchJob.pendingBridgeJobIds = res.pendingBridgeJobIds || pendingBridgeJobIds;
+        broadcastState();
+        return;
+      }
+      state.status = 'idle';
+      state.grabProgress = null;
+      pendingBatchJob = null;
+      broadcastState();
+      return;
+    }
+
+    if (res?.needsAuth) {
+      if (pendingBatchJob) {
+        pendingBatchJob.resumeIndex = res.resumeIndex ?? resumeIndex;
+        pendingBatchJob.pendingBridgeJobIds = res.pendingBridgeJobIds || pendingBridgeJobIds;
+      }
+      state.status = 'need_human';
+      state.needHumanReason =
+        res.authReason ||
+        'Sign into Western SSO in the opened Vivaldi tab, then click "▶ Done — Resume" to continue the week!';
+      broadcastState();
+      return;
+    }
+
+    pendingBatchJob = null;
+    const lines = [
+      `📅 ${weekLabel} — Proactive Weekly Grab Complete!`,
+      `• Sessions scanned: ${res.sessionsProcessed}/${res.sessionsTotal}`,
+      `• Files saved: ${res.filesSaved}${res.bridgeOnline ? ' → OneDrive + Google Drive + Kevin-OS' : ' → Kevin-OS Cloud + Google Drive'}`,
+      `• Module texts captured: ${res.moduleTextSaved}`,
+      `• Panopto transcripts captured: ${res.panoptoSaved}`,
+      `• Synced to Kevin-OS Vault: ${res.syncedToVaultCount} item(s)`,
+      `• Elapsed: ${state.elapsedSec}s · Gemini API quota used: 0 calls`,
+    ];
+    if (res.warnings?.length > 0) {
+      lines.push(`\nNotes:\n${res.warnings.slice(0, 8).map((w) => `- ${w}`).join('\n')}`);
+    }
+
+    state.status = 'done';
+    state.summary = lines.join('\n');
+    state.history.push({
+      step: state.history.length + 1,
+      intent: `${weekLabel} Batch Complete`,
+      actionSummary: `${res.sessionsProcessed} sessions · ${res.filesSaved} files · ${res.panoptoSaved} Panopto · ${res.syncedToVaultCount} synced`,
+      result: 'Done',
+      ts: Date.now(),
+    });
+    broadcastState();
+  } catch (err) {
+    state.status = 'error';
+    state.errorMessage = err instanceof Error ? err.message : String(err);
     broadcastState();
   } finally {
     grabRunning = false;
@@ -987,6 +1164,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       return;
     }
 
+    if (msg.type === 'COPILOT_GRAB_WEEK') {
+      void runWeeklyBatchJob({
+        sessions: Array.isArray(msg.sessions) ? msg.sessions : [],
+        weekLabel: String(msg.weekLabel || 'Selected Week'),
+        semesterTerm: String(msg.semesterTerm || 'winter-2027'),
+        resumeIndex: 0,
+        pendingBridgeJobIds: [],
+      });
+      sendResponse({ ok: true, state });
+      return;
+    }
+
     if (msg.type === 'COPILOT_START') {
       if (!state.targetTabId) await pickActiveBrowserTab();
       await refreshTargetTabMeta();
@@ -1065,6 +1254,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
     if (msg.type === 'COPILOT_RESUME') {
       if (state.status === 'paused' || state.status === 'need_human' || state.status === 'error') {
+        if (state.lastEngine === 'zero_quota_week_batch' && pendingBatchJob) {
+          void runWeeklyBatchJob(pendingBatchJob);
+          sendResponse({ ok: true, state });
+          return;
+        }
         if (state.lastEngine === 'zero_quota_grabber') {
           void runElentraGrabJob();
           sendResponse({ ok: true, state });
@@ -1130,6 +1324,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.type === 'COPILOT_STOP') {
       const prevTab = state.targetTabId;
       grabAbortRequested = true;
+      pendingBatchJob = null;
       stopKeepaliveHeartbeat();
       state.status = 'idle';
       state.grabProgress = null;
