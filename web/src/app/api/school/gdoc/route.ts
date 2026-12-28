@@ -669,6 +669,11 @@ CRITICAL ORGANIZATION & CLARITY RULES (EMULATE MAGGIE'S MED NOTES):
         }
       }
 
+      const auditCounts = (ankiAuditSummary as { counts?: { auditedNotes?: number; totalIndexedCards?: number } } | null)?.counts;
+      const auditCoverageSuffix = ankiAuditSummary?.success
+        ? ` + Anki audit read ${auditCounts?.auditedNotes || 0}/${(auditCounts?.totalIndexedCards || 0).toLocaleString()} indexed cards & staged results in Approval Inbox!`
+        : '!';
+
       return NextResponse.json({
         success: true,
         headingOnly: headingOnlyNoFiles,
@@ -682,9 +687,9 @@ CRITICAL ORGANIZATION & CLARITY RULES (EMULATE MAGGIE'S MED NOTES):
           ? `Created heading & Quick Jump link for "${headingTitle}" in Google Doc (${targetTab.tabTitle}) — no files attached, ready for you to type your own notes!${
               splitNotice ? ` ${splitNotice}` : ''
             }`
-          : `Wrote "${headingTitle}" into Google Doc (${targetTab.tabTitle}) using ${modelUsed}${
-              ankiAuditSummary?.success ? ' + staged Anki deck audit in Approval Inbox!' : '!'
-            }${splitNotice ? ` ${splitNotice}` : ''}`,
+          : `Wrote "${headingTitle}" into Google Doc (${targetTab.tabTitle}) using ${modelUsed}${auditCoverageSuffix}${
+              splitNotice ? ` ${splitNotice}` : ''
+            }`,
       });
     }
 
@@ -1186,7 +1191,7 @@ CRITICAL ORGANIZATION & CLARITY RULES (EMULATE MAGGIE'S MED NOTES):
         success: true,
         ...auditJson,
         redHighlightCount: combinedRed.length,
-        message: `Smart Post-Edit Diff staged (${combinedRed.length} red highlights scanned): ${auditJson.counts?.edits || 0} in-place edit(s), ${auditJson.counts?.unsuspend || 0} unsuspend(s), ${auditJson.counts?.outdated || 0} low-yield flag(s), and ${auditJson.counts?.newCards || 0} true-gap card(s) in /school?tab=anki Approval Inbox!`,
+        message: `Smart Post-Edit Diff staged (${combinedRed.length} red highlights · read ${auditJson.counts?.auditedNotes || 0}/${(auditJson.counts?.totalIndexedCards || 0).toLocaleString()} indexed cards): ${auditJson.counts?.edits || 0} in-place edit(s), ${auditJson.counts?.unsuspend || 0} unsuspend(s), ${auditJson.counts?.outdated || 0} irrelevant/low-yield (Suspend/Delete), and ${auditJson.counts?.newCards || 0} gap card(s) in /school?tab=anki Approval Inbox!`,
       });
     }
 

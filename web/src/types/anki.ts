@@ -9,6 +9,38 @@ export interface AnkiDeckBreakdown {
   leechCards: number;
 }
 
+export interface AnkiRootDeckSummary {
+  rootDeck: string;
+  subdeckCount: number;
+  totalCards: number;
+  activeCards: number;
+  suspendedCards: number;
+  archived: boolean;
+}
+
+export interface AnkiSemesterIndexSummary {
+  activeSemesterLabel: string;
+  currentSemesterTotal: number;
+  currentSemesterActive: number;
+  currentSemesterSuspended: number;
+  archivedTotal: number;
+  archivedActive: number;
+  archivedSuspended: number;
+  rootDecks: AnkiRootDeckSummary[];
+}
+
+export interface AuditCoverageStats {
+  totalIndexedCards: number;
+  totalUniqueNotes: number;
+  activeCards: number;
+  suspendedCards: number;
+  cardsSentToAi: number;
+  duplicateCheckedPool: number;
+  archivedCardsExcluded: number;
+  deckFilterUsed: string;
+  decksRead: Array<{ deck: string; count: number }>;
+}
+
 export interface AnkiForecastPoint {
   dayOffset: number;
   date: string; // YYYY-MM-DD
@@ -140,6 +172,7 @@ export interface StagedOutdatedCardRef {
   reason: string;
   suggestedTag: 'not_this_year' | 'low_yield';
   defaultAction: 'suspend' | 'delete';
+  currentlySuspended?: boolean;
 }
 
 export interface AnkiProposal {
@@ -161,6 +194,7 @@ export interface AnkiProposal {
     edits?: StagedCardEditDiff[];
     outdated?: StagedOutdatedCardRef[];
     sessionTitle?: string;
+    auditCoverage?: AuditCoverageStats;
   };
   reasoning: string;
   status: 'pending' | 'approved' | 'rejected';

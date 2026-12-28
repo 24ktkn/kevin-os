@@ -46,7 +46,7 @@ export default function WeeklyPrepWizardModal({
   const [doAnkiAudit, setDoAnkiAudit] = useState(false);
   const [doGenerateOc, setDoGenerateOc] = useState(false);
   const [doScheduleCalendar, setDoScheduleCalendar] = useState(true);
-  const [targetAnkiDeck, setTargetAnkiDeck] = useState('FoM');
+  const [targetAnkiDeck, setTargetAnkiDeck] = useState('PoM1');
 
   const [running, setRunning] = useState(false);
   const [logs, setLogs] = useState<StepLog[]>([]);

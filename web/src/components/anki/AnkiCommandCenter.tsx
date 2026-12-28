@@ -24,11 +24,13 @@ import {
 import {
   AnkiActionItem,
   AnkiDailyStats,
+  AnkiSemesterIndexSummary,
   AnkiSyncState,
   BiometricsRetentionInsights,
   ExamPacingProjection,
   ExamTarget,
 } from '@/types/anki';
+import { isArchivedSemesterAnkiDeck } from '@/lib/schulich-curriculum';
 import AnkiCharts from '@/components/anki/AnkiCharts';
 import AnkiReviewer from '@/components/anki/AnkiReviewer';
 import AnkiCardBrowser from '@/components/anki/AnkiCardBrowser';
@@ -92,6 +94,7 @@ export default function AnkiCommandCenter({
   });
   const [examProjections, setExamProjections] = useState<ExamPacingProjection[]>([]);
   const [taperStatus, setTaperStatus] = useState<ExamTaperStatus | null>(null);
+  const [semesterIndexSummary, setSemesterIndexSummary] = useState<AnkiSemesterIndexSummary | null>(null);
   const [studyDeck, setStudyDeck] = useState<string>('ALL');
 
   const [schedulingAnki, setSchedulingAnki] = useState(false);
@@ -119,6 +122,7 @@ export default function AnkiCommandCenter({
         if (data.biometricsInsights) setBiometricsInsights(data.biometricsInsights);
         setExamProjections(data.examProjections || []);
         setTaperStatus(data.taperStatus || null);
+        setSemesterIndexSummary(data.semesterIndexSummary || null);
       }
     } catch (err) {
       console.error('Failed to load Anki stats:', err);
@@ -134,7 +138,21 @@ export default function AnkiCommandCenter({
     return () => clearTimeout(t);
   }, [loadStats]);
 
-  const availableDecks = (today?.deck_breakdown || []).map((d) => d.deck);
+  const availableDecks = (today?.deck_breakdown || [])
+    .map((d) => d.deck)
+    .sort((a, b) => {
+      const aArch = isArchivedSemesterAnkiDeck(a);
+      const bArch = isArchivedSemesterAnkiDeck(b);
+      if (aArch !== bArch) return aArch ? 1 : -1;
+      return a.localeCompare(b);
+    });
+
+  const activeDefaultDeck =
+    syncState?.default_deck &&
+    syncState.default_deck !== 'Schulich' &&
+    !isArchivedSemesterAnkiDeck(syncState.default_deck)
+      ? syncState.default_deck
+      : semesterIndexSummary?.rootDecks.find((r) => !r.archived)?.rootDeck || 'PoM1';
 
   const handleAutoScheduleAnki = async (commit: boolean) => {
     setSchedulingAnki(true);
@@ -604,7 +622,7 @@ export default function AnkiCommandCenter({
         {activeTab === 'browser' && (
           <AnkiCardBrowser
             availableDecks={availableDecks}
-            defaultDeck={syncState?.default_deck || 'Schulich'}
+            defaultDeck={activeDefaultDeck}
             onCardsMutated={() => loadStats()}
           />
         )}
@@ -612,7 +630,11 @@ export default function AnkiCommandCenter({
         {activeTab === 'ai' && (
           <AnkiAiStudio
             availableDecks={availableDecks}
-            defaultDeck={syncState?.default_deck || 'Schulich'}
+            defaultDeck={activeDefaultDeck}
+            syncState={syncState}
+            bridgeOnline={bridgeOnline}
+            semesterIndexSummary={semesterIndexSummary}
+            onTriggerSync={handleTriggerSync}
             onInboxChanged={() => loadStats()}
           />
         )}

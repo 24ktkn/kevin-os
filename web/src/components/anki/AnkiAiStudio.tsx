@@ -6,6 +6,7 @@ import {
   Bot,
   Check,
   CheckCircle2,
+  Database,
   Image as ImageIcon,
   Inbox,
   PauseCircle,
@@ -15,10 +16,14 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Wifi,
+  WifiOff,
   X,
 } from 'lucide-react';
 import {
   AnkiProposal,
+  AnkiSemesterIndexSummary,
+  AnkiSyncState,
   StagedCardMatchRef,
   StagedNewCardDraft,
 } from '@/types/anki';
@@ -27,16 +32,37 @@ import { SchoolSession } from '@/types/school';
 interface AnkiAiStudioProps {
   availableDecks: string[];
   defaultDeck: string;
+  syncState?: AnkiSyncState | null;
+  bridgeOnline?: boolean;
+  semesterIndexSummary?: AnkiSemesterIndexSummary | null;
+  onTriggerSync?: () => Promise<void> | void;
   onInboxChanged: () => void;
 }
 
 type OutdatedDecision = 'suspend' | 'delete' | 'keep';
 
+function formatSyncTimestamp(iso?: string | null): string {
+  if (!iso) return 'Never synced yet';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return 'Unknown';
+  const diffMins = Math.round((Date.now() - dt.getTime()) / 60_000);
+  if (diffMins < 1) return 'Just now';
+  if (diffMins < 60) return `${diffMins}m ago`;
+  const diffHrs = Math.round(diffMins / 60);
+  if (diffHrs < 24) return `${diffHrs}h ago`;
+  return dt.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+
 export default function AnkiAiStudio({
   availableDecks,
   defaultDeck,
+  syncState,
+  bridgeOnline = false,
+  semesterIndexSummary,
+  onTriggerSync,
   onInboxChanged,
 }: AnkiAiStudioProps) {
+  const [syncingNow, setSyncingNow] = useState(false);
   const [proposals, setProposals] = useState<AnkiProposal[]>([]);
   const [loadingInbox, setLoadingInbox] = useState(true);
   const [busyProposalId, setBusyProposalId] = useState<string | null>(null);
@@ -51,7 +77,8 @@ export default function AnkiAiStudio({
   // In-House Schulich Deck Slide Auditor state
   const [sessions, setSessions] = useState<SchoolSession[]>([]);
   const [auditSessionId, setAuditSessionId] = useState('');
-  const [auditDeck, setAuditDeck] = useState(defaultDeck || 'FoM');
+  // Blank = search ALL indexed Winter 2027 (PoM1*) decks while automatically excluding archived Fall FoM decks
+  const [auditDeck, setAuditDeck] = useState('');
   const [auditRawSlides, setAuditRawSlides] = useState('');
   const [auditCap, setAuditCap] = useState(65);
   const [runningAudit, setRunningAudit] = useState(false);
@@ -60,7 +87,7 @@ export default function AnkiAiStudio({
   // Direct Quick Matcher & Gap Card Generator state
   const [sourceTitle, setSourceTitle] = useState('');
   const [sourceText, setSourceText] = useState('');
-  const [targetDeck, setTargetDeck] = useState(defaultDeck || 'Schulich');
+  const [targetDeck, setTargetDeck] = useState(defaultDeck || 'PoM1');
   const [modelName, setModelName] = useState<'Cloze' | 'Basic'>('Cloze');
   const [runningMatch, setRunningMatch] = useState(false);
   const [matchedSuspended, setMatchedSuspended] = useState<StagedCardMatchRef[]>([]);
@@ -105,13 +132,29 @@ export default function AnkiAiStudio({
 
   useEffect(() => {
     void loadProposals();
-    fetch('/api/school/sessions?semester=all')
+    fetch('/api/school/sessions?semester=winter-2027')
       .then((r) => r.json())
       .then((d) => {
         if (d.success && Array.isArray(d.sessions)) setSessions(d.sessions);
       })
       .catch(() => {});
   }, [loadProposals]);
+
+  useEffect(() => {
+    if (defaultDeck && targetDeck === 'Schulich') {
+      setTargetDeck(defaultDeck);
+    }
+  }, [defaultDeck, targetDeck]);
+
+  const handleManualSync = async () => {
+    if (!onTriggerSync || syncingNow) return;
+    setSyncingNow(true);
+    try {
+      await onTriggerSync();
+    } finally {
+      setSyncingNow(false);
+    }
+  };
 
   const handleRunDeckAudit = async () => {
     if (!auditSessionId && !auditRawSlides.trim()) {
@@ -139,7 +182,11 @@ export default function AnkiAiStudio({
         return;
       }
       setAuditFeedback(
-        `✅ Audited ${data.counts?.auditedNotes || 0} notes (${data.modelUsed}): staged ${data.counts?.edits || 0} edits, ${data.counts?.outdated || 0} outdated cards (suspend/delete), and ${data.counts?.newCards || 0} gap cards in your Approval Inbox above!`
+        `✅ Read ${data.counts?.auditedNotes || 0} closest notes out of ${(
+          data.counts?.totalIndexedCards ||
+          data.auditCoverage?.totalIndexedCards ||
+          0
+        ).toLocaleString()} indexed Winter 2027 cards (${data.modelUsed}): staged ${data.counts?.edits || 0} in-place edit(s), ${data.counts?.unsuspend || 0} unsuspend(s), ${data.counts?.outdated || 0} irrelevant/outdated (Suspend/Delete Inbox), and ${data.counts?.newCards || 0} duplicate-checked gap card(s) above!`
       );
       setAuditRawSlides('');
       await loadProposals();
@@ -206,7 +253,7 @@ export default function AnkiAiStudio({
           mode,
           sourceTitle: sourceTitle.trim(),
           sourceText: sourceText.trim(),
-          targetDeck: targetDeck.trim() || 'Schulich',
+          targetDeck: targetDeck.trim() || defaultDeck || 'PoM1',
           modelName,
           maxMatches: 25,
           maxCards: 8,
@@ -219,8 +266,8 @@ export default function AnkiAiStudio({
         setSelectedMatchIds(new Set(matches.filter((m) => (m.matchScore || 0) >= 40).map((m) => m.cardId)));
         setGeneratedCards((data.draftCards || []) as StagedNewCardDraft[]);
         setStudioMsg(
-          `Found ${matches.length} matching suspended card(s)${
-            mode === 'both' ? ` and drafted ${(data.draftCards || []).length} gap card(s)` : ''
+          `Read ${(data.totalIndexedCards || 0).toLocaleString()} indexed Winter 2027 Anki cards: found ${matches.length} matching suspended card(s)${
+            mode === 'both' ? ` and drafted ${(data.draftCards || []).length} duplicate-checked gap card(s)` : ''
           }.`
         );
       }
@@ -261,7 +308,7 @@ export default function AnkiAiStudio({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             action: 'add_note',
-            deckName: c.deckName || targetDeck || 'Schulich',
+            deckName: c.deckName || targetDeck || defaultDeck || 'PoM1',
             modelName: c.modelName || modelName,
             front: c.front,
             back: c.back,
@@ -279,8 +326,125 @@ export default function AnkiAiStudio({
     }
   };
 
+  const activeRootDecks = (semesterIndexSummary?.rootDecks || []).filter((d) => !d.archived);
+  const archivedRootDecks = (semesterIndexSummary?.rootDecks || []).filter((d) => d.archived);
+  const hasCurrentSemesterCards = (semesterIndexSummary?.currentSemesterTotal || 0) > 0;
+
   return (
     <div className="space-y-6">
+      {/* SECTION 0: Live Indexed Winter 2027 Anki Coverage Proof (Verifies Exactly What Kevin-OS Reads!) */}
+      <div
+        className={`rounded-2xl border p-4 sm:p-5 space-y-3 ${
+          hasCurrentSemesterCards
+            ? 'border-emerald-500/35 bg-gradient-to-br from-[#0E1B19] via-[#10131C] to-[#0E1320]'
+            : 'border-amber-500/40 bg-gradient-to-br from-[#1C160E] via-[#141218] to-[#121218]'
+        }`}
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <div
+              className={`h-9 w-9 rounded-xl border flex items-center justify-center shrink-0 ${
+                hasCurrentSemesterCards
+                  ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                  : 'bg-amber-500/15 border-amber-500/35 text-amber-300'
+              }`}
+            >
+              <Database className="h-4.5 w-4.5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold text-white">
+                  Live Anki Decks Read by Kevin-OS AI
+                </h3>
+                <span
+                  className={`inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full border ${
+                    bridgeOnline
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                      : 'bg-zinc-900 text-amber-300 border-amber-500/30'
+                  }`}
+                >
+                  {bridgeOnline ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
+                  {bridgeOnline ? 'AnkiConnect Live' : 'Anki Desktop Offline'}
+                </span>
+                <span className="text-[10px] font-mono text-zinc-400">
+                  Last full card sync: {formatSyncTimestamp(syncState?.last_full_sync_at)}
+                </span>
+              </div>
+              <p className="text-xs text-zinc-300 mt-1">
+                {hasCurrentSemesterCards ? (
+                  <>
+                    <span className="text-emerald-300 font-semibold">
+                      {(semesterIndexSummary?.currentSemesterTotal || 0).toLocaleString()} Winter 2027 cards indexed
+                    </span>{' '}
+                    ({(semesterIndexSummary?.currentSemesterActive || 0).toLocaleString()} active ·{' '}
+                    {(semesterIndexSummary?.currentSemesterSuspended || 0).toLocaleString()} suspended)
+                    {(semesterIndexSummary?.archivedTotal || 0) > 0 && (
+                      <span className="text-zinc-400">
+                        {' '}
+                        · {(semesterIndexSummary?.archivedTotal || 0).toLocaleString()} archived Fall 2026 (FoM) cards automatically ignored
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <span className="text-amber-200">
+                    No Winter 2027 (PoM1) cards indexed yet — open Anki Desktop with Kevin-OS Desktop running to auto-sync in ~25s before generating AI cards.
+                  </span>
+                )}
+              </p>
+            </div>
+          </div>
+
+          {onTriggerSync && (
+            <button
+              type="button"
+              onClick={handleManualSync}
+              disabled={syncingNow}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-zinc-200 transition cursor-pointer shrink-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncingNow ? 'animate-spin text-emerald-400' : 'text-emerald-400'}`} />
+              <span>{syncingNow ? 'Syncing...' : 'Sync Anki Now'}</span>
+            </button>
+          )}
+        </div>
+
+        {activeRootDecks.length > 0 && (
+          <div className="flex flex-wrap gap-2">
+            {activeRootDecks.map((d) => (
+              <div
+                key={d.rootDeck}
+                className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-emerald-950/35 border border-emerald-500/30 text-[11px]"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                <span className="font-mono font-semibold text-white">{d.rootDeck}</span>
+                <span className="text-emerald-200 font-mono">
+                  {d.totalCards.toLocaleString()} cards
+                </span>
+                <span className="text-zinc-400">
+                  ({d.activeCards.toLocaleString()} active · {d.suspendedCards.toLocaleString()} susp
+                  {d.subdeckCount > 1 ? ` · ${d.subdeckCount} subdecks` : ''})
+                </span>
+              </div>
+            ))}
+            {archivedRootDecks.map((d) => (
+              <div
+                key={d.rootDeck}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-zinc-900/80 border border-zinc-800 text-[11px] text-zinc-500"
+                title="Excluded automatically from Winter 2027 AI card generation, audits, and quizzing"
+              >
+                <PauseCircle className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
+                <span className="font-mono line-through">{d.rootDeck}</span>
+                <span>({d.totalCards.toLocaleString()} archived · ignored)</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <p className="text-[11px] text-zinc-400 leading-relaxed">
+          Every Slide Audit &amp; Gap Card run reads these indexed Winter 2027 cards (active + suspended), blocks duplicates across all{' '}
+          {(semesterIndexSummary?.currentSemesterTotal || 0).toLocaleString()} cards, unlocks matching suspended cards instead of recreating them, and routes irrelevant/not-this-year cards to the Deletion &amp; Suspend Inbox below.
+        </p>
+      </div>
+
       {/* SECTION 1: 1-Click Approval Inbox (With Side-by-Side Slide Audit Diffs + Suspend/Delete Toggles) */}
       <div className="rounded-2xl border border-indigo-500/35 bg-gradient-to-br from-[#141425] via-[#121218] to-[#0E131D] p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -380,6 +544,38 @@ export default function AnkiAiStudio({
                   {/* DECK AUDIT DIFF VIEW */}
                   {prop.proposal_type === 'deck_audit' && (
                     <div className="space-y-4">
+                      {/* Verified Anki Coverage Proof Strip */}
+                      {prop.payload?.auditCoverage && (
+                        <div className="p-3 rounded-xl bg-emerald-950/25 border border-emerald-500/30 space-y-1.5 text-[11px]">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-emerald-300 flex items-center gap-1.5">
+                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                              Verified Anki Context Read: {prop.payload.auditCoverage.cardsSentToAi} closest notes checked out of{' '}
+                              {prop.payload.auditCoverage.totalIndexedCards.toLocaleString()} indexed cards
+                            </span>
+                            <span className="font-mono text-[10px] text-emerald-200/80">
+                              Duplicate-checked vs. all {prop.payload.auditCoverage.duplicateCheckedPool.toLocaleString()} cards
+                              {prop.payload.auditCoverage.archivedCardsExcluded > 0
+                                ? ` · ${prop.payload.auditCoverage.archivedCardsExcluded.toLocaleString()} Fall FoM excluded`
+                                : ''}
+                            </span>
+                          </div>
+                          {prop.payload.auditCoverage.decksRead.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-zinc-300">
+                              <span className="text-zinc-500">Decks scanned:</span>
+                              {prop.payload.auditCoverage.decksRead.map((dr) => (
+                                <span
+                                  key={dr.deck}
+                                  className="font-mono px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/25 text-emerald-200"
+                                >
+                                  {dr.deck} ({dr.count})
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                       {/* 0. Matching Suspended In-House Cards to Unsuspend */}
                       {(prop.payload?.matches || []).length > 0 && (
                         <div className="space-y-2">
@@ -487,12 +683,12 @@ export default function AnkiAiStudio({
                         </div>
                       )}
 
-                      {/* 2. Outdated / Not Tested / Low-Yield Cards (Suspend OR Permanent Delete!) */}
+                      {/* 2. Irrelevant / Outdated / Not-Tested Deletion & Suspend Inbox */}
                       {(prop.payload?.outdated || []).length > 0 && (
                         <div className="space-y-2">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="text-[11px] font-bold uppercase tracking-wider text-amber-300">
-                              Outdated / Not-Tested Cards ({(prop.payload.outdated || []).length}) — Choose Suspend or Delete
+                              Irrelevant / Outdated Deletion &amp; Suspend Inbox ({(prop.payload.outdated || []).length}) — Local Backup Saved Before Delete
                             </span>
                             <div className="flex items-center gap-1.5 text-[10px]">
                               <button
@@ -517,6 +713,17 @@ export default function AnkiAiStudio({
                               >
                                 All Delete
                               </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const next: Record<number, OutdatedDecision> = {};
+                                  for (const o of prop.payload.outdated || []) next[o.cardId] = 'keep';
+                                  setAuditOutdatedDecisions((p) => ({ ...p, [prop.id]: next }));
+                                }}
+                                className="px-2 py-0.5 rounded bg-zinc-800 text-zinc-300 border border-zinc-700 cursor-pointer"
+                              >
+                                All Keep
+                              </button>
                             </div>
                           </div>
                           <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
@@ -528,10 +735,20 @@ export default function AnkiAiStudio({
                                   className="p-2.5 rounded-xl bg-[#14141F] border border-zinc-800 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2"
                                 >
                                   <div className="min-w-0 flex-1">
-                                    <div className="text-white line-clamp-1">{od.frontSnippet}</div>
-                                    <div className="text-[10px] text-zinc-400 mt-0.5">
-                                      <span className="font-mono text-amber-300 mr-1.5">#{od.suggestedTag}</span>
-                                      {od.reason}
+                                    <div className="text-white line-clamp-2">{od.frontSnippet}</div>
+                                    <div className="text-[10px] text-zinc-400 mt-0.5 flex flex-wrap items-center gap-1.5">
+                                      <span className="font-mono text-amber-300">#{od.suggestedTag}</span>
+                                      <span className="font-mono text-indigo-300">{od.deckName}</span>
+                                      <span
+                                        className={`px-1.5 py-0.2 rounded font-mono ${
+                                          od.currentlySuspended
+                                            ? 'bg-zinc-800 text-zinc-400'
+                                            : 'bg-emerald-500/15 text-emerald-300'
+                                        }`}
+                                      >
+                                        {od.currentlySuspended ? 'Already Suspended' : 'Active'}
+                                      </span>
+                                      <span>· {od.reason}</span>
                                     </div>
                                   </div>
                                   <div className="flex items-center gap-1 shrink-0">
@@ -630,8 +847,15 @@ export default function AnkiAiStudio({
                                         <ImageIcon className="h-3 w-3" /> Attaches {c.slideLabel}
                                       </div>
                                     )}
-                                    {c.duplicateWarning && (
-                                      <div className="text-amber-300 text-[10px]">⚠️ {c.duplicateWarning}</div>
+                                    {c.duplicateWarning ? (
+                                      <div className="text-amber-300 text-[10px] flex items-center gap-1">
+                                        <AlertTriangle className="h-3 w-3 shrink-0" />
+                                        <span>{c.duplicateWarning}</span>
+                                      </div>
+                                    ) : (
+                                      <div className="text-emerald-400/80 text-[10px]">
+                                        ✓ Duplicate-checked against all indexed Winter 2027 cards · Target: {c.deckName}
+                                      </div>
                                     )}
                                   </div>
                                 </label>
@@ -742,12 +966,12 @@ export default function AnkiAiStudio({
             </select>
           </div>
           <div>
-            <label className="text-zinc-400 block mb-1">In-House Anki Deck to Audit</label>
+            <label className="text-zinc-400 block mb-1">In-House Anki Deck Filter (optional)</label>
             <input
               list="audit-decks-list"
               value={auditDeck}
               onChange={(e) => setAuditDeck(e.target.value)}
-              placeholder="e.g. FoM::Week 04 or KevinOS_Sandbox_Test"
+              placeholder="Blank = ALL Winter 2027 PoM1* decks (or e.g. PoM1::Block 1::Week 1)"
               className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-white"
             />
             <datalist id="audit-decks-list">
@@ -949,6 +1173,16 @@ export default function AnkiAiStudio({
                 <div key={idx} className="p-3 rounded-xl bg-[#0F1017] border border-cyan-500/25 text-xs space-y-1">
                   <div className="text-white">{c.front}</div>
                   {c.extra && <div className="text-zinc-400">Extra: {c.extra}</div>}
+                  {c.duplicateWarning ? (
+                    <div className="text-amber-300 flex items-center gap-1 text-[10px]">
+                      <AlertTriangle className="h-3 w-3 shrink-0" />
+                      <span>{c.duplicateWarning}</span>
+                    </div>
+                  ) : (
+                    <div className="text-emerald-400/80 text-[10px]">
+                      ✓ Duplicate-checked against indexed Winter 2027 cards · Target: {c.deckName}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

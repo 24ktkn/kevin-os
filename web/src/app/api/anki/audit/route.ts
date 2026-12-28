@@ -7,9 +7,10 @@ import {
   stripClozeMarkup,
 } from '@/lib/anki-utils';
 import { parseGeminiJson, runGeminiInteraction } from '@/lib/gemini-client';
-import { isArchivedSemesterAnkiDeck } from '@/lib/schulich-curriculum';
+import { classifySchulichSession, isArchivedSemesterAnkiDeck } from '@/lib/schulich-curriculum';
 import {
   AnkiCard,
+  AuditCoverageStats,
   StagedCardEditDiff,
   StagedCardMatchRef,
   StagedNewCardDraft,
@@ -19,6 +20,35 @@ import { SlideAsset } from '@/types/school';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
+
+const AUDIT_STOPWORDS = new Set([
+  'about', 'above', 'after', 'again', 'against', 'also', 'anatomy', 'another', 'because', 'before',
+  'being', 'below', 'between', 'block', 'both', 'clinical', 'could', 'course', 'different', 'during',
+  'each', 'either', 'from', 'have', 'here', 'high', 'into', 'introduction', 'just', 'know', 'learning',
+  'lecture', 'like', 'make', 'many', 'medical', 'medicine', 'minutes', 'module', 'more', 'most', 'must',
+  'note', 'notes', 'objective', 'objectives', 'only', 'other', 'over', 'part', 'patient', 'patients',
+  'review', 'same', 'schulich', 'section', 'session', 'should', 'slide', 'slides', 'some', 'study',
+  'such', 'than', 'that', 'their', 'them', 'then', 'there', 'these', 'they', 'this', 'those', 'through',
+  'time', 'under', 'understand', 'very', 'week', 'well', 'what', 'when', 'where', 'which', 'while',
+  'will', 'with', 'within', 'without', 'would', 'year', 'your',
+]);
+
+function extractWeightedAuditKeywords(text: string, limit: number): string[] {
+  const counts = new Map<string, number>();
+  const words = text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .split(/\s+/);
+  for (const raw of words) {
+    const w = raw.replace(/^-+|-+$/g, '');
+    if (w.length < 4 || AUDIT_STOPWORDS.has(w) || /^\d+$/.test(w)) continue;
+    counts.set(w, (counts.get(w) || 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit)
+    .map(([w]) => w);
+}
 
 interface AuditAiOutput {
   summary?: string;
@@ -87,9 +117,10 @@ export async function POST(req: NextRequest) {
 
     // 1. Load existing cards from the target Schulich deck (both active AND suspended!)
     // Exclude archived prior-semester decks (FoM / FoM_CLim / FoM Johnny / Archive::*) unless explicitly requested in deckPrefix!
-    const { data: rawDeckCards, error: cErr } = await fetchAllAnkiCards<AnkiCard>(
+    let effectiveDeckFilter = deckPrefix;
+    let { data: rawDeckCards, error: cErr } = await fetchAllAnkiCards<AnkiCard>(
       'card_id, note_id, deck_name, model_name, front_html, front_text, back_text, extra_text, tags, suspended',
-      deckPrefix ? { deckPrefix } : {}
+      effectiveDeckFilter ? { deckPrefix: effectiveDeckFilter } : {}
     );
     if (cErr) {
       if (isMissingAnkiTableError(cErr)) {
@@ -97,13 +128,31 @@ export async function POST(req: NextRequest) {
       }
       return NextResponse.json({ success: false, error: 'Failed to load Anki cards.' }, { status: 500 });
     }
-    const explicitlyRequestedArchivedDeck = Boolean(deckPrefix && isArchivedSemesterAnkiDeck(deckPrefix));
+
+    // Guardrail: if a stale placeholder like "Schulich" matched 0 cards, fall back to ALL non-archived current-semester decks!
+    if (effectiveDeckFilter && rawDeckCards.length === 0 && !isArchivedSemesterAnkiDeck(effectiveDeckFilter)) {
+      const fallbackRes = await fetchAllAnkiCards<AnkiCard>(
+        'card_id, note_id, deck_name, model_name, front_html, front_text, back_text, extra_text, tags, suspended'
+      );
+      if (!fallbackRes.error && fallbackRes.data.length > 0) {
+        rawDeckCards = fallbackRes.data;
+        effectiveDeckFilter = '';
+      }
+    }
+
+    const explicitlyRequestedArchivedDeck = Boolean(
+      effectiveDeckFilter && isArchivedSemesterAnkiDeck(effectiveDeckFilter)
+    );
     const deckCards = explicitlyRequestedArchivedDeck
       ? rawDeckCards
       : rawDeckCards.filter((c) => !isArchivedSemesterAnkiDeck(c.deck_name));
+    const archivedCardsExcluded = Math.max(0, rawDeckCards.length - deckCards.length);
 
     // 2. Load this year's slides, slide thumbnails, Panopto signals, edited Google Doc notes & RED highlights
-    let sessionTitle = body.session_title || deckPrefix || 'Schulich Lecture';
+    let sessionTitle = body.session_title || effectiveDeckFilter || 'Schulich Lecture';
+    let sessionWeekNumber: number | null = null;
+    let sessionBlockHint = '';
+    let sessionIsAnatomy = /\banatomy\b/i.test(sessionTitle);
     let slideTextBlock = (body.raw_slides_text || '').trim();
     let editedNotesBlock = (body.edited_notes_text || '').trim();
     let redHighlights: string[] = Array.isArray(body.red_highlights)
@@ -114,7 +163,11 @@ export async function POST(req: NextRequest) {
 
     if (body.session_id) {
       const [sessRes, matRes, nbRes] = await Promise.all([
-        sb.from('school_sessions').select('title, session_code, category').eq('id', body.session_id).maybeSingle(),
+        sb
+          .from('school_sessions')
+          .select('title, session_code, category, week_number, session_date')
+          .eq('id', body.session_id)
+          .maybeSingle(),
         sb.from('school_materials').select('file_name, extracted_text, slides_json').eq('session_id', body.session_id),
         sb
           .from('school_notebooks')
@@ -123,6 +176,14 @@ export async function POST(req: NextRequest) {
           .maybeSingle(),
       ]);
       if (sessRes.data?.title) sessionTitle = sessRes.data.title;
+      if (sessRes.data) {
+        const placement = classifySchulichSession(sessRes.data.session_date, sessRes.data.title);
+        sessionWeekNumber = Number(sessRes.data.week_number) || placement.semesterWeekNumber || null;
+        sessionBlockHint = (placement.blockShortCode || placement.blockName || '').toLowerCase();
+        if (sessRes.data.category === 'anatomy' || /\banatomy\b/i.test(sessRes.data.title || '')) {
+          sessionIsAnatomy = true;
+        }
+      }
 
       const textParts: string[] = [];
       for (const m of matRes.data || []) {
@@ -170,34 +231,71 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Deduplicate existing cards by note_id & rank most relevant cards first when collection is large!
+    // Deduplicate existing cards by note_id & rank most relevant cards first across ALL Winter 2027 decks!
     const uniqueNotes = new Map<number, AnkiCard>();
     for (const c of deckCards) {
       if (!uniqueNotes.has(c.note_id)) uniqueNotes.set(c.note_id, c);
     }
 
-    const keywords = Array.from(
-      new Set(
-        `${sessionTitle} ${redHighlights.join(' ')} ${editedNotesBlock.slice(0, 1200)}`
-          .toLowerCase()
-          .replace(/[^a-z0-9\s]/g, ' ')
-          .split(/\s+/)
-          .filter((w) => w.length >= 4)
-      )
-    ).slice(0, 45);
+    const priorityKeywords = extractWeightedAuditKeywords(
+      `${sessionTitle} ${redHighlights.join(' ')}`,
+      25
+    );
+    const bodyKeywords = extractWeightedAuditKeywords(
+      `${slideTextBlock.slice(0, 6500)} ${editedNotesBlock.slice(0, 3500)} ${panoptoSignals.slice(0, 1500)}`,
+      45
+    ).filter((kw) => !priorityKeywords.includes(kw));
+
+    const weekRegex = sessionWeekNumber ? new RegExp(`\\bweek\\s*0?${sessionWeekNumber}\\b`, 'i') : null;
+    const blockWordMap: Record<string, RegExp> = {
+      cardio: /\b(cardio|cardiology|heart)\b/i,
+      resp: /\b(resp|respirology|lung|pulm)\b/i,
+      gi: /\b(gi|gastro|hepato|digestive)\b/i,
+      gu: /\b(gu|renal|uro|nephro|kidney)\b/i,
+    };
+    const blockRegex = blockWordMap[sessionBlockHint] || null;
 
     const rankedNotes = Array.from(uniqueNotes.values())
       .map((card) => {
-        const hay = `${card.front_text} ${card.extra_text} ${(card.tags || []).join(' ')}`.toLowerCase();
+        const deckLow = (card.deck_name || '').toLowerCase();
+        const hay = `${card.front_text} ${card.extra_text} ${(card.tags || []).join(' ')} ${deckLow}`.toLowerCase();
         let score = 0;
-        for (const kw of keywords) {
+        for (const kw of priorityKeywords) {
+          if (hay.includes(kw)) score += 3;
+        }
+        for (const kw of bodyKeywords) {
           if (hay.includes(kw)) score += 1;
         }
+        if (weekRegex && weekRegex.test(card.deck_name || '')) score += 2.5;
+        if (blockRegex && blockRegex.test(card.deck_name || '')) score += 1.25;
+        if (sessionIsAnatomy && /anatomy/i.test(card.deck_name || '')) score += 2;
         return { card, score };
       })
       .sort((a, b) => b.score - a.score)
-      .slice(0, 95)
+      .slice(0, 120)
       .map((x) => x.card);
+
+    // Build exact per-deck coverage telemetry so Kevin sees proof of every deck & card count read!
+    const decksReadMap = new Map<string, number>();
+    for (const rn of rankedNotes) {
+      decksReadMap.set(rn.deck_name, (decksReadMap.get(rn.deck_name) || 0) + 1);
+    }
+    const decksRead = Array.from(decksReadMap.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 8)
+      .map(([deck, count]) => ({ deck, count }));
+
+    const auditCoverage: AuditCoverageStats = {
+      totalIndexedCards: deckCards.length,
+      totalUniqueNotes: uniqueNotes.size,
+      activeCards: deckCards.filter((c) => !c.suspended).length,
+      suspendedCards: deckCards.filter((c) => c.suspended).length,
+      cardsSentToAi: rankedNotes.length,
+      duplicateCheckedPool: deckCards.length,
+      archivedCardsExcluded,
+      deckFilterUsed: effectiveDeckFilter || 'All Winter 2027 (PoM1*) decks',
+      decksRead,
+    };
 
     const activeCap = Math.min(120, Math.max(20, body.activeCap || 65));
     const isPostEdit = mode === 'post_edit_red';
@@ -223,7 +321,7 @@ Kevin just finished reviewing/annotating his Google Doc notes for this session a
 Your job is to perform a SMART DIFF against his existing Anki cards (both ACTIVE and SUSPENDED) — NEVER blindly duplicate or delete FSRS progress!
 
 SESSION: ${sessionTitle}
-TARGET DECK: ${deckPrefix || 'Schulich'}
+TARGET DECK: ${effectiveDeckFilter || decksRead[0]?.deck || 'PoM1'}
 ACTIVE CARD BUDGET CAP: ~${activeCap} cards/session
 
 SMART POST-EDIT DIFF RULES (ALL 4 CATEGORIES):
@@ -245,7 +343,7 @@ ${slideTextBlock ? `SLIDES / MATERIALS:\n${slideTextBlock.slice(0, 14000)}\n` : 
 ${panoptoSignals ? `PANOPTO SIGNALS:\n${panoptoSignals}\n` : ''}
 
 EXISTING ANKI NOTES IN DECK (${rankedNotes.length} closest matches shown):
-${existingPromptText.slice(0, 24000)}
+${existingPromptText.slice(0, 32000)}
 
 Return ONLY raw valid JSON matching this schema:
 {
@@ -287,7 +385,7 @@ Return ONLY raw valid JSON matching this schema:
       : `You are an expert Schulich Medicine Anki Deck Auditor comparing an existing in-house / upperclassman deck against THIS YEAR's lecture slides & Panopto exam signals.
 
 LECTURE: ${sessionTitle}
-TARGET DECK: ${deckPrefix || 'Schulich'}
+TARGET DECK: ${effectiveDeckFilter || decksRead[0]?.deck || 'PoM1'}
 ACTIVE CARD BUDGET CAP: ~${activeCap} cards/lecture
 
 AUDIT CHECKLIST:
@@ -311,7 +409,7 @@ ${(slideTextBlock || editedNotesBlock).slice(0, 30000)}
 ${panoptoSignals ? `PANOPTO SAID-OUT-LOUD SIGNALS:\n${panoptoSignals}\n` : ''}
 
 EXISTING ANKI NOTES IN DECK (${rankedNotes.length} shown):
-${existingPromptText.slice(0, 24000)}
+${existingPromptText.slice(0, 32000)}
 
 Return ONLY raw valid JSON matching this schema:
 {
@@ -360,7 +458,11 @@ Return ONLY raw valid JSON matching this schema:
     });
 
     const parsed = parseGeminiJson<AuditAiOutput>(aiRes.text);
-    const targetDeck = deckPrefix || 'Schulich';
+    const weekSubdeckMatch =
+      weekRegex && deckCards.length > 0
+        ? deckCards.find((c) => /^PoM1::/i.test(c.deck_name) && weekRegex.test(c.deck_name))?.deck_name
+        : undefined;
+    const targetDeck = effectiveDeckFilter || weekSubdeckMatch || decksRead[0]?.deck || 'PoM1';
 
     const stagedEdits: StagedCardEditDiff[] = [];
     for (const ed of parsed.edits || []) {
@@ -402,15 +504,22 @@ Return ONLY raw valid JSON matching this schema:
     const stagedOutdated: StagedOutdatedCardRef[] = [];
     for (const od of parsed.outdated || []) {
       const orig = uniqueNotes.get(Number(od.noteId));
-      if (!orig || orig.suspended) continue;
+      if (!orig) continue;
+      const suggestedTag = od.suggestedTag === 'low_yield' ? 'low_yield' : 'not_this_year';
+      // Already-suspended cards should still appear in the Deletion/Irrelevant Inbox when flagged `not_this_year` or `delete`,
+      // so Kevin can permanently clean irrelevant in-house cards (backed up locally before deletion!).
+      if (orig.suspended && suggestedTag !== 'not_this_year' && od.defaultAction !== 'delete') {
+        continue;
+      }
       stagedOutdated.push({
         cardId: orig.card_id,
         noteId: orig.note_id,
         deckName: orig.deck_name,
         frontSnippet: orig.front_text.slice(0, 220),
         reason: od.reason || 'Not covered in this year’s slides / not discussed',
-        suggestedTag: od.suggestedTag === 'low_yield' ? 'low_yield' : 'not_this_year',
+        suggestedTag,
         defaultAction: od.defaultAction === 'delete' ? 'delete' : 'suspend',
+        currentlySuspended: Boolean(orig.suspended),
       });
     }
 
@@ -447,8 +556,16 @@ Return ONLY raw valid JSON matching this schema:
       return NextResponse.json({
         success: true,
         proposal: null,
-        counts: { edits: 0, unsuspend: 0, outdated: 0, newCards: 0, auditedNotes: rankedNotes.length },
-        message: 'Your in-house deck already aligns cleanly with these notes — no changes needed!',
+        auditCoverage,
+        counts: {
+          edits: 0,
+          unsuspend: 0,
+          outdated: 0,
+          newCards: 0,
+          auditedNotes: rankedNotes.length,
+          totalIndexedCards: auditCoverage.totalIndexedCards,
+        },
+        message: `Verified against ${rankedNotes.length} closest notes (${auditCoverage.totalIndexedCards.toLocaleString()} indexed Winter 2027 cards) — your in-house deck already aligns cleanly with these notes!`,
       });
     }
 
@@ -471,10 +588,11 @@ Return ONLY raw valid JSON matching this schema:
           outdated: stagedOutdated,
           cards: stagedNewCards,
           sessionTitle,
+          auditCoverage,
         },
         reasoning:
           parsed.summary ||
-          `Audited ${rankedNotes.length} in-house cards against ${isPostEdit ? 'your edited Google Doc & red highlights' : "this year's slides"} (FSRS-safe: edits preserve card progress).`,
+          `Audited ${rankedNotes.length} closest notes out of ${auditCoverage.totalIndexedCards.toLocaleString()} indexed cards against ${isPostEdit ? 'your edited Google Doc & red highlights' : "this year's slides"} (FSRS-safe: edits preserve card progress).`,
         status: 'pending',
       })
       .select('*')
@@ -502,15 +620,17 @@ Return ONLY raw valid JSON matching this schema:
     return NextResponse.json({
       success: true,
       proposal,
+      auditCoverage,
       counts: {
         edits: stagedEdits.length,
         unsuspend: stagedUnsuspend.length,
         outdated: stagedOutdated.length,
         newCards: stagedNewCards.length,
         auditedNotes: rankedNotes.length,
+        totalIndexedCards: auditCoverage.totalIndexedCards,
       },
       modelUsed: aiRes.modelUsed,
-      message: `Staged Smart Diff in Approval Inbox: ${stagedEdits.length} in-place edit(s), ${stagedUnsuspend.length} unsuspend match(es), ${stagedOutdated.length} outdated/low-yield, and ${stagedNewCards.length} true-gap card(s).`,
+      message: `Read ${rankedNotes.length} closest notes out of ${auditCoverage.totalIndexedCards.toLocaleString()} indexed cards · Staged ${stagedEdits.length} in-place edit(s), ${stagedUnsuspend.length} unsuspend match(es), ${stagedOutdated.length} outdated/irrelevant (Suspend/Delete), and ${stagedNewCards.length} duplicate-checked gap card(s) in Approval Inbox.`,
     });
   } catch (err: unknown) {
     return NextResponse.json(

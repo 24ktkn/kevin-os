@@ -10,7 +10,15 @@ import {
 import { detectedExamToTarget, getDetectedElentraExams } from '@/lib/elentra-exams';
 import { getOsSettings } from '@/lib/habit-automations';
 import { getProductivityDateStr, getTodayDateStr } from '@/lib/date-utils';
-import { AnkiCard, AnkiDailyStats, AnkiSyncState, ExamTarget } from '@/types/anki';
+import { ACTIVE_COURSE_NAME, isArchivedSemesterAnkiDeck } from '@/lib/schulich-curriculum';
+import {
+  AnkiCard,
+  AnkiDailyStats,
+  AnkiRootDeckSummary,
+  AnkiSemesterIndexSummary,
+  AnkiSyncState,
+  ExamTarget,
+} from '@/types/anki';
 
 export const dynamic = 'force-dynamic';
 
@@ -78,6 +86,16 @@ export async function GET() {
         studyPlan: computeAnkiStudyPlan({ reviewDueRemaining: 0, learningRemaining: 0 }),
         biometricsInsights: computeBiometricsRetentionInsights([], []),
         examProjections: [],
+        semesterIndexSummary: {
+          activeSemesterLabel: `Winter 2027 (${ACTIVE_COURSE_NAME})`,
+          currentSemesterTotal: 0,
+          currentSemesterActive: 0,
+          currentSemesterSuspended: 0,
+          archivedTotal: 0,
+          archivedActive: 0,
+          archivedSuspended: 0,
+          rootDecks: [],
+        } satisfies AnkiSemesterIndexSummary,
       });
     }
 
@@ -118,7 +136,7 @@ export async function GET() {
       bridge_version: '1.0.0',
       auto_habit_rule: 'zero_review_learning',
       auto_habit_min_reviews: 50,
-      default_deck: 'Schulich',
+      default_deck: 'PoM1',
       default_model: 'Cloze',
       exam_targets: [],
     }) as AnkiSyncState;
@@ -152,6 +170,84 @@ export async function GET() {
       AnkiCard,
       'deck_name' | 'tags' | 'suspended' | 'queue' | 'due_date' | 'interval_days'
     >[];
+
+    // Live ground-truth per-root-deck index summary straight from `anki_cards` (active vs. suspended + current vs. archived semester)
+    const rootDeckAcc = new Map<
+      string,
+      {
+        rootDeck: string;
+        subdecks: Set<string>;
+        totalCards: number;
+        activeCards: number;
+        suspendedCards: number;
+        archived: boolean;
+      }
+    >();
+    let currentSemesterTotal = 0;
+    let currentSemesterActive = 0;
+    let currentSemesterSuspended = 0;
+    let archivedTotal = 0;
+    let archivedActive = 0;
+    let archivedSuspended = 0;
+
+    for (const c of cardsSlim) {
+      const fullDeck = String(c.deck_name || 'Default').trim();
+      const rootDeck = fullDeck.split('::')[0] || fullDeck;
+      const archived = isArchivedSemesterAnkiDeck(fullDeck);
+      const isSusp = Boolean(c.suspended);
+
+      if (archived) {
+        archivedTotal += 1;
+        if (isSusp) archivedSuspended += 1;
+        else archivedActive += 1;
+      } else {
+        currentSemesterTotal += 1;
+        if (isSusp) currentSemesterSuspended += 1;
+        else currentSemesterActive += 1;
+      }
+
+      const existing = rootDeckAcc.get(rootDeck);
+      if (existing) {
+        existing.subdecks.add(fullDeck);
+        existing.totalCards += 1;
+        if (isSusp) existing.suspendedCards += 1;
+        else existing.activeCards += 1;
+      } else {
+        rootDeckAcc.set(rootDeck, {
+          rootDeck,
+          subdecks: new Set([fullDeck]),
+          totalCards: 1,
+          activeCards: isSusp ? 0 : 1,
+          suspendedCards: isSusp ? 1 : 0,
+          archived,
+        });
+      }
+    }
+
+    const rootDecks: AnkiRootDeckSummary[] = Array.from(rootDeckAcc.values())
+      .map((r) => ({
+        rootDeck: r.rootDeck,
+        subdeckCount: r.subdecks.size,
+        totalCards: r.totalCards,
+        activeCards: r.activeCards,
+        suspendedCards: r.suspendedCards,
+        archived: r.archived,
+      }))
+      .sort((a, b) => {
+        if (a.archived !== b.archived) return a.archived ? 1 : -1;
+        return b.totalCards - a.totalCards;
+      });
+
+    const semesterIndexSummary: AnkiSemesterIndexSummary = {
+      activeSemesterLabel: `Winter 2027 (${ACTIVE_COURSE_NAME})`,
+      currentSemesterTotal,
+      currentSemesterActive,
+      currentSemesterSuspended,
+      archivedTotal,
+      archivedActive,
+      archivedSuspended,
+      rootDecks,
+    };
 
     const manualTargets: ExamTarget[] = Array.isArray(syncState.exam_targets)
       ? syncState.exam_targets
@@ -203,6 +299,7 @@ export async function GET() {
       biometricsInsights,
       examProjections,
       taperStatus,
+      semesterIndexSummary,
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Failed to load Anki stats';
