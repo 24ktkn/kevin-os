@@ -2,6 +2,12 @@ const KEVIN_OS_API = 'https://kevin-os-xr4m.vercel.app';
 const DESKTOP_BRIDGE_URL = 'http://127.0.0.1:43127';
 
 const PRESET_EXAMPLES = {
+  kevin_os: [
+    'What is on my calendar, tasks, and Anki due count today?',
+    'What has my sleep average and HRV been this week?',
+    'Summarize my latest emails from Schulich',
+    'What do my Cardiology notes say about cardiac electrical physiology?',
+  ],
   general: [
     'Summarize what is on this page right now',
     'Scroll down and summarize the top posts or comments here',
@@ -30,6 +36,16 @@ const els = {
   targetUrl: document.getElementById('targetUrl'),
   pickTabBtn: document.getElementById('pickTabBtn'),
   presetBtns: Array.from(document.querySelectorAll('.preset-btn')),
+  kevinOsPanel: document.getElementById('kevinOsPanel'),
+  osModeFullBtn: document.getElementById('osModeFullBtn'),
+  osModeVaultBtn: document.getElementById('osModeVaultBtn'),
+  osLiveVoiceBtn: document.getElementById('osLiveVoiceBtn'),
+  osSpeakToggleBtn: document.getElementById('osSpeakToggleBtn'),
+  osIncludeTabContext: document.getElementById('osIncludeTabContext'),
+  osVoiceStrip: document.getElementById('osVoiceStrip'),
+  osVoiceStatus: document.getElementById('osVoiceStatus'),
+  osStopSpeakBtn: document.getElementById('osStopSpeakBtn'),
+  osChatFeed: document.getElementById('osChatFeed'),
   elentraGrabCard: document.getElementById('elentraGrabCard'),
   grabModeTabBtn: document.getElementById('grabModeTabBtn'),
   grabModeWeekBtn: document.getElementById('grabModeWeekBtn'),
@@ -108,6 +124,13 @@ const els = {
 };
 
 let currentPreset = 'general';
+let osAssistantMode = 'os'; // 'os' | 'vault'
+let osChatHistory = [];
+let osAsking = false;
+let osLiveVoice = false;
+let osSpeakReplies = true;
+let osVoiceRec = null;
+let osSpeaking = false;
 let availableFolders = [];
 let allSessions = [];
 let bridgeOnline = false;
@@ -477,18 +500,31 @@ function setPreset(preset) {
   currentPreset = preset;
   els.presetBtns.forEach((b) => b.classList.toggle('active', b.dataset.preset === preset));
   els.researchDealsBtn.classList.toggle('hidden', preset !== 'shopping');
+  if (els.kevinOsPanel) {
+    els.kevinOsPanel.classList.toggle('hidden', preset !== 'kevin_os');
+  }
   if (preset !== 'elentra') forceShowAutoFile = false;
 
-  if (preset === 'general') {
+  if (preset === 'kevin_os') {
+    els.startBtn.textContent = osAssistantMode === 'vault' ? '🔒 Ask Study Vault' : '🧠 Ask Kevin-OS';
+    els.goalInput.placeholder =
+      osAssistantMode === 'vault'
+        ? 'Ask strictly from your Winter 2027 Schulich slides & Master Google Docs (or tap 🎙️ Live Voice)...'
+        : 'Ask anything about your calendar, mail, health stats, workouts, Anki, or Study Vault (or tap 🎙️ Live Voice)...';
+  } else if (preset === 'general') {
+    els.startBtn.textContent = '▶ Send / Act Live';
     els.goalInput.placeholder =
       'Ask anything or tell Co-Pilot what to do on this tab (e.g. "Click the 2nd YouTube video", "Scroll Reddit & summarize top comments", "What is this page saying?")...';
   } else if (preset === 'shopping') {
+    els.startBtn.textContent = '▶ Send / Act Live';
     els.goalInput.placeholder =
       'Enter what you want to buy or compare (e.g. "Walking pad with incline under $300 CAD" or "Sony WH-1000XM5 Canada deals + coupons")...';
   } else if (preset === 'download') {
+    els.startBtn.textContent = '▶ Send / Act Live';
     els.goalInput.placeholder =
       'Tell Co-Pilot which files to find and download into your chosen folder...';
   } else {
+    els.startBtn.textContent = '▶ Send / Act Live';
     els.goalInput.placeholder =
       'For Elentra/Rise/Panopto modules, click the green ⚡ 1-Click Grab button above (0 AI quota!) — or type a custom AI instruction here.';
   }
@@ -499,6 +535,213 @@ function setPreset(preset) {
   renderExampleChips();
   updateGrabCardVisibility();
   pushAutoFileConfig();
+}
+
+function cleanSpeechText(raw) {
+  return String(raw || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/[#*_`>~•⚡🔒📚🔴✅⚠️🧠]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stopOsSpeaking() {
+  if ('speechSynthesis' in window) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // ignore
+    }
+  }
+  osSpeaking = false;
+  if (els.osStopSpeakBtn) els.osStopSpeakBtn.classList.add('hidden');
+}
+
+function stopOsListening() {
+  if (osVoiceRec) {
+    try {
+      osVoiceRec.onend = null;
+      osVoiceRec.stop();
+    } catch {
+      // ignore
+    }
+    osVoiceRec = null;
+  }
+}
+
+function updateOsVoiceUi(statusText) {
+  if (!els.osVoiceStrip || !els.osVoiceStatus) return;
+  const show = osLiveVoice || osSpeaking || Boolean(statusText);
+  els.osVoiceStrip.classList.toggle('hidden', !show);
+  if (statusText) els.osVoiceStatus.textContent = statusText;
+  if (els.osLiveVoiceBtn) {
+    els.osLiveVoiceBtn.classList.toggle('mic-listening', osLiveVoice);
+    els.osLiveVoiceBtn.textContent = osLiveVoice ? '🔴 Live Voice On' : '🎙️ Live Voice';
+  }
+  if (els.osStopSpeakBtn) {
+    els.osStopSpeakBtn.classList.toggle('hidden', !osSpeaking);
+  }
+}
+
+function startOsVoiceListen() {
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SpeechRec) {
+    osLiveVoice = false;
+    updateOsVoiceUi('Speech mic unavailable in this window.');
+    return;
+  }
+  stopOsSpeaking();
+  stopOsListening();
+  const rec = new SpeechRec();
+  rec.lang = 'en-CA';
+  rec.interimResults = true;
+  rec.continuous = false;
+  osVoiceRec = rec;
+  let finalText = '';
+
+  rec.onstart = () => updateOsVoiceUi('🎙️ Listening... speak naturally');
+  rec.onresult = (ev) => {
+    let interim = '';
+    for (let i = ev.resultIndex; i < ev.results.length; i += 1) {
+      const t = ev.results[i]?.[0]?.transcript || '';
+      if (ev.results[i]?.isFinal) finalText += `${t} `;
+      else interim += t;
+    }
+    const preview = `${finalText}${interim}`.trim();
+    if (preview) updateOsVoiceUi(`🎙️ "${preview}"`);
+  };
+  rec.onerror = (ev) => {
+    osVoiceRec = null;
+    if (ev?.error === 'not-allowed') {
+      osLiveVoice = false;
+      updateOsVoiceUi('Mic permission blocked in Vivaldi.');
+    } else if (ev?.error === 'no-speech' && osLiveVoice && !osAsking) {
+      setTimeout(() => {
+        if (osLiveVoice && !osAsking) startOsVoiceListen();
+      }, 350);
+    }
+  };
+  rec.onend = () => {
+    osVoiceRec = null;
+    const spoken = finalText.trim();
+    if (spoken) {
+      void askKevinOsFromPanel(spoken, true);
+    } else if (osLiveVoice && !osAsking) {
+      setTimeout(() => {
+        if (osLiveVoice && !osAsking) startOsVoiceListen();
+      }, 400);
+    }
+  };
+  try {
+    rec.start();
+  } catch {
+    osVoiceRec = null;
+  }
+}
+
+function speakOsReply(text) {
+  if (!osSpeakReplies || !('speechSynthesis' in window)) {
+    if (osLiveVoice && !osAsking) setTimeout(() => startOsVoiceListen(), 300);
+    return;
+  }
+  const clean = cleanSpeechText(text);
+  if (!clean) return;
+  try {
+    window.speechSynthesis.cancel();
+    const spoken = clean.length > 900 ? `${clean.slice(0, 880)}... Full reply shown in panel.` : clean;
+    const u = new SpeechSynthesisUtterance(spoken);
+    u.lang = 'en-CA';
+    u.rate = 1.06;
+    const voices = window.speechSynthesis.getVoices() || [];
+    const pref =
+      voices.find((v) => /natural|neural|google us english|samantha|aria/i.test(v.name) && /^en/i.test(v.lang)) ||
+      voices.find((v) => /^en-(CA|US)/i.test(v.lang));
+    if (pref) u.voice = pref;
+    u.onstart = () => {
+      osSpeaking = true;
+      updateOsVoiceUi('🔊 Speaking answer aloud...');
+    };
+    u.onend = () => {
+      osSpeaking = false;
+      updateOsVoiceUi(osLiveVoice ? '🎙️ Ready...' : '');
+      if (osLiveVoice && !osAsking) setTimeout(() => startOsVoiceListen(), 300);
+    };
+    u.onerror = () => {
+      osSpeaking = false;
+      updateOsVoiceUi('');
+    };
+    window.speechSynthesis.speak(u);
+  } catch {
+    osSpeaking = false;
+  }
+}
+
+function renderOsChatFeed() {
+  if (!els.osChatFeed) return;
+  els.osChatFeed.innerHTML = '';
+  for (const m of osChatHistory.slice(-14)) {
+    const bubble = document.createElement('div');
+    bubble.className = `os-msg ${m.role === 'user' ? 'os-msg-user' : 'os-msg-ai'}`;
+    bubble.textContent = m.text;
+    els.osChatFeed.appendChild(bubble);
+  }
+  els.osChatFeed.scrollTop = els.osChatFeed.scrollHeight;
+}
+
+async function askKevinOsFromPanel(questionText, fromVoice = false) {
+  const q = String(questionText || '').trim();
+  if (!q || osAsking) return;
+  osAsking = true;
+  stopOsSpeaking();
+  els.startBtn.disabled = true;
+  if (osLiveVoice || fromVoice) updateOsVoiceUi('🧠 Querying Kevin-OS...');
+
+  osChatHistory.push({ role: 'user', text: q });
+  renderOsChatFeed();
+
+  const tabCtx =
+    els.osIncludeTabContext?.checked && latestTabUrl
+      ? `\n\n[Active Vivaldi tab context: "${latestTabTitle}" (${latestTabUrl})]`
+      : '';
+  const voiceHint =
+    fromVoice || osLiveVoice
+      ? '\n\n(Voice conversation active: keep the reply crisp, spoken-friendly, and direct.)'
+      : '';
+
+  try {
+    const res = await fetch(`${KEVIN_OS_API}/api/ai/assistant`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: `${q}${tabCtx}${voiceHint}`,
+        mode: osAssistantMode,
+        pathname: '/vivaldi-copilot',
+        history: osChatHistory.slice(-8, -1).map((m) => ({ role: m.role, text: m.text })),
+      }),
+    });
+    const data = await res.json();
+    const reply = data?.success ? String(data.reply || '').trim() : `⚠️ ${data?.error || 'Could not reach Kevin-OS.'}`;
+    osChatHistory.push({ role: 'assistant', text: reply });
+    renderOsChatFeed();
+    if (data?.success && (osLiveVoice || (fromVoice && osSpeakReplies))) {
+      speakOsReply(reply);
+    } else {
+      updateOsVoiceUi('');
+    }
+  } catch (err) {
+    osChatHistory.push({
+      role: 'assistant',
+      text: `⚠️ Network error: ${err instanceof Error ? err.message : String(err)}`,
+    });
+    renderOsChatFeed();
+    updateOsVoiceUi('');
+  } finally {
+    osAsking = false;
+    els.startBtn.disabled = false;
+  }
 }
 
 async function checkDesktopBridge() {
@@ -1122,12 +1365,63 @@ function launchGoalFromInput() {
     els.goalInput.focus();
     return;
   }
+  if (currentPreset === 'kevin_os') {
+    els.goalInput.value = '';
+    void askKevinOsFromPanel(goal, false);
+    return;
+  }
   void rpc({
     type: 'COPILOT_START',
     goal,
     preset: currentPreset,
     autoFileConfig: getSelectedAutoFileConfig(),
   }).then((r) => renderState(r?.state));
+}
+
+if (els.osModeFullBtn && els.osModeVaultBtn) {
+  els.osModeFullBtn.addEventListener('click', () => {
+    osAssistantMode = 'os';
+    els.osModeFullBtn.classList.add('active');
+    els.osModeVaultBtn.classList.remove('active');
+    setPreset('kevin_os');
+  });
+  els.osModeVaultBtn.addEventListener('click', () => {
+    osAssistantMode = 'vault';
+    els.osModeVaultBtn.classList.add('active');
+    els.osModeFullBtn.classList.remove('active');
+    setPreset('kevin_os');
+  });
+}
+
+if (els.osLiveVoiceBtn) {
+  els.osLiveVoiceBtn.addEventListener('click', () => {
+    if (osLiveVoice) {
+      osLiveVoice = false;
+      stopOsListening();
+      stopOsSpeaking();
+      updateOsVoiceUi('');
+      return;
+    }
+    osLiveVoice = true;
+    osSpeakReplies = true;
+    if (els.osSpeakToggleBtn) els.osSpeakToggleBtn.textContent = '🔊';
+    startOsVoiceListen();
+  });
+}
+
+if (els.osSpeakToggleBtn) {
+  els.osSpeakToggleBtn.addEventListener('click', () => {
+    osSpeakReplies = !osSpeakReplies;
+    els.osSpeakToggleBtn.textContent = osSpeakReplies ? '🔊' : '🔇';
+    if (!osSpeakReplies) stopOsSpeaking();
+  });
+}
+
+if (els.osStopSpeakBtn) {
+  els.osStopSpeakBtn.addEventListener('click', () => {
+    stopOsSpeaking();
+    if (osLiveVoice) startOsVoiceListen();
+  });
 }
 
 els.startBtn.addEventListener('click', launchGoalFromInput);

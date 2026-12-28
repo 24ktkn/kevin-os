@@ -36,11 +36,42 @@
       </section>
 
       <!-- Preset Selector -->
-      <section class="preset-row" role="tablist">
-        <button class="preset-btn active" data-preset="general">🤖 General</button>
+      <section class="preset-row preset-row-5" role="tablist">
+        <button class="preset-btn active" data-preset="general">🤖 Tab</button>
+        <button class="preset-btn" data-preset="kevin_os">🧠 OS</button>
         <button class="preset-btn" data-preset="elentra">🎓 Elentra</button>
         <button class="preset-btn" data-preset="shopping">🛒 Deals</button>
         <button class="preset-btn" data-preset="download">📁 File</button>
+      </section>
+
+      <!-- Unified Kevin-OS Assistant + Live 2-Way Voice Panel (Windows & MacBook!) -->
+      <section id="kevinOsPanel" class="card kevin-os-card hidden">
+        <div class="row-between">
+          <div class="grab-title-wrap">
+            <span class="section-label">🧠 KEVIN-OS BRAIN</span>
+            <div class="seg-toggle" role="tablist">
+              <button id="osModeFullBtn" class="seg-btn active" type="button">⚡ Full OS</button>
+              <button id="osModeVaultBtn" class="seg-btn" type="button">🔒 Vault Only</button>
+            </div>
+          </div>
+          <div class="action-row" style="gap:4px">
+            <button id="osLiveVoiceBtn" class="btn btn-voice btn-sm" type="button" title="Hands-free 2-way voice chat with Kevin-OS">
+              🎙️ Live Voice
+            </button>
+            <button id="osSpeakToggleBtn" class="btn btn-ghost btn-sm" type="button" title="Toggle spoken audio replies">
+              🔊
+            </button>
+          </div>
+        </div>
+        <label class="toggle-label sub-toggle">
+          <input type="checkbox" id="osIncludeTabContext" checked />
+          <span>Include current Vivaldi tab title &amp; URL as context</span>
+        </label>
+        <div id="osVoiceStrip" class="voice-strip hidden">
+          <span id="osVoiceStatus">🎙️ Listening...</span>
+          <button id="osStopSpeakBtn" class="btn btn-danger btn-sm hidden" type="button">Stop</button>
+        </div>
+        <div id="osChatFeed" class="os-chat-feed"></div>
       </section>
 
       <!-- Zero-Quota 1-Click Schulich Module / Whole-Week Grabber -->

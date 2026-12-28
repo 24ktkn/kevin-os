@@ -12,14 +12,61 @@ import {
   ExternalLink,
   Loader2,
   Lock,
+  Mic,
+  MicOff,
+  PhoneCall,
   RefreshCw,
   RotateCcw,
   Send,
   Sparkles,
+  Square,
   Trash2,
+  Volume2,
+  VolumeX,
   X,
   Zap,
 } from 'lucide-react';
+
+interface BrowserSpeechRecognition {
+  lang: string;
+  interimResults: boolean;
+  continuous: boolean;
+  onstart: (() => void) | null;
+  onend: (() => void) | null;
+  onerror: ((ev: { error?: string }) => void) | null;
+  onresult: ((ev: {
+    resultIndex: number;
+    results: ArrayLike<{
+      isFinal?: boolean;
+      0: { transcript: string };
+    }>;
+  }) => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+type BrowserSpeechRecognitionCtor = new () => BrowserSpeechRecognition;
+
+function getSpeechRecognitionCtor(): BrowserSpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as {
+    SpeechRecognition?: BrowserSpeechRecognitionCtor;
+    webkitSpeechRecognition?: BrowserSpeechRecognitionCtor;
+  };
+  return win.SpeechRecognition || win.webkitSpeechRecognition || null;
+}
+
+function cleanTextForSpeech(raw: string): string {
+  return raw
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/[#*_`>~•⚡🔒📚🔴✅⚠️]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 type AssistantMode = 'os' | 'vault';
 
@@ -147,9 +194,191 @@ export default function GlobalGeminiAssistant({
   const [sending, setSending] = useState(false);
   const [syncingGdoc, setSyncingGdoc] = useState(false);
   const [syncBanner, setSyncBanner] = useState<string | null>(null);
+  // Live 2-way Voice Conversation Mode (hands-free STT + spoken TTS + barge-in interrupt)
+  const [liveVoiceMode, setLiveVoiceMode] = useState(false);
+  const [speakReplies, setSpeakReplies] = useState(true);
+  const [isListening, setIsListening] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [liveTranscript, setLiveTranscript] = useState('');
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const liveVoiceModeRef = useRef(false);
+  const speakRepliesRef = useRef(true);
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const sendingRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    liveVoiceModeRef.current = liveVoiceMode;
+  }, [liveVoiceMode]);
+  useEffect(() => {
+    speakRepliesRef.current = speakReplies;
+  }, [speakReplies]);
+  useEffect(() => {
+    sendingRef.current = sending;
+  }, [sending]);
+
+  const stopSpeaking = () => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+    }
+    setIsSpeaking(false);
+  };
+
+  const stopListening = () => {
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.onend = null;
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+    }
+    setIsListening(false);
+    setLiveTranscript('');
+  };
+
+  const startVoiceListen = (autoLoop: boolean) => {
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      setVoiceError('Speech recognition is unavailable in this browser — try Vivaldi, Chrome, or Safari.');
+      setLiveVoiceMode(false);
+      return;
+    }
+    stopSpeaking();
+    stopListening();
+    setVoiceError(null);
+
+    const rec = new Ctor();
+    rec.lang = 'en-CA';
+    rec.interimResults = true;
+    rec.continuous = false;
+    recognitionRef.current = rec;
+
+    let finalSpoken = '';
+
+    rec.onstart = () => {
+      setIsListening(true);
+      setLiveTranscript('');
+    };
+
+    rec.onresult = (event) => {
+      let interim = '';
+      for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        const piece = event.results[i]?.[0]?.transcript || '';
+        if (event.results[i]?.isFinal) {
+          finalSpoken += `${piece} `;
+        } else {
+          interim += piece;
+        }
+      }
+      const combined = `${finalSpoken}${interim}`.trim();
+      setLiveTranscript(combined);
+      if (!autoLoop && combined) {
+        setInput(combined);
+      }
+    };
+
+    rec.onerror = (ev) => {
+      const code = ev?.error || '';
+      setIsListening(false);
+      recognitionRef.current = null;
+      if (code === 'not-allowed' || code === 'service-not-allowed') {
+        setVoiceError('Microphone access was blocked — allow mic permission for Kevin-OS in your browser.');
+        setLiveVoiceMode(false);
+      } else if (code === 'no-speech' && autoLoop && liveVoiceModeRef.current && !sendingRef.current) {
+        // Quiet pause during hands-free live voice -> softly resume listening
+        setTimeout(() => {
+          if (liveVoiceModeRef.current && !sendingRef.current) startVoiceListen(true);
+        }, 350);
+      }
+    };
+
+    rec.onend = () => {
+      setIsListening(false);
+      recognitionRef.current = null;
+      const toSend = finalSpoken.trim();
+      setLiveTranscript('');
+      if (toSend) {
+        void sendMessage(toSend, undefined, true);
+      } else if (autoLoop && liveVoiceModeRef.current && !sendingRef.current) {
+        setTimeout(() => {
+          if (liveVoiceModeRef.current && !sendingRef.current) startVoiceListen(true);
+        }, 400);
+      }
+    };
+
+    try {
+      rec.start();
+    } catch {
+      setIsListening(false);
+      recognitionRef.current = null;
+    }
+  };
+
+  const speakAssistantReply = (rawText: string) => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      if (liveVoiceModeRef.current) {
+        setTimeout(() => {
+          if (liveVoiceModeRef.current && !sendingRef.current) startVoiceListen(true);
+        }, 300);
+      }
+      return;
+    }
+    const clean = cleanTextForSpeech(rawText);
+    if (!clean) return;
+
+    try {
+      window.speechSynthesis.cancel();
+      // Trim very long essays to ~950 chars for comfortable spoken delivery (full text remains visible on screen!)
+      const spokenText = clean.length > 950 ? `${clean.slice(0, 930)}... See the full details on screen.` : clean;
+      const utter = new SpeechSynthesisUtterance(spokenText);
+      utter.lang = 'en-CA';
+      utter.rate = 1.06;
+      const voices = window.speechSynthesis.getVoices() || [];
+      const preferred =
+        voices.find((v) => /natural|neural|google us english|samantha|aria|guy/i.test(v.name) && /^en/i.test(v.lang)) ||
+        voices.find((v) => /^en-(CA|US)/i.test(v.lang));
+      if (preferred) utter.voice = preferred;
+
+      utter.onstart = () => setIsSpeaking(true);
+      utter.onend = () => {
+        setIsSpeaking(false);
+        if (liveVoiceModeRef.current && !sendingRef.current) {
+          setTimeout(() => {
+            if (liveVoiceModeRef.current && !sendingRef.current) startVoiceListen(true);
+          }, 300);
+        }
+      };
+      utter.onerror = () => {
+        setIsSpeaking(false);
+      };
+      window.speechSynthesis.speak(utter);
+    } catch {
+      setIsSpeaking(false);
+    }
+  };
+
+  const toggleLiveVoiceMode = () => {
+    if (liveVoiceMode) {
+      setLiveVoiceMode(false);
+      liveVoiceModeRef.current = false;
+      stopListening();
+      stopSpeaking();
+      return;
+    }
+    setLiveVoiceMode(true);
+    liveVoiceModeRef.current = true;
+    setSpeakReplies(true);
+    speakRepliesRef.current = true;
+    startVoiceListen(true);
+  };
 
   const messages = threads[mode];
   const isVault = mode === 'vault';
@@ -189,11 +418,17 @@ export default function GlobalGeminiAssistant({
     }
   };
 
-  const sendMessage = async (textOverride?: string, modeOverride?: AssistantMode) => {
+  const sendMessage = async (
+    textOverride?: string,
+    modeOverride?: AssistantMode,
+    fromVoice = false
+  ) => {
     const targetMode = modeOverride || mode;
     const content = (textOverride || input).trim();
     const imgSnap = textOverride ? null : attachedImage;
     if ((!content && !imgSnap) || sending) return;
+
+    stopSpeaking();
 
     if (modeOverride && modeOverride !== mode) {
       switchMode(modeOverride);
@@ -219,11 +454,15 @@ export default function GlobalGeminiAssistant({
     setSending(true);
 
     try {
+      const apiMessage =
+        fromVoice || liveVoiceModeRef.current
+          ? `${displayText}\n\n(Voice conversation active: keep your spoken answer crisp and direct while preserving exact facts/numbers.)`
+          : displayText;
       const res = await fetch('/api/ai/assistant', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          message: displayText,
+          message: apiMessage,
           mode: targetMode,
           pathname,
           ...(imgSnap
@@ -233,6 +472,9 @@ export default function GlobalGeminiAssistant({
         }),
       });
       const data = await res.json();
+      const replyText = data.success
+        ? data.reply
+        : `⚠️ ${data.error || 'Could not reach Gemini Assistant.'}`;
       setThreads((prev) => ({
         ...prev,
         [targetMode]: [
@@ -240,7 +482,7 @@ export default function GlobalGeminiAssistant({
           {
             role: 'assistant',
             mode: targetMode,
-            text: data.success ? data.reply : `⚠️ ${data.error || 'Could not reach Gemini Assistant.'}`,
+            text: replyText,
             model: data.modelUsed,
             domains: Array.isArray(data.domainsAccessed) ? data.domainsAccessed : [],
             citations: Array.isArray(data.vaultCitations) ? data.vaultCitations : [],
@@ -251,6 +493,9 @@ export default function GlobalGeminiAssistant({
           },
         ],
       }));
+      if (data.success && (liveVoiceModeRef.current || (fromVoice && speakRepliesRef.current))) {
+        speakAssistantReply(replyText);
+      }
     } catch {
       setThreads((prev) => ({
         ...prev,
@@ -432,10 +677,26 @@ export default function GlobalGeminiAssistant({
   };
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      setLiveVoiceMode(false);
+      liveVoiceModeRef.current = false;
+      stopListening();
+      stopSpeaking();
+      return;
+    }
     const t = setTimeout(() => inputRef.current?.focus(), 40);
     return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
+
+  useEffect(() => {
+    return () => {
+      liveVoiceModeRef.current = false;
+      stopListening();
+      stopSpeaking();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (isOpen && initialPrompt && initialPrompt.trim()) {
@@ -513,6 +774,40 @@ export default function GlobalGeminiAssistant({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={toggleLiveVoiceMode}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-bold border transition cursor-pointer ${
+                  liveVoiceMode
+                    ? 'bg-rose-500/25 border-rose-400/60 text-rose-100 shadow-sm shadow-rose-500/20 animate-pulse'
+                    : 'bg-indigo-500/15 hover:bg-indigo-500/25 border-indigo-400/35 text-indigo-200'
+                }`}
+                title={
+                  liveVoiceMode
+                    ? 'Stop Live 2-Way Voice Conversation'
+                    : 'Start Live 2-Way Voice Conversation (hands-free listening + spoken replies)'
+                }
+              >
+                {liveVoiceMode ? <PhoneCall className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                <span>{liveVoiceMode ? 'Live On' : 'Voice'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !speakReplies;
+                  setSpeakReplies(next);
+                  if (!next) stopSpeaking();
+                }}
+                className={`p-1.5 rounded-xl border transition cursor-pointer ${
+                  speakReplies
+                    ? 'bg-zinc-900 border-zinc-700 text-cyan-300 hover:text-white'
+                    : 'bg-zinc-900/60 border-zinc-800 text-zinc-500 hover:text-zinc-300'
+                }`}
+                title={speakReplies ? 'Spoken audio replies ON (click to mute)' : 'Spoken audio replies muted'}
+                aria-label="Toggle spoken replies"
+              >
+                {speakReplies ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+              </button>
               {messages.length > 0 && (
                 <button
                   type="button"
@@ -596,6 +891,65 @@ export default function GlobalGeminiAssistant({
               <span className="truncate">
                 General Q&amp;A · Snap a photo (📷) to schedule · 1-click Undo on every action
               </span>
+            </div>
+          )}
+
+          {(liveVoiceMode || isListening || isSpeaking || voiceError) && (
+            <div
+              className={`px-2.5 py-2 rounded-xl border text-[11px] flex items-center justify-between gap-2 ${
+                voiceError
+                  ? 'bg-rose-950/50 border-rose-500/40 text-rose-200'
+                  : isSpeaking
+                  ? 'bg-indigo-950/60 border-indigo-400/45 text-indigo-100'
+                  : isListening
+                  ? 'bg-rose-950/45 border-rose-400/50 text-rose-100'
+                  : 'bg-cyan-950/40 border-cyan-500/35 text-cyan-100'
+              }`}
+            >
+              <div className="min-w-0 flex-1 flex items-center gap-2">
+                {isSpeaking ? (
+                  <Volume2 className="h-3.5 w-3.5 text-indigo-300 shrink-0 animate-pulse" />
+                ) : isListening ? (
+                  <Mic className="h-3.5 w-3.5 text-rose-400 shrink-0 animate-pulse" />
+                ) : (
+                  <Loader2 className="h-3.5 w-3.5 text-cyan-300 shrink-0 animate-spin" />
+                )}
+                <span className="truncate">
+                  {voiceError
+                    ? voiceError
+                    : isSpeaking
+                    ? 'Speaking reply aloud...'
+                    : isListening
+                    ? liveTranscript || 'Listening... speak naturally'
+                    : sending
+                    ? 'Thinking & pulling your Kevin-OS data...'
+                    : 'Live Voice active — waiting for your voice...'}
+                </span>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                {isSpeaking && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopSpeaking();
+                      if (liveVoiceMode) startVoiceListen(true);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-500/25 hover:bg-rose-500/40 border border-rose-400/50 text-[10px] font-bold text-rose-100 cursor-pointer"
+                  >
+                    <Square className="h-2.5 w-2.5" />
+                    <span>Interrupt</span>
+                  </button>
+                )}
+                {liveVoiceMode && (
+                  <button
+                    type="button"
+                    onClick={toggleLiveVoiceMode}
+                    className="px-2 py-0.5 rounded-lg bg-zinc-900/90 hover:bg-zinc-800 border border-zinc-700 text-[10px] text-zinc-200 cursor-pointer"
+                  >
+                    End
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -983,6 +1337,26 @@ export default function GlobalGeminiAssistant({
                 : 'border-zinc-800 focus:border-cyan-500'
             }`}
           />
+          <button
+            type="button"
+            onClick={() => {
+              if (isListening) {
+                stopListening();
+              } else {
+                startVoiceListen(false);
+              }
+            }}
+            disabled={sending}
+            className={`p-2 rounded-xl border transition cursor-pointer shrink-0 ${
+              isListening
+                ? 'bg-rose-500/25 border-rose-400/60 text-rose-200 animate-pulse'
+                : 'bg-[#131521] border-zinc-800 text-zinc-400 hover:text-white hover:border-zinc-700'
+            }`}
+            title={isListening ? 'Stop listening' : 'Tap to speak a question (auto-sends)'}
+            aria-label="Speak a question"
+          >
+            {isListening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+          </button>
           <button
             type="submit"
             disabled={sending || (!input.trim() && !attachedImage)}
