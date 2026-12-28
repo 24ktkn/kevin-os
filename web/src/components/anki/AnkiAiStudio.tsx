@@ -573,6 +573,20 @@ export default function AnkiAiStudio({
                               ))}
                             </div>
                           )}
+                          {prop.payload.auditCoverage.recurringTopics &&
+                            prop.payload.auditCoverage.recurringTopics.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-zinc-300">
+                                <span className="text-zinc-500">Recurring themes prioritized:</span>
+                                {prop.payload.auditCoverage.recurringTopics.slice(0, 8).map((topic) => (
+                                  <span
+                                    key={topic}
+                                    className="px-1.5 py-0.5 rounded bg-cyan-500/10 border border-cyan-500/25 text-cyan-200"
+                                  >
+                                    {topic}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
                         </div>
                       )}
 

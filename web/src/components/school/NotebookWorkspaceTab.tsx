@@ -1514,9 +1514,9 @@ export default function NotebookWorkspaceTab({
       });
       const data = await res.json();
       if (!data.success) {
-        setWorkspaceError(data.error || 'Could not run Pass 2 Red → Anki Diff.');
+        setWorkspaceError(data.error || 'Could not run Notes → Anki Smart Diff.');
       } else {
-        setWorkspaceStatus(data.message || 'Staged Priority #1 Anki diff in Approval Inbox!');
+        setWorkspaceStatus(data.message || 'Staged Notes → Anki Smart Diff in Approval Inbox!');
       }
     } finally {
       setAuditingAnki(false);
@@ -2454,10 +2454,10 @@ export default function NotebookWorkspaceTab({
             disabled={auditingAnki || !selectedSession}
             onClick={() => void handleAuditRedAnki()}
             className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-violet-500/12 hover:bg-violet-500/22 border border-violet-500/35 text-[11px] font-semibold text-violet-200 disabled:opacity-40 cursor-pointer"
-            title="Run Pass 2 Smart Anki Diff from your RED highlights & edits"
+            title="Run Smart Anki Diff from all your edited notes (black text + optional red), prioritizing recurring high-yield topics"
           >
             <Brain className="h-3 w-3" />
-            <span className="hidden md:inline">{auditingAnki ? 'Auditing...' : 'Red → Anki'}</span>
+            <span className="hidden md:inline">{auditingAnki ? 'Auditing...' : 'Notes → Anki'}</span>
           </button>
         </div>
 

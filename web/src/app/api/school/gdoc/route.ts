@@ -182,6 +182,7 @@ export async function POST(req: NextRequest) {
         | 'sync_from_gdoc'
         | 'export_notebooklm'
         | 'audit_anki_from_red'
+        | 'audit_anki_from_notes'
         | 'pull_session_section'
         | 'save_workspace_notes'
         | 'sync_session_heading'
@@ -1076,57 +1077,70 @@ CRITICAL ORGANIZATION & CLARITY RULES (EMULATE MAGGIE'S MED NOTES):
       });
     }
 
-    // 5. Pass 2 Post-Edit Smart Diff: Reconcile Edited Notes + RED Highlights against Existing Anki Deck!
-    if (body.action === 'audit_anki_from_red') {
-      const { docs, drive, connected, error } = await getGoogleDocsAndDriveClients();
-      if (!connected || !docs) {
-        return NextResponse.json(
-          { success: false, needsAuth: true, error: error || 'Connect Google Docs & Drive first.' },
-          { status: 401 }
-        );
-      }
-
+    // 5. Pass 2 Post-Edit Smart Diff: Reconcile ALL Edited Notes (Black + Optional Red) & Recurring Concepts against Existing Anki Deck!
+    if (body.action === 'audit_anki_from_red' || body.action === 'audit_anki_from_notes') {
+      const { docs, connected, error } = await getGoogleDocsAndDriveClients();
       const store = await loadSemesterGdocStore();
       const docCfg = store.bySemester[semesterKey];
-      if (!docCfg) {
-        return NextResponse.json({ success: false, error: 'Master Google Doc not initialized yet.' }, { status: 400 });
-      }
 
       let targetSections: ParsedGdocSessionSection[] = [];
       let sessionTitleForAudit = `${body.blockName || semesterKey}${body.weekNumber ? ` Week ${body.weekNumber}` : ''}`;
+      let fallbackNotebookMarkdown = '';
 
-      // If targeting a single session, read ONLY its exact per-block Google Doc!
+      // If targeting a single session, read its Google Doc section (and load Kevin-OS saved notebook markdown as fallback so black-text edits always work!)
       if (body.sessionId) {
-        const { data: sessRow } = await sb
-          .from('school_sessions')
-          .select('id, title, week_number, anki_deck_name, session_date, category, elentra_uid')
-          .eq('id', body.sessionId)
-          .maybeSingle();
+        const [{ data: sessRow }, { data: nbRow }] = await Promise.all([
+          sb
+            .from('school_sessions')
+            .select('id, title, week_number, anki_deck_name, session_date, category, elentra_uid')
+            .eq('id', body.sessionId)
+            .maybeSingle(),
+          sb
+            .from('school_notebooks')
+            .select('user_notes_markdown')
+            .eq('session_id', body.sessionId)
+            .maybeSingle(),
+        ]);
+
+        if (nbRow?.user_notes_markdown) {
+          fallbackNotebookMarkdown = String(nbRow.user_notes_markdown).trim();
+        }
 
         if (sessRow) {
           sessionTitleForAudit = sessRow.title;
-          const placement = classifySchulichSession(sessRow.session_date, sessRow.title);
-          const targetTab = resolveTabForSession(
-            docCfg,
-            placement.blockShortCode,
-            sessRow.week_number || placement.semesterWeekNumber,
-            sessRow
-          );
-          if (targetTab) {
-            const parsed = await readSemesterDocWithRedHighlights({
-              docs,
-              documentId: targetTab.documentId,
-              blockLabelOverride: placement.blockName,
-            });
-            const exactSec = parsed.sections.filter(
-              (s) =>
-                titlesMatch(sessRow.title, s.cleanTitle) ||
-                cleanTaskTitle(sessRow.title) === cleanTaskTitle(s.cleanTitle)
+          if (connected && docs && docCfg) {
+            const placement = classifySchulichSession(sessRow.session_date, sessRow.title);
+            const targetTab = resolveTabForSession(
+              docCfg,
+              placement.blockShortCode,
+              sessRow.week_number || placement.semesterWeekNumber,
+              sessRow
             );
-            targetSections = exactSec.length > 0 ? exactSec : parsed.sections;
+            if (targetTab) {
+              const parsed = await readSemesterDocWithRedHighlights({
+                docs,
+                documentId: targetTab.documentId,
+                blockLabelOverride: placement.blockName,
+              });
+              const exactSec = parsed.sections.filter(
+                (s) =>
+                  titlesMatch(sessRow.title, s.cleanTitle) ||
+                  cleanTaskTitle(sessRow.title) === cleanTaskTitle(s.cleanTitle)
+              );
+              targetSections = exactSec.length > 0 ? exactSec : parsed.sections;
+            }
           }
         }
       } else {
+        if (!connected || !docs) {
+          return NextResponse.json(
+            { success: false, needsAuth: true, error: error || 'Connect Google Docs & Drive first.' },
+            { status: 401 }
+          );
+        }
+        if (!docCfg) {
+          return NextResponse.json({ success: false, error: 'Master Google Doc not initialized yet.' }, { status: 400 });
+        }
         const entries = getAllDocumentIdsForSemester(docCfg).filter((e) =>
           body.blockName ? e.label.toLowerCase().includes(body.blockName.toLowerCase()) : true
         );
@@ -1150,20 +1164,21 @@ CRITICAL ORGANIZATION & CLARITY RULES (EMULATE MAGGIE'S MED NOTES):
       const combinedRed = Array.from(
         new Set(targetSections.flatMap((s) => s.redHighlights))
       );
-      const combinedNotes = targetSections
+      const gdocNotes = targetSections
         .map((s) => `### ${s.rawHeading || s.cleanTitle}\n${s.fullText}`)
         .join('\n\n')
-        .slice(0, 24000);
+        .trim();
+      const combinedNotes = (gdocNotes || fallbackNotebookMarkdown).slice(0, 24000);
 
       if (combinedRed.length === 0 && !combinedNotes.trim()) {
         return NextResponse.json({
           success: false,
           error:
-            'No synced Google Doc notes or red highlights found in this scope yet. Write notes and annotate/highlight in red in Google Docs first!',
+            'No edited notes found in this scope yet. Add or save notes in Kevin-OS or Google Docs first!',
         });
       }
 
-      // Delegate to our FSRS-safe 4-Way Smart Diff Anki Auditor (Edits + Unsuspend + Low-Yield + Duplicate-Checked Gap Cards!)
+      // Delegate to our FSRS-safe 4-Way Smart Diff Anki Auditor (Black + Optional Red + Cross-Block Recurrence!)
       const auditReq = new NextRequest('http://localhost:3000/api/anki/audit', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -1182,16 +1197,21 @@ CRITICAL ORGANIZATION & CLARITY RULES (EMULATE MAGGIE'S MED NOTES):
       const auditJson = await auditRes.json();
       if (!auditRes.ok || !auditJson?.success) {
         return NextResponse.json(
-          { success: false, error: auditJson?.error || 'Smart post-edit Anki diff failed.' },
+          { success: false, error: auditJson?.error || 'Smart Notes → Anki diff failed.' },
           { status: auditRes.status || 500 }
         );
       }
+
+      const recurringCount = Array.isArray(auditJson.auditCoverage?.recurringTopics)
+        ? auditJson.auditCoverage.recurringTopics.length
+        : 0;
+      const redSuffix = combinedRed.length > 0 ? ` · ${combinedRed.length} red note(s) gently boosted` : '';
 
       return NextResponse.json({
         success: true,
         ...auditJson,
         redHighlightCount: combinedRed.length,
-        message: `Smart Post-Edit Diff staged (${combinedRed.length} red highlights · read ${auditJson.counts?.auditedNotes || 0}/${(auditJson.counts?.totalIndexedCards || 0).toLocaleString()} indexed cards): ${auditJson.counts?.edits || 0} in-place edit(s), ${auditJson.counts?.unsuspend || 0} unsuspend(s), ${auditJson.counts?.outdated || 0} irrelevant/low-yield (Suspend/Delete), and ${auditJson.counts?.newCards || 0} gap card(s) in /school?tab=anki Approval Inbox!`,
+        message: `Notes → Anki Diff staged (read ${auditJson.counts?.auditedNotes || 0}/${(auditJson.counts?.totalIndexedCards || 0).toLocaleString()} indexed cards · ${recurringCount} recurring themes prioritized${redSuffix}): ${auditJson.counts?.edits || 0} in-place edit(s), ${auditJson.counts?.unsuspend || 0} unsuspend(s), ${auditJson.counts?.outdated || 0} outdated/irrelevant (Suspend/Delete), and ${auditJson.counts?.newCards || 0} gap card(s) in Approval Inbox!`,
       });
     }
 

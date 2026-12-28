@@ -50,6 +50,114 @@ function extractWeightedAuditKeywords(text: string, limit: number): string[] {
     .map(([w]) => w);
 }
 
+interface RecurringConceptSignal {
+  term: string;
+  sessionMentions: number;
+  sourceHits: number; // how many distinct sources inside this session (edited notes, slides, panopto)
+  otherBlockSessions: number; // how many OTHER sessions in the same block mention this term
+  score: number;
+}
+
+function tokenizeMedicalTerms(text: string): string[] {
+  const clean = text
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/https?:\/\/\S+/g, ' ')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, ' ');
+  const tokens: string[] = [];
+  for (const raw of clean.split(/\s+/)) {
+    const w = raw.replace(/^-+|-+$/g, '');
+    if (w.length < 4 || AUDIT_STOPWORDS.has(w) || /^\d+$/.test(w)) continue;
+    tokens.push(w);
+  }
+  return tokens;
+}
+
+function extractTermCounts(text: string): Map<string, number> {
+  const counts = new Map<string, number>();
+  if (!text.trim()) return counts;
+  const words = tokenizeMedicalTerms(text);
+  for (let i = 0; i < words.length; i += 1) {
+    const w = words[i];
+    counts.set(w, (counts.get(w) || 0) + 1);
+    if (i + 1 < words.length) {
+      const bi = `${w} ${words[i + 1]}`;
+      counts.set(bi, (counts.get(bi) || 0) + 1);
+    }
+  }
+  return counts;
+}
+
+function computeRecurringHighYieldConcepts(params: {
+  editedNotes: string;
+  slidesText: string;
+  panoptoText: string;
+  otherBlockTexts: string[];
+  limit?: number;
+}): RecurringConceptSignal[] {
+  const noteCounts = extractTermCounts(params.editedNotes.slice(0, 26000));
+  const slideCounts = extractTermCounts(params.slidesText.slice(0, 26000));
+  const panoptoCounts = extractTermCounts(params.panoptoText.slice(0, 12000));
+
+  const allTerms = new Set<string>([
+    ...noteCounts.keys(),
+    ...slideCounts.keys(),
+    ...panoptoCounts.keys(),
+  ]);
+
+  // First pass: shortlist candidate terms that appear >= 2 times in this session OR across >= 2 sources
+  const candidates: Array<{ term: string; sessionMentions: number; sourceHits: number }> = [];
+  for (const term of allTerms) {
+    const nC = noteCounts.get(term) || 0;
+    const sC = slideCounts.get(term) || 0;
+    const pC = panoptoCounts.get(term) || 0;
+    const total = nC + sC + pC;
+    const sourceHits = (nC > 0 ? 1 : 0) + (sC > 0 ? 1 : 0) + (pC > 0 ? 1 : 0);
+    const isBigram = term.includes(' ');
+    if (total < (isBigram ? 2 : 3) && sourceHits < 2) continue;
+    candidates.push({ term, sessionMentions: total, sourceHits });
+  }
+
+  candidates.sort(
+    (a, b) =>
+      b.sourceHits * 3 + b.sessionMentions - (a.sourceHits * 3 + a.sessionMentions)
+  );
+  const topCandidates = candidates.slice(0, 90);
+  const loweredOthers = params.otherBlockTexts.map((t) => t.toLowerCase());
+
+  const scored: RecurringConceptSignal[] = topCandidates.map((cand) => {
+    let otherBlockSessions = 0;
+    for (const other of loweredOthers) {
+      if (other.includes(cand.term)) otherBlockSessions += 1;
+    }
+    const isBigram = cand.term.includes(' ');
+    const score =
+      Math.min(cand.sessionMentions, 18) * (isBigram ? 1.45 : 1.0) +
+      cand.sourceHits * 3.5 +
+      otherBlockSessions * 2.5;
+    return {
+      term: cand.term,
+      sessionMentions: cand.sessionMentions,
+      sourceHits: cand.sourceHits,
+      otherBlockSessions,
+      score,
+    };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+
+  // Deduplicate unigrams that are already represented by a higher-ranked bigram
+  const picked: RecurringConceptSignal[] = [];
+  const coveredWords = new Set<string>();
+  for (const item of scored) {
+    if (picked.length >= (params.limit || 18)) break;
+    if (!item.term.includes(' ') && coveredWords.has(item.term)) continue;
+    picked.push(item);
+    for (const part of item.term.split(' ')) coveredWords.add(part);
+  }
+  return picked;
+}
+
 interface AuditAiOutput {
   summary?: string;
   edits?: Array<{
@@ -82,10 +190,11 @@ interface AuditAiOutput {
 /**
  * POST /api/anki/audit
  * 2-Pass Smart Diff Schulich Anki Deck Auditor:
- * - Pass 1 (`mode: 'pre_class'`): Audits an in-house Schulich deck (CLim, Daniel Li, Cadaver) against THIS YEAR's slides & Panopto signals.
- * - Pass 2 (`mode: 'post_edit_red'`): Reconciles Kevin's edited Google Doc annotations & RED ("Actually Discussed in Class") highlights
- *   against ALL existing cards (active + suspended) — preserving FSRS history by updating in-place, unsuspending matches,
- *   staging gap-only new cards (duplicate-checked), and flagging non-discussed background cards as `low_yield` (Keep/Suspend/Delete in Approval Inbox).
+ * - Pass 1 (`mode: 'pre_class'`): Audits an in-house Schulich deck (PoM1, CLim, Anatomy) against THIS YEAR's slides & Panopto signals.
+ * - Pass 2 (`mode: 'post_edit_red'`): Reconciles ALL of Kevin's edited Google Doc notes (black text + optional red highlights),
+ *   prioritizing concepts by recurrence & convergence across notes, slides, Panopto, and other sessions in the same block —
+ *   preserving FSRS history by updating in-place, unsuspending matches, staging duplicate-checked gap cards, and flagging
+ *   genuinely absent/contradicted/not-tested cards in the Suspend/Delete Approval Inbox.
  */
 export async function POST(req: NextRequest) {
   try {
@@ -151,6 +260,7 @@ export async function POST(req: NextRequest) {
     // 2. Load this year's slides, slide thumbnails, Panopto signals, edited Google Doc notes & RED highlights
     let sessionTitle = body.session_title || effectiveDeckFilter || 'Schulich Lecture';
     let sessionWeekNumber: number | null = null;
+    let sessionBlockId: string | null = null;
     let sessionBlockHint = '';
     let sessionIsAnatomy = /\banatomy\b/i.test(sessionTitle);
     let slideTextBlock = (body.raw_slides_text || '').trim();
@@ -160,12 +270,13 @@ export async function POST(req: NextRequest) {
       : [];
     const slideByNum = new Map<number, SlideAsset>();
     let panoptoSignals = '';
+    const otherBlockTexts: string[] = [];
 
     if (body.session_id) {
       const [sessRes, matRes, nbRes] = await Promise.all([
         sb
           .from('school_sessions')
-          .select('title, session_code, category, week_number, session_date')
+          .select('title, session_code, category, week_number, session_date, block_id')
           .eq('id', body.session_id)
           .maybeSingle(),
         sb.from('school_materials').select('file_name, extracted_text, slides_json').eq('session_id', body.session_id),
@@ -177,6 +288,7 @@ export async function POST(req: NextRequest) {
       ]);
       if (sessRes.data?.title) sessionTitle = sessRes.data.title;
       if (sessRes.data) {
+        sessionBlockId = sessRes.data.block_id || null;
         const placement = classifySchulichSession(sessRes.data.session_date, sessRes.data.title);
         sessionWeekNumber = Number(sessRes.data.week_number) || placement.semesterWeekNumber || null;
         sessionBlockHint = (placement.blockShortCode || placement.blockName || '').toLowerCase();
@@ -218,6 +330,47 @@ export async function POST(req: NextRequest) {
       if (redHighlights.length === 0 && Array.isArray(nbJson?.discussed_in_class_red)) {
         redHighlights = nbJson.discussed_in_class_red.map((r) => String(r || '').trim()).filter(Boolean);
       }
+
+      // Cross-block recurrence scan: check up to 20 other sessions in the same block so concepts that
+      // come up repeatedly across Kevin's lectures/notes naturally rank highest in importance!
+      if (sessionBlockId) {
+        try {
+          const [otherNbsRes, otherMatsRes] = await Promise.all([
+            sb
+              .from('school_notebooks')
+              .select('session_id, user_notes_markdown')
+              .eq('block_id', sessionBlockId)
+              .neq('session_id', body.session_id)
+              .limit(20),
+            sb
+              .from('school_materials')
+              .select('session_id, extracted_text')
+              .eq('block_id', sessionBlockId)
+              .neq('session_id', body.session_id)
+              .limit(20),
+          ]);
+          const byOtherSess = new Map<string, string>();
+          for (const row of otherNbsRes.data || []) {
+            if (!row.session_id || !row.user_notes_markdown) continue;
+            byOtherSess.set(
+              row.session_id,
+              `${byOtherSess.get(row.session_id) || ''}\n${String(row.user_notes_markdown).slice(0, 6000)}`
+            );
+          }
+          for (const row of otherMatsRes.data || []) {
+            if (!row.session_id || !row.extracted_text) continue;
+            byOtherSess.set(
+              row.session_id,
+              `${byOtherSess.get(row.session_id) || ''}\n${String(row.extracted_text).slice(0, 4000)}`
+            );
+          }
+          for (const txt of byOtherSess.values()) {
+            if (txt.trim()) otherBlockTexts.push(txt);
+          }
+        } catch {
+          // non-fatal
+        }
+      }
     }
 
     if (!slideTextBlock && !editedNotesBlock && redHighlights.length === 0) {
@@ -225,11 +378,21 @@ export async function POST(req: NextRequest) {
         {
           success: false,
           error:
-            'No slides, Google Doc notes, or red highlights found for this session yet. Upload slides or sync your Google Doc first.',
+            'No slides or Google Doc notes found for this session yet. Upload slides or save your notes first.',
         },
         { status: 400 }
       );
     }
+
+    // Compute concept recurrence across Kevin's full edited notes (black + red equally), slides, Panopto & same block!
+    const recurringSignals = computeRecurringHighYieldConcepts({
+      editedNotes: editedNotesBlock,
+      slidesText: slideTextBlock,
+      panoptoText: panoptoSignals,
+      otherBlockTexts,
+      limit: 16,
+    });
+    const recurringTerms = recurringSignals.map((r) => r.term);
 
     // Deduplicate existing cards by note_id & rank most relevant cards first across ALL Winter 2027 decks!
     const uniqueNotes = new Map<number, AnkiCard>();
@@ -237,14 +400,26 @@ export async function POST(req: NextRequest) {
       if (!uniqueNotes.has(c.note_id)) uniqueNotes.set(c.note_id, c);
     }
 
-    const priorityKeywords = extractWeightedAuditKeywords(
-      `${sessionTitle} ${redHighlights.join(' ')}`,
-      25
+    const titleKeywords = extractWeightedAuditKeywords(sessionTitle, 14);
+    const recurringKeywords = Array.from(
+      new Set(
+        recurringTerms.flatMap((t) => (t.includes(' ') ? [t, ...t.split(' ')] : [t]))
+      )
+    )
+      .filter((kw) => kw.length >= 4 && !titleKeywords.includes(kw))
+      .slice(0, 30);
+    const redKeywords = extractWeightedAuditKeywords(redHighlights.join(' '), 18).filter(
+      (kw) => !titleKeywords.includes(kw) && !recurringKeywords.includes(kw)
     );
     const bodyKeywords = extractWeightedAuditKeywords(
-      `${slideTextBlock.slice(0, 6500)} ${editedNotesBlock.slice(0, 3500)} ${panoptoSignals.slice(0, 1500)}`,
+      `${editedNotesBlock.slice(0, 6500)} ${slideTextBlock.slice(0, 6500)} ${panoptoSignals.slice(0, 1500)}`,
       45
-    ).filter((kw) => !priorityKeywords.includes(kw));
+    ).filter(
+      (kw) =>
+        !titleKeywords.includes(kw) &&
+        !recurringKeywords.includes(kw) &&
+        !redKeywords.includes(kw)
+    );
 
     const weekRegex = sessionWeekNumber ? new RegExp(`\\bweek\\s*0?${sessionWeekNumber}\\b`, 'i') : null;
     const blockWordMap: Record<string, RegExp> = {
@@ -260,8 +435,14 @@ export async function POST(req: NextRequest) {
         const deckLow = (card.deck_name || '').toLowerCase();
         const hay = `${card.front_text} ${card.extra_text} ${(card.tags || []).join(' ')} ${deckLow}`.toLowerCase();
         let score = 0;
-        for (const kw of priorityKeywords) {
+        for (const kw of titleKeywords) {
           if (hay.includes(kw)) score += 3;
+        }
+        for (const kw of recurringKeywords) {
+          if (hay.includes(kw)) score += 2.25;
+        }
+        for (const kw of redKeywords) {
+          if (hay.includes(kw)) score += 1.4;
         }
         for (const kw of bodyKeywords) {
           if (hay.includes(kw)) score += 1;
@@ -295,6 +476,7 @@ export async function POST(req: NextRequest) {
       archivedCardsExcluded,
       deckFilterUsed: effectiveDeckFilter || 'All Winter 2027 (PoM1*) decks',
       decksRead,
+      recurringTopics: recurringTerms.slice(0, 10),
     };
 
     const activeCap = Math.min(120, Math.max(20, body.activeCap || 65));
@@ -310,14 +492,32 @@ export async function POST(req: NextRequest) {
             .join('\n---\n')
         : 'No existing cards matched in this deck yet — draft high-yield Cloze cards cleanly from the source material.';
 
+    const recurringSectionText =
+      recurringSignals.length > 0
+        ? `📈 HIGH-RECURRENCE CONCEPTS (MOST FREQUENT ACROSS KEVIN'S NOTES, SLIDES, TRANSCRIPT & CURRENT BLOCK — STRONGEST IMPORTANCE SIGNAL):\n${recurringSignals
+            .map(
+              (r, i) =>
+                `${i + 1}. "${r.term}" (${r.sessionMentions}× in this session${
+                  r.sourceHits > 1 ? ` across ${r.sourceHits} sources` : ''
+                }${r.otherBlockSessions > 0 ? ` · also recurs in ${r.otherBlockSessions} other block session(s)` : ''})`
+            )
+            .join('\n')}`
+        : '';
+
     const redSectionText =
       redHighlights.length > 0
-        ? `🔥 RED-HIGHLIGHTED CONCEPTS (ACTUALLY DISCUSSED IN CLASS / DSSG / ISGL — PRIORITY #1 HIGH IMPORTANCE!):\n${redHighlights.map((r, i) => `${i + 1}. ${r}`).join('\n')}`
+        ? `📌 OPTIONAL RED-TEXT NOTES (KEVIN MARKED THESE IN RED — MILD CONFIRMATORY BOOST ONLY; BLACK TEXT IS EQUALLY IMPORTANT):\n${redHighlights.map((r, i) => `${i + 1}. ${r}`).join('\n')}`
         : '';
 
     const prompt = isPostEdit
-      ? `You are Kevin Nguyen's Post-Edit Smart Diff Schulich Medicine Anki Compiler.
-Kevin just finished reviewing/annotating his Google Doc notes for this session and highlighted what was ACTUALLY DISCUSSED in class/DSSG/ISGL in RED.
+      ? `You are Kevin Nguyen's Post-Edit Notes → Anki Smart Diff Compiler for Schulich Medicine.
+Kevin just finished studying and editing his notes for this session.
+CRITICAL IMPORTANCE CALIBRATION:
+- Kevin often writes ALL of his important notes in **black text** and sometimes forgets to highlight discussed topics in red.
+- Treat ALL of Kevin's edited black-text notes, slides, and Panopto signals as **first-class testable material** — NEVER ignore black text and NEVER treat red highlights as an exclusive filter!
+- **Weight topic importance primarily by RECURRENCE & CONVERGENCE**: concepts that appear repeatedly across his notes, slides, Panopto transcript, and other sessions in the same block (listed under HIGH-RECURRENCE CONCEPTS below) are the highest-yield priorities.
+- If optional RED highlights are present, give them only a **gentle confirmatory boost** (e.g. add tag \`discussed_in_class\`) — NEVER downgrade or exclude important black-text content just because it is not red!
+
 Your job is to perform a SMART DIFF against his existing Anki cards (both ACTIVE and SUSPENDED) — NEVER blindly duplicate or delete FSRS progress!
 
 SESSION: ${sessionTitle}
@@ -326,19 +526,19 @@ ACTIVE CARD BUDGET CAP: ~${activeCap} cards/session
 
 SMART POST-EDIT DIFF RULES (ALL 4 CATEGORIES):
 1. **IN-PLACE EDITS & TAGGING ("edits")**:
-   - If an existing ACTIVE card already tests a concept mentioned in Kevin's RED highlights or personal annotations, DO NOT create a duplicate card! Instead, put its exact \`noteId\` in "edits" to enrich/correct its front or \`afterExtra\` with the discussed clinical pearl (preserving original \`c1\`/\`c2\` cloze numbering for FSRS safety!) and set \`addTags: "high_yield::discussed_in_class"\` (or \`"edited"\` for non-red annotations).
+   - If an existing ACTIVE card already tests a concept covered in Kevin's black notes, recurring themes, slides, or optional red annotations, DO NOT create a duplicate card! Instead, put its exact \`noteId\` in "edits" to enrich/correct its front or \`afterExtra\` with the key mechanism/clinical pearl (preserving original \`c1\`/\`c2\` cloze numbering for FSRS safety!) and set \`addTags\` to \`"high_yield::recurring"\` (if recurring), \`"discussed_in_class"\` (if also marked red), or \`"edited"\`.
    - Attach matching \`slideNumber\` if slides are provided.
 2. **UNSUSPEND EXISTING IN-HOUSE CARDS ("unsuspend")**:
-   - If an existing **SUSPENDED** Schulich card (\`SUSPENDED\`) directly covers one of Kevin's RED highlights or edited notes, return its \`noteId\` here so Kevin unlocks his existing in-house card instead of creating a duplicate!
-3. **FLAG NON-DISCUSSED / LOW-YIELD CARDS ("outdated")**:
-   - If Kevin provided RED highlights for a live lecture / DSSG / ISGL and an existing ACTIVE card for this topic covers tangential/un-discussed background or facts contradicted by his notes, flag it here with \`suggestedTag: "low_yield"\` (or \`"not_this_year"\` if removed from slides) and \`defaultAction: "suspend"\` (Kevin chooses Keep / Suspend / Delete in the Approval Inbox!).
+   - If an existing **SUSPENDED** Schulich card (\`SUSPENDED\`) directly covers any testable concept from Kevin's black notes, recurring themes, slides, or optional red highlights, return its \`noteId\` here so Kevin unlocks his existing in-house card instead of creating a duplicate!
+3. **FLAG IRRELEVANT / OUTDATED CARDS ("outdated")**:
+   - **CRITICAL SAFETY RULE:** NEVER flag a card as \`low_yield\` or \`not_this_year\` merely because it was NOT highlighted in red!
+   - ONLY flag an existing card here if: (a) its topic is genuinely ABSENT from BOTH Kevin's edited notes (black & red) AND this year's slides (\`suggestedTag: "not_this_year"\`), (b) it is explicitly contradicted by this year's notes/slides, or (c) it was explicitly marked \`[NOT TESTED]\` in Panopto (\`suggestedTag: "low_yield"\`). Set \`defaultAction: "suspend"\` (Kevin chooses Keep / Suspend / Delete in the Approval Inbox).
 4. **TRUE GAP NEW CARDS ONLY ("newCards")**:
-   - ONLY create a brand-new atomic Cloze card (\`{{c1::answer::cue?}}\`, <= 3 hidden words) for RED-highlighted or newly annotated testable concepts that are **NOT** already covered by any existing active or suspended card above!
-   - Tag every card derived from a RED highlight with \`["high_yield::discussed_in_class", "source::gdoc_red"]\`. Max 18 new cards.
+   - Create concise, atomic Cloze cards (\`{{c1::answer::cue?}}\`, <= 3 hidden words) for high-yield concepts from Kevin's **edited black notes, recurring cross-source themes, slides, and any optional red highlights** that are **NOT** already covered by any existing active or suspended card above!
+   - Prioritize concepts that recur frequently across his content first, then core clinical mechanisms/thresholds/differentials/treatments from his black & red notes.
+   - Tag recurring-theme cards with \`["source::notes_edit", "high_yield::recurring"]\`, optional red-confirmed cards with \`["source::notes_edit", "discussed_in_class"]\`, and general edited-note gap cards with \`["source::notes_edit", "gapfill"]\`. Max 18 new cards.
 
-${redSectionText}
-
-${editedNotesBlock ? `KEVIN'S EDITED GOOGLE DOC NOTES:\n${editedNotesBlock.slice(0, 22000)}\n` : ''}
+${recurringSectionText ? `${recurringSectionText}\n\n` : ''}${redSectionText ? `${redSectionText}\n\n` : ''}${editedNotesBlock ? `KEVIN'S EDITED NOTES (BLACK + RED TEXT — FULL HIGH-YIELD SOURCE):\n${editedNotesBlock.slice(0, 24000)}\n` : ''}
 ${slideTextBlock ? `SLIDES / MATERIALS:\n${slideTextBlock.slice(0, 14000)}\n` : ''}
 ${panoptoSignals ? `PANOPTO SIGNALS:\n${panoptoSignals}\n` : ''}
 
@@ -347,28 +547,28 @@ ${existingPromptText.slice(0, 32000)}
 
 Return ONLY raw valid JSON matching this schema:
 {
-  "summary": "2-sentence Smart Diff summary: existing cards updated/tagged, suspended in-house cards matched to unsuspend, non-discussed cards flagged low_yield, and true-gap new cards drafted.",
+  "summary": "2-sentence Smart Diff summary: recurring & edited-note concepts checked, existing cards updated/unsuspended, truly absent/outdated cards flagged, and duplicate-free gap cards drafted.",
   "edits": [
     {
       "noteId": 123456,
       "afterFront": "Updated standalone front with {{c1::term::cue?}}",
-      "afterExtra": "<b>Why:</b> ...<br><b>Class Pearl (Red):</b> ...",
-      "reason": "Matched red highlight & enriched existing card in-place (FSRS preserved)",
+      "afterExtra": "<b>Why:</b> ...<br><b>Note Pearl:</b> ...",
+      "reason": "Enriched existing card with recurring mechanism/pearl from edited notes (FSRS preserved)",
       "slideNumber": 14,
-      "addTags": "high_yield::discussed_in_class"
+      "addTags": "high_yield::recurring"
     }
   ],
   "unsuspend": [
     {
       "noteId": 456789,
-      "reason": "Suspended in-house card directly matches red-highlighted point"
+      "reason": "Suspended in-house card directly covers concept from your notes/slides"
     }
   ],
   "outdated": [
     {
       "noteId": 789012,
-      "reason": "Not among red-highlighted discussed points / low-yield background",
-      "suggestedTag": "low_yield",
+      "reason": "Topic absent from both your notes and this year's slides / marked not tested",
+      "suggestedTag": "not_this_year",
       "defaultAction": "suspend"
     }
   ],
@@ -378,11 +578,12 @@ Return ONLY raw valid JSON matching this schema:
       "back": "",
       "extra": "<b>Why:</b> ...<br><b>ELI5:</b> ...",
       "slideNumber": 8,
-      "tags": ["high_yield::discussed_in_class", "source::gdoc_red"]
+      "tags": ["source::notes_edit", "high_yield::recurring"]
     }
   ]
 }`
-      : `You are an expert Schulich Medicine Anki Deck Auditor comparing an existing in-house / upperclassman deck against THIS YEAR's lecture slides & Panopto exam signals.
+      : `You are an expert Schulich Medicine Anki Deck Auditor comparing an existing in-house / upperclassman deck against THIS YEAR's lecture slides, notes & Panopto exam signals.
+Prioritize concepts that recur frequently across the slides, notes, and current block (listed under HIGH-RECURRENCE CONCEPTS if present). Treat black text and optional red highlights as equally testable core content (red is only a mild confirmatory boost, never an exclusive filter).
 
 LECTURE: ${sessionTitle}
 TARGET DECK: ${effectiveDeckFilter || decksRead[0]?.deck || 'PoM1'}
@@ -398,12 +599,12 @@ AUDIT CHECKLIST:
 2. **UNSUSPEND ("unsuspend")**:
    - Flag matching **SUSPENDED** in-house cards that directly cover this lecture's slides/objectives so Kevin unlocks them instead of making duplicates!
 3. **OUTDATED / NOT TESTED / LOW-YIELD ("outdated")**:
-   - Flag cards whose topic does NOT appear in this year's slides -> suggestedTag: "not_this_year", defaultAction: "suspend" (Kevin can switch to permanent delete in the Approval Inbox!).
+   - Flag cards whose topic does NOT appear in this year's slides/notes -> suggestedTag: "not_this_year", defaultAction: "suspend" (Kevin can switch to permanent delete in the Approval Inbox!).
    - Flag cards explicitly marked "[NOT TESTED]" in Panopto or exceeding the ~${activeCap} active cap -> suggestedTag: "low_yield", defaultAction: "suspend".
 4. **NEW GAP CARDS ("newCards")**:
-   - Every learning objective, highlighted slide, or Panopto "[EXAM SIGNAL]" missing from the existing deck gets an atomic Cloze card (<= 15 new cards per run) with {{c1::answer::cue?}}, concise Why + ELI5 in "extra", and "slideNumber".
+   - Every recurring concept, learning objective, highlighted slide, or Panopto "[EXAM SIGNAL]" missing from the existing deck gets an atomic Cloze card (<= 15 new cards per run) with {{c1::answer::cue?}}, concise Why + ELI5 in "extra", and "slideNumber".
 
-${redSectionText ? `${redSectionText}\n\n` : ''}THIS YEAR'S SLIDES / NOTES:
+${recurringSectionText ? `${recurringSectionText}\n\n` : ''}${redSectionText ? `${redSectionText}\n\n` : ''}THIS YEAR'S SLIDES / NOTES:
 ${(slideTextBlock || editedNotesBlock).slice(0, 30000)}
 
 ${panoptoSignals ? `PANOPTO SAID-OUT-LOUD SIGNALS:\n${panoptoSignals}\n` : ''}
@@ -477,8 +678,8 @@ Return ONLY raw valid JSON matching this schema:
         afterFront: (ed.afterFront || orig.front_html || orig.front_text).trim(),
         beforeExtra: orig.extra_text,
         afterExtra: (ed.afterExtra || orig.extra_text || '').trim(),
-        reason: ed.reason || (isPostEdit ? 'Enriched from edited/red Google Doc notes' : 'Updated to match slides'),
-        addTags: ed.addTags || (isPostEdit ? 'high_yield::discussed_in_class' : 'edited'),
+        reason: ed.reason || (isPostEdit ? 'Enriched from edited notes & recurring themes' : 'Updated to match slides'),
+        addTags: ed.addTags || (isPostEdit ? 'source::notes_edit' : 'edited'),
         slideNumber: ed.slideNumber,
         slideImageUrl: slideRef?.imageUrl || undefined,
         slideLabel: slideRef?.caption || (ed.slideNumber ? `${sessionTitle} · Slide ${ed.slideNumber}` : undefined),
@@ -538,7 +739,7 @@ Return ONLY raw valid JSON matching this schema:
         tags: Array.isArray(nc.tags) && nc.tags.length > 0
           ? nc.tags
           : isPostEdit
-          ? ['high_yield::discussed_in_class', 'source::gdoc_red']
+          ? ['source::notes_edit', 'gapfill']
           : ['new', 'gapfill'],
         slideNumber: nc.slideNumber,
         slideImageUrl: slideRef?.imageUrl || undefined,
@@ -570,7 +771,7 @@ Return ONLY raw valid JSON matching this schema:
     }
 
     const proposalTitle = isPostEdit
-      ? `🔥 Post-Edit Smart Diff: ${sessionTitle} (${stagedEdits.length} edits · ${stagedUnsuspend.length} unsuspend · ${stagedNewCards.length} new · ${stagedOutdated.length} low-yield)`
+      ? `Notes → Anki Smart Diff: ${sessionTitle} (${stagedEdits.length} edits · ${stagedUnsuspend.length} unsuspend · ${stagedNewCards.length} new · ${stagedOutdated.length} outdated)`
       : `Slide Audit: ${sessionTitle} (${stagedEdits.length} edits · ${stagedUnsuspend.length} unsuspend · ${stagedOutdated.length} outdated · ${stagedNewCards.length} new)`;
 
     const { data: proposal, error: pErr } = await sb
@@ -579,7 +780,7 @@ Return ONLY raw valid JSON matching this schema:
         proposal_type: 'deck_audit',
         title: proposalTitle,
         source_label: isPostEdit
-          ? `Pass 2 Smart Diff (Google Doc + Red Highlights · ${aiRes.modelUsed})`
+          ? `Pass 2 Notes → Anki Diff (Black + Red + Recurrence · ${aiRes.modelUsed})`
           : `Pass 1 Slide Audit (${aiRes.modelUsed})`,
         deck_name: targetDeck,
         payload: {
@@ -592,7 +793,7 @@ Return ONLY raw valid JSON matching this schema:
         },
         reasoning:
           parsed.summary ||
-          `Audited ${rankedNotes.length} closest notes out of ${auditCoverage.totalIndexedCards.toLocaleString()} indexed cards against ${isPostEdit ? 'your edited Google Doc & red highlights' : "this year's slides"} (FSRS-safe: edits preserve card progress).`,
+          `Audited ${rankedNotes.length} closest notes out of ${auditCoverage.totalIndexedCards.toLocaleString()} indexed cards against ${isPostEdit ? 'your edited notes (black & optional red) and recurring block themes' : "this year's slides"} (FSRS-safe: edits preserve card progress).`,
         status: 'pending',
       })
       .select('*')

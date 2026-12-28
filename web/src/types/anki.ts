@@ -39,6 +39,7 @@ export interface AuditCoverageStats {
   archivedCardsExcluded: number;
   deckFilterUsed: string;
   decksRead: Array<{ deck: string; count: number }>;
+  recurringTopics?: string[];
 }
 
 export interface AnkiForecastPoint {

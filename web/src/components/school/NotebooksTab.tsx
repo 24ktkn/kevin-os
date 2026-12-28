@@ -1571,11 +1571,11 @@ export default function NotebooksTab({
                       })
                     }
                     disabled={auditingRedAnki}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-rose-500/15 text-rose-200 border border-rose-500/35 hover:bg-rose-500/25 disabled:opacity-50 cursor-pointer"
-                    title="Create Priority #1 Anki cards from your red-highlighted discussed-in-class notes"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-violet-500/15 text-violet-200 border border-violet-500/35 hover:bg-violet-500/25 disabled:opacity-50 cursor-pointer"
+                    title="Run Smart Anki Diff from your edited notes (black text + optional red highlights), prioritizing recurring high-yield concepts"
                   >
                     <Brain className="h-3.5 w-3.5" />
-                    <span>{auditingRedAnki ? 'Staging...' : 'Anki from Red'}</span>
+                    <span>{auditingRedAnki ? 'Staging...' : 'Notes → Anki'}</span>
                   </button>
                 </>
               )}
@@ -2535,8 +2535,8 @@ export default function NotebooksTab({
                     />
                     <span>
                       {isOnlineModuleSession(selectedSession)
-                        ? 'Pass 1: Audit in-house Anki deck now (Online Module — all black text is high-yield)'
-                        : 'Pass 1: Audit Anki on pre-write (unchecked by default — wait for Pass 2 after marking RED in class)'}
+                        ? 'Pass 1: Audit in-house Anki deck now (Online Module)'
+                        : 'Pass 1: Audit Anki on pre-write (unchecked by default — wait for Pass 2 after adding your class notes/edits)'}
                     </span>
                   </label>
                   <input
@@ -2587,14 +2587,14 @@ export default function NotebooksTab({
                         })
                       }
                       disabled={auditingRedAnki}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-rose-500/20 text-rose-100 border border-rose-500/40 hover:bg-rose-500/30 transition disabled:opacity-50 cursor-pointer"
-                      title="Reads your latest Google Doc annotations & RED highlights for this session and runs an FSRS-safe 4-Way Smart Diff (Edit existing · Unsuspend matches · Add true gaps · Flag non-discussed low_yield) into Approval Inbox"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-violet-500/20 text-violet-100 border border-violet-500/40 hover:bg-violet-500/30 transition disabled:opacity-50 cursor-pointer"
+                      title="Reads ALL your edited notes (black + optional red) & slides, prioritizes concepts that recur across your content, and stages an FSRS-safe 4-Way Smart Diff (Edit · Unsuspend · Gap Cards · Outdated Suspend/Delete) into Approval Inbox"
                     >
-                      <Brain className={`h-3.5 w-3.5 text-rose-300 ${auditingRedAnki ? 'animate-spin' : ''}`} />
+                      <Brain className={`h-3.5 w-3.5 text-violet-300 ${auditingRedAnki ? 'animate-spin' : ''}`} />
                       <span>
                         {auditingRedAnki
                           ? 'Running Smart Anki Diff...'
-                          : 'Pass 2: Sync Edits & Red → Smart Anki Diff'}
+                          : 'Pass 2: Sync Notes & Edits → Smart Anki Diff'}
                       </span>
                     </button>
                   )}
