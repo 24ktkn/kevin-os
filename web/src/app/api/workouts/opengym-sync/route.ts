@@ -160,7 +160,9 @@ export async function POST(req: NextRequest) {
     ) as Array<Record<string, unknown>>;
 
     const rawWeighins = (
-      Array.isArray(parsed.bodyweights)
+      Array.isArray(parsed.bodyweight)
+        ? parsed.bodyweight
+        : Array.isArray(parsed.bodyweights)
         ? parsed.bodyweights
         : Array.isArray(parsed.weighins)
         ? parsed.weighins
@@ -168,6 +170,13 @@ export async function POST(req: NextRequest) {
         ? parsed.weights
         : []
     ) as Array<Record<string, unknown>>;
+
+    const customExNameById = new Map<string, string>();
+    if (Array.isArray(parsed.customEx)) {
+      for (const c of parsed.customEx as Array<Record<string, unknown>>) {
+        if (c?.id && c?.name) customExNameById.set(String(c.id), String(c.name));
+      }
+    }
 
     // Load existing dedup keys
     const existingKeys = new Set<string>();
@@ -181,15 +190,26 @@ export async function POST(req: NextRequest) {
     let skippedSets = 0;
 
     for (const w of rawWorkouts) {
-      const dateStr = getCalendarDateString(String(w.date || w.startedAt || w.endedAt || ''));
+      const rawDate = w.d || w.date || w.startedAt || w.endedAt || (typeof w.start === 'number' ? new Date(w.start).toISOString() : '');
+      const dateStr = getCalendarDateString(String(rawDate || ''));
       if (!dateStr) continue;
       const wUnit = String(w.unit || rootUnit);
       const wName = String(w.name || w.routineName || 'openGym Workout').trim();
-      const gymDur = Math.max(15, Math.min(240, Number(w.durationMin || w.duration) || 60));
-      const exercises = Array.isArray(w.exercises) ? (w.exercises as Array<Record<string, unknown>>) : [];
+      const computedMin =
+        typeof w.start === 'number' && typeof w.end === 'number' && w.end > w.start
+          ? Math.round((w.end - w.start) / 60000)
+          : 0;
+      const gymDur = Math.max(15, Math.min(240, Number(w.durationMin || w.duration || computedMin) || 60));
+      const exercises = Array.isArray(w.exercises)
+        ? (w.exercises as Array<Record<string, unknown>>)
+        : Array.isArray(w.entries)
+        ? (w.entries as Array<Record<string, unknown>>)
+        : [];
 
       for (const ex of exercises) {
-        const exName = String(ex.name || ex.exerciseName || '').trim();
+        const exName = String(
+          ex.name || ex.exerciseName || (ex.id ? customExNameById.get(String(ex.id)) : '') || ex.id || ''
+        ).trim();
         if (!exName) continue;
         const muscle = resolveMuscleGroup(exName);
         const splitDay =
@@ -206,11 +226,26 @@ export async function POST(req: NextRequest) {
         let setNum = 0;
         const sets = Array.isArray(ex.sets) ? (ex.sets as Array<Record<string, unknown>>) : [];
         for (const s of sets) {
-          if (s.done === false || s.completed === false) continue;
+          const sides = (s.sides && typeof s.sides === 'object' ? (s.sides as Record<string, Record<string, unknown>>) : null);
+          const sL = sides?.L || sides?.left || null;
+          const sR = sides?.R || sides?.right || null;
+          const isDone = sides
+            ? sL?.done !== false || sR?.done !== false
+            : s.done !== false && s.completed !== false;
+          if (!isDone) continue;
           setNum += 1;
-          const weightLbs = toLbs(Number(s.weight) || 0, wUnit);
-          const reps = Math.max(0, Math.round(Number(s.reps) || 0));
-          if (weightLbs === 0 && reps === 0) continue;
+          const rawWeight =
+            Number(s.weight ?? s.w) ||
+            Math.max(Number(sL?.weight ?? sL?.w) || 0, Number(sR?.weight ?? sR?.w) || 0);
+          const weightLbs = toLbs(rawWeight, wUnit);
+          const rawReps =
+            Number(s.reps ?? s.r) ||
+            Math.max(Number(sL?.reps ?? sL?.r) || 0, Number(sR?.reps ?? sR?.r) || 0);
+          const reps = Math.max(0, Math.round(rawReps));
+          const rawSec = Number(s.seconds ?? s.sec) || 0;
+          const rawMin = Number(s.minutes ?? s.min) || 0;
+          const rawKm = Number(s.distanceKm ?? s.km) || 0;
+          if (weightLbs === 0 && reps === 0 && rawSec === 0 && rawMin === 0 && rawKm === 0) continue;
 
           const dedup = `${dateStr}|${exName.toLowerCase()}|${setNum}`;
           if (existingKeys.has(dedup)) {
@@ -228,9 +263,9 @@ export async function POST(req: NextRequest) {
             reps,
             estimated_1rm: calculateEstimated1RM(weightLbs, reps),
             timestamp: '12:00:00',
-            duration_mins: Number(s.seconds) > 0 ? Math.round((Number(s.seconds) / 60) * 10) / 10 : 0,
+            duration_mins: rawMin > 0 ? Math.round(rawMin * 10) / 10 : rawSec > 0 ? Math.round((rawSec / 60) * 10) / 10 : 0,
             gym_duration_mins: gymDur,
-            distance_km: Number(s.distanceKm) || 0,
+            distance_km: rawKm,
           });
           uniqueDates.add(dateStr);
         }
@@ -246,8 +281,8 @@ export async function POST(req: NextRequest) {
 
     let weighinsSynced = 0;
     for (const wi of rawWeighins) {
-      const dateStr = getCalendarDateString(String(wi.date || ''));
-      const lbs = toLbs(Number(wi.weight || wi.value) || 0, String(wi.unit || rootUnit));
+      const dateStr = getCalendarDateString(String(wi.d || wi.date || ''));
+      const lbs = toLbs(Number(wi.w ?? wi.weight ?? wi.value) || 0, String(wi.unit || rootUnit));
       if (!dateStr || lbs < 60 || lbs > 400) continue;
       const { data: exBio } = await sb.from('biometrics').select('date').eq('date', dateStr).maybeSingle();
       if (exBio) {

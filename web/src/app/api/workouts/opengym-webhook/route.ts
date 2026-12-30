@@ -254,7 +254,7 @@ export async function PUT(req: NextRequest) {
   }
 }
 
-interface OpenGymSetPayload {
+interface OpenGymSetSidePayload {
   weight?: number;
   reps?: number;
   seconds?: number;
@@ -263,7 +263,10 @@ interface OpenGymSetPayload {
   rpe?: number;
   rir?: number;
   warmup?: boolean;
-  sides?: { left?: number; right?: number };
+}
+
+interface OpenGymSetPayload extends OpenGymSetSidePayload {
+  sides?: { left?: OpenGymSetSidePayload | number; right?: OpenGymSetSidePayload | number };
 }
 
 interface OpenGymExercisePayload {
@@ -421,30 +424,47 @@ export async function POST(req: NextRequest) {
 
         for (const s of ex.sets || []) {
           setNum += 1;
-          const weightLbs = toLbs(Number(s.weight) || 0, unit);
+          const leftSide = s.sides && typeof s.sides.left === 'object' ? s.sides.left : null;
+          const rightSide = s.sides && typeof s.sides.right === 'object' ? s.sides.right : null;
+          const rawWeight =
+            Number(s.weight) ||
+            Math.max(Number(leftSide?.weight) || 0, Number(rightSide?.weight) || 0);
+          const weightLbs = toLbs(rawWeight, unit);
+
           let reps = Math.max(0, Math.round(Number(s.reps) || 0));
           if (reps === 0 && s.sides) {
-            reps = Math.max(
-              0,
-              Math.round(Math.max(Number(s.sides.left) || 0, Number(s.sides.right) || 0))
-            );
+            const leftReps = leftSide ? Number(leftSide.reps) || 0 : Number(s.sides.left) || 0;
+            const rightReps = rightSide ? Number(rightSide.reps) || 0 : Number(s.sides.right) || 0;
+            reps = Math.max(0, Math.round(Math.max(leftReps, rightReps)));
           }
+
+          const rawMinutes =
+            Number(s.minutes) ||
+            Math.max(Number(leftSide?.minutes) || 0, Number(rightSide?.minutes) || 0);
+          const rawSeconds =
+            Number(s.seconds) ||
+            Math.max(Number(leftSide?.seconds) || 0, Number(rightSide?.seconds) || 0);
           const durationSetMins =
-            Number(s.minutes) > 0
-              ? Math.round(Number(s.minutes) * 10) / 10
-              : Number(s.seconds) > 0
-              ? Math.round((Number(s.seconds) / 60) * 10) / 10
+            rawMinutes > 0
+              ? Math.round(rawMinutes * 10) / 10
+              : rawSeconds > 0
+              ? Math.round((rawSeconds / 60) * 10) / 10
               : 0;
-          const distanceKm = Number(s.distanceKm) > 0 ? Math.round(Number(s.distanceKm) * 100) / 100 : 0;
+          const rawDistKm =
+            Number(s.distanceKm) ||
+            Math.max(Number(leftSide?.distanceKm) || 0, Number(rightSide?.distanceKm) || 0);
+          const distanceKm = rawDistKm > 0 ? Math.round(rawDistKm * 100) / 100 : 0;
 
           if (weightLbs === 0 && reps === 0 && durationSetMins === 0 && distanceKm === 0) continue;
 
-          const setType = s.warmup ? 'warmup' : 'working';
+          const setType = s.warmup || leftSide?.warmup || rightSide?.warmup ? 'warmup' : 'working';
+          const rawRpe = s.rpe ?? leftSide?.rpe ?? rightSide?.rpe;
+          const rawRir = s.rir ?? leftSide?.rir ?? rightSide?.rir;
           let rpe: number | null = null;
-          if (typeof s.rpe === 'number' && Number.isFinite(s.rpe) && s.rpe > 0) {
-            rpe = Math.round(s.rpe * 10) / 10;
-          } else if (typeof s.rir === 'number' && Number.isFinite(s.rir) && s.rir >= 0) {
-            rpe = Math.round(Math.min(10, Math.max(5, 10 - s.rir)) * 10) / 10;
+          if (typeof rawRpe === 'number' && Number.isFinite(rawRpe) && rawRpe > 0) {
+            rpe = Math.round(rawRpe * 10) / 10;
+          } else if (typeof rawRir === 'number' && Number.isFinite(rawRir) && rawRir >= 0) {
+            rpe = Math.round(Math.min(10, Math.max(5, 10 - rawRir)) * 10) / 10;
           }
           if (rpe !== null) rpes.push(rpe);
 
