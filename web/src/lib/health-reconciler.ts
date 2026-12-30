@@ -48,6 +48,17 @@ export const HEALTH_PRIORITY_CONFIG = {
     'iphone',
     'other',
   ] as HealthSourceDevice[],
+  // Strength / weightlifting sessions prefer Fitbit Air (right bicep) over Balance 2 (wrist)
+  // because forearm flexion and bar grip disrupt wrist optical HR during heavy lifting.
+  // GPS, treadmill/cardio, and sports continue using `workouts` (Balance 2 #1).
+  strengthWorkouts: [
+    'fitbit_air',
+    'amazfit_balance_2',
+    'apple_watch',
+    'hevy',
+    'iphone',
+    'other',
+  ] as HealthSourceDevice[],
   recovery: [
     'fitbit_air',
     'amazfit_balance_2',
@@ -187,10 +198,43 @@ function isShortWearableFragment(w: RawWorkoutInput, clusterMaxWearableDurSec: n
   return clusterMaxWearableDurSec >= 1200 && (w.duration_sec || 0) <= clusterMaxWearableDurSec / 2;
 }
 
+const EXPLICIT_CARDIO_OR_SPORT_RE =
+  /\b(run|running|treadmill|jog|jogging|walk|walking|hike|hiking|cycl|cycling|bike|biking|spin|swim|swimming|elliptical|stair|rowing|hockey|soccer|football|basketball|tennis|table tennis|pickleball|badminton|squash|skating|ski|snowboard|golf|sport)\b/;
+
+const STRENGTH_WORKOUT_RE =
+  /\b(strength|weightlift|weightlifting|weight\s*lift|weight\s*train|weights|resistance|calisthenics|bodyweight|crossfit|kettlebell|powerlift|hypertrophy|core\s*train|free\s*train|gym|circuit\s*train)\b/;
+
+function normalizeWorkoutLabel(
+  w: Pick<RawWorkoutInput, 'activity_type' | 'display_name'>
+): string {
+  return `${w.activity_type || ''} ${w.display_name || ''}`
+    .toLowerCase()
+    .replace(/[_/-]+/g, ' ')
+    .trim();
+}
+
+export function isStrengthWorkoutSession(
+  w: Pick<RawWorkoutInput, 'activity_type' | 'display_name' | 'has_gps'>
+): boolean {
+  if (w.has_gps) return false;
+  const text = normalizeWorkoutLabel(w);
+  if (!text || EXPLICIT_CARDIO_OR_SPORT_RE.test(text)) return false;
+  return STRENGTH_WORKOUT_RE.test(text);
+}
+
+function isExplicitCardioOrSportSession(
+  w: Pick<RawWorkoutInput, 'activity_type' | 'display_name' | 'has_gps'>
+): boolean {
+  if (w.has_gps) return true;
+  const text = normalizeWorkoutLabel(w);
+  return Boolean(text && EXPLICIT_CARDIO_OR_SPORT_RE.test(text));
+}
+
 function compareWorkoutRank(
   a: RawWorkoutInput,
   b: RawWorkoutInput,
-  clusterMaxWearableDurSec: number
+  clusterMaxWearableDurSec: number,
+  clusterIsStrength: boolean
 ): number {
   // Never let a short wearable auto-walk fragment (e.g. 11m Walk on Balance 2)
   // swallow a full overlapping sport session (e.g. 70m Table Tennis on Fitbit Air).
@@ -198,8 +242,12 @@ function compareWorkoutRank(
   const bFrag = isShortWearableFragment(b, clusterMaxWearableDurSec) ? 1 : 0;
   if (aFrag !== bFrag) return aFrag - bFrag;
 
+  const priorityList = clusterIsStrength
+    ? HEALTH_PRIORITY_CONFIG.strengthWorkouts
+    : HEALTH_PRIORITY_CONFIG.workouts;
+
   const rankOf = (dev: HealthSourceDevice) => {
-    const idx = HEALTH_PRIORITY_CONFIG.workouts.indexOf(dev);
+    const idx = priorityList.indexOf(dev);
     return idx === -1 ? 99 : idx;
   };
   const devDiff = rankOf(a.source_device) - rankOf(b.source_device);
@@ -216,9 +264,10 @@ function compareWorkoutRank(
 
 /**
  * Transitive union-find clustering of overlapping workouts (>= 30% overlap of shorter session).
- * Preserves watch-off Fitbit Air games (hockey/soccer), picks Amazfit Balance 2 over Fitbit Air
- * on overlap, suppresses Hevy duplicates, fills missing HR from duplicates if BLE dropped,
- * and flags HR drift >= 12 bpm across overlapping devices.
+ * Preserves watch-off Fitbit Air games (hockey/soccer), prefers Fitbit Air (right bicep) over
+ * Amazfit Balance 2 (wrist) for strength/weightlifting sessions, keeps Amazfit Balance 2 #1
+ * for GPS/cardio/treadmill/sports, suppresses Hevy/openGym logger duplicates, fills missing HR
+ * from duplicates if BLE dropped, and flags HR drift >= 12 bpm across overlapping devices.
  */
 export function reconcileWorkoutsPure(
   rawWorkouts: RawWorkoutInput[],
@@ -284,8 +333,15 @@ export function reconcileWorkoutsPure(
           : maxDur,
       0
     );
+    const nonFragments = cluster.filter(
+      (w) => !isShortWearableFragment(w, clusterMaxWearableDurSec)
+    );
+    const clusterHasCardioOrGps = nonFragments.some((w) => isExplicitCardioOrSportSession(w));
+    const clusterIsStrength =
+      !clusterHasCardioOrGps && nonFragments.some((w) => isStrengthWorkoutSession(w));
+
     const ranked = [...cluster].sort((a, b) =>
-      compareWorkoutRank(a, b, clusterMaxWearableDurSec)
+      compareWorkoutRank(a, b, clusterMaxWearableDurSec, clusterIsStrength)
     );
     const winner = ranked[0];
     const dupes = ranked.slice(1);

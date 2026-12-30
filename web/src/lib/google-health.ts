@@ -349,9 +349,9 @@ export function classifyGoogleHealthDataSource(
     return { device: 'amazfit_balance_2', platform, app: pkg || 'com.huami.watch', summaryKey };
   }
 
-  // 4. Hevy strength app workouts synced via Apple Health (`com.hevyapp.hevy`)
-  if (/hevy/i.test(combined)) {
-    return { device: 'hevy', platform, app: pkg || 'com.hevyapp.hevy', summaryKey };
+  // 4. Strength logger apps synced via Apple Health (`com.hevyapp.hevy`, `ch.opengym.app`)
+  if (/(hevy|opengym)/i.test(combined)) {
+    return { device: 'hevy', platform, app: pkg || appName || 'strength_logger', summaryKey };
   }
 
   // 5. Smart scales synced via Apple Health (`com.qingniu.arboleaf`, Withings, Renpho, etc.)
