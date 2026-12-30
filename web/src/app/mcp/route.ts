@@ -1482,7 +1482,10 @@ function createKevinOsMcpServer(): McpServer {
         tags: z.array(z.string()).optional(),
         importance: z.number().int().min(1).max(3).optional(),
         pinned: z.boolean().optional(),
-        sourceAi: z.enum(['kevin_os', 'open_ultron', 'vivaldi_copilot', 'antigravity', 'manual']).optional(),
+        sourceAi: z
+          .enum(['kevin_os', 'open_ultron', 'vivaldi_copilot', 'antigravity', 'gemini_web', 'claude', 'chatgpt', 'manual'])
+          .optional()
+          .describe('Which AI client stored this memory (e.g. "gemini_web", "claude", "chatgpt").'),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },

@@ -5,6 +5,7 @@ import Link from 'next/link';
 import {
   ArrowLeft,
   Check,
+  Copy,
   Download,
   Edit3,
   Layers,
@@ -182,6 +183,23 @@ export default function MemoryBankManager() {
       setStats(data.stats || null);
       if (selectedMemory?.id === mem.id) setSelectedMemory(null);
       showToast(`Forgotten "${mem.title}" across all connected AIs.`);
+    }
+  };
+
+  const handleCopyCoreBrief = async () => {
+    try {
+      const res = await fetch('/api/memory?format=brief', { cache: 'no-store' });
+      const data = await res.json();
+      if (!data.success || !data.brief) {
+        showToast('⚠️ Could not build Core Memory Brief.');
+        return;
+      }
+      await navigator.clipboard.writeText(data.brief);
+      showToast(
+        `Copied Core Memory Brief (${data.count} tiles · ~${data.wordCount} words) — paste into Google Search AI Mode or any AI!`
+      );
+    } catch {
+      showToast('⚠️ Clipboard blocked — try copying from Collection.');
     }
   };
 
@@ -364,6 +382,16 @@ export default function MemoryBankManager() {
             </div>
           )}
         </div>
+
+        <button
+          type="button"
+          onClick={() => void handleCopyCoreBrief()}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold text-emerald-200 hover:bg-emerald-500/15 border border-emerald-400/25 transition cursor-pointer"
+          title="Copy a compact Core Context Brief of your pinned memories to paste into Google Search AI Mode or any non-MCP AI"
+        >
+          <Copy className="h-3.5 w-3.5 text-emerald-300" />
+          <span className="hidden md:inline">Copy Brief</span>
+        </button>
 
         <button
           type="button"
@@ -581,7 +609,9 @@ export default function MemoryBankManager() {
             </div>
 
             <div className="flex flex-wrap gap-1">
-              {(['all', 'kevin_os', 'open_ultron', 'vivaldi_copilot', 'antigravity', 'manual'] as const).map(
+              {(
+                ['all', 'kevin_os', 'open_ultron', 'gemini_web', 'claude', 'chatgpt', 'vivaldi_copilot', 'antigravity', 'manual'] as const
+              ).map(
                 (src) => (
                   <button
                     key={src}

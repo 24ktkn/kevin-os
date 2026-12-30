@@ -1412,6 +1412,113 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       return;
     }
 
+    if (msg.type === 'COPILOT_INJECT_MEMORY_BRIEF') {
+      const briefText = String(msg.text || '').trim();
+      if (!briefText) {
+        sendResponse({ ok: false, error: 'Empty memory brief.' });
+        return;
+      }
+      const tabId = state.targetTabId || (await resolveActiveBrowserTab())?.id;
+      if (!tabId) {
+        sendResponse({ ok: false, injected: false, error: 'No active browser tab found.' });
+        return;
+      }
+      try {
+        const res = await chrome.scripting.executeScript({
+          target: { tabId },
+          func: (textToInsert) => {
+            const isEditable = (el) => {
+              if (!el || el.disabled || el.readOnly) return false;
+              const tag = (el.tagName || '').toLowerCase();
+              if (tag === 'textarea') return true;
+              if (tag === 'input' && /^(text|search|url|email)?$/i.test(el.type || 'text')) return true;
+              if (el.isContentEditable) return true;
+              if (el.getAttribute && el.getAttribute('role') === 'textbox') return true;
+              return false;
+            };
+            const isVisible = (el) => {
+              if (!el) return false;
+              const r = el.getBoundingClientRect();
+              return r.width > 40 && r.height > 16;
+            };
+
+            let target = isEditable(document.activeElement) ? document.activeElement : null;
+            if (!target) {
+              const candidates = Array.from(
+                document.querySelectorAll(
+                  'textarea, [contenteditable="true"], [role="textbox"], input[type="search"], input[type="text"]'
+                )
+              ).filter((el) => isEditable(el) && isVisible(el));
+              // Prefer largest visible prompt/chat box near the bottom or center
+              candidates.sort((a, b) => {
+                const ra = a.getBoundingClientRect();
+                const rb = b.getBoundingClientRect();
+                return rb.width * rb.height - ra.width * ra.height;
+              });
+              target = candidates[0] || null;
+            }
+            if (!target) return { injected: false, reason: 'no_input_found' };
+
+            target.focus();
+            const tag = (target.tagName || '').toLowerCase();
+            if (tag === 'textarea' || tag === 'input') {
+              const existing = target.value || '';
+              const nextVal = existing.trim() ? `${textToInsert}\n\n${existing}` : `${textToInsert}\n\n`;
+              const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+              const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+              if (setter) setter.call(target, nextVal);
+              else target.value = nextVal;
+              target.dispatchEvent(new Event('input', { bubbles: true }));
+              target.dispatchEvent(new Event('change', { bubbles: true }));
+              return { injected: true, kind: tag };
+            }
+
+            // ContentEditable (Gemini Web, Claude, ChatGPT, Google Search AI Mode, Perplexity)
+            const inserted = document.execCommand && document.execCommand('insertText', false, `${textToInsert}\n\n`);
+            if (!inserted) {
+              target.innerText = target.innerText?.trim()
+                ? `${textToInsert}\n\n${target.innerText}`
+                : `${textToInsert}\n\n`;
+              target.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: textToInsert }));
+            }
+            return { injected: true, kind: 'contenteditable' };
+          },
+          args: [briefText],
+        });
+        const out = res?.[0]?.result || { injected: false };
+        sendResponse({ ok: true, ...out });
+      } catch (err) {
+        sendResponse({ ok: false, injected: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (msg.type === 'COPILOT_GET_TAB_SELECTION') {
+      const tabId = state.targetTabId || (await resolveActiveBrowserTab())?.id;
+      if (!tabId) {
+        sendResponse({ ok: false, error: 'No active browser tab found.' });
+        return;
+      }
+      try {
+        const res = await chrome.scripting.executeScript({
+          target: { tabId },
+          func: () => {
+            const sel = String(window.getSelection ? window.getSelection().toString() : '').trim();
+            return {
+              selection: sel,
+              title: document.title || '',
+              url: window.location.href || '',
+            };
+          },
+        });
+        const out = res?.[0]?.result || { selection: '', title: '', url: '' };
+        sendResponse({ ok: true, ...out });
+      } catch (err) {
+        sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
     sendResponse({ ok: false, error: 'Unknown message type' });
   })();
   return true;

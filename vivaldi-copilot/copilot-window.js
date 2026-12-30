@@ -35,6 +35,16 @@ const els = {
   targetTitle: document.getElementById('targetTitle'),
   targetUrl: document.getElementById('targetUrl'),
   pickTabBtn: document.getElementById('pickTabBtn'),
+  injectMemoryBtn: document.getElementById('injectMemoryBtn'),
+  saveHighlightBtn: document.getElementById('saveHighlightBtn'),
+  openMemoryWorldBtn: document.getElementById('openMemoryWorldBtn'),
+  saveHighlightCard: document.getElementById('saveHighlightCard'),
+  closeSaveHighlightBtn: document.getElementById('closeSaveHighlightBtn'),
+  hlTitleInput: document.getElementById('hlTitleInput'),
+  hlContentInput: document.getElementById('hlContentInput'),
+  hlTopicSelect: document.getElementById('hlTopicSelect'),
+  confirmSaveHighlightBtn: document.getElementById('confirmSaveHighlightBtn'),
+  memoryToastBar: document.getElementById('memoryToastBar'),
   presetBtns: Array.from(document.querySelectorAll('.preset-btn')),
   kevinOsPanel: document.getElementById('kevinOsPanel'),
   osModeFullBtn: document.getElementById('osModeFullBtn'),
@@ -1422,6 +1432,125 @@ if (els.osStopSpeakBtn) {
   els.osStopSpeakBtn.addEventListener('click', () => {
     stopOsSpeaking();
     if (osLiveVoice) startOsVoiceListen();
+  });
+}
+
+function showMemoryToast(msg, isError = false) {
+  if (!els.memoryToastBar) return;
+  els.memoryToastBar.textContent = msg;
+  els.memoryToastBar.classList.toggle('memory-toast-err', Boolean(isError));
+  els.memoryToastBar.classList.remove('hidden');
+  setTimeout(() => {
+    if (els.memoryToastBar && els.memoryToastBar.textContent === msg) {
+      els.memoryToastBar.classList.add('hidden');
+    }
+  }, 4200);
+}
+
+if (els.injectMemoryBtn) {
+  els.injectMemoryBtn.addEventListener('click', async () => {
+    els.injectMemoryBtn.disabled = true;
+    const orig = els.injectMemoryBtn.textContent;
+    els.injectMemoryBtn.textContent = '⏳ Loading...';
+    try {
+      const res = await fetch(`${KEVIN_OS_API}/api/memory?format=brief`, { cache: 'no-store' });
+      const data = await res.json();
+      if (!res.ok || !data?.success || !data?.brief) {
+        throw new Error(data?.error || 'Could not load Core Memory Brief.');
+      }
+      // Copy to clipboard as instant fallback too
+      try {
+        await navigator.clipboard.writeText(data.brief);
+      } catch {
+        // clipboard may require focus; injection still runs below
+      }
+      const inj = await rpc({ type: 'COPILOT_INJECT_MEMORY_BRIEF', text: data.brief });
+      if (inj?.injected) {
+        showMemoryToast(`✅ Injected ${data.count} core memories into this tab (also copied to clipboard)!`);
+      } else {
+        showMemoryToast(`📋 Copied ${data.count} core memories (~${data.wordCount} words) — press Ctrl+V to paste!`);
+      }
+    } catch (err) {
+      showMemoryToast(`⚠️ ${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      els.injectMemoryBtn.disabled = false;
+      els.injectMemoryBtn.textContent = orig;
+    }
+  });
+}
+
+if (els.saveHighlightBtn) {
+  els.saveHighlightBtn.addEventListener('click', async () => {
+    const selRes = await rpc({ type: 'COPILOT_GET_TAB_SELECTION' });
+    const text = String(selRes?.selection || '').trim();
+    const pageTitle = String(selRes?.title || latestTabTitle || '').trim();
+    const pageUrl = String(selRes?.url || latestTabUrl || '').trim();
+
+    if (els.hlTitleInput) {
+      els.hlTitleInput.value = text
+        ? text.split(/[.!?\n]/)[0].trim().slice(0, 72)
+        : pageTitle.slice(0, 72);
+    }
+    if (els.hlContentInput) {
+      els.hlContentInput.value = text
+        ? `${text}${pageUrl ? `\n(Source: ${pageTitle || pageUrl})` : ''}`
+        : '';
+    }
+    if (els.saveHighlightCard) {
+      els.saveHighlightCard.classList.remove('hidden');
+      (text ? els.hlTitleInput : els.hlContentInput)?.focus();
+    }
+    if (!text) {
+      showMemoryToast('Tip: highlight any text on the page first — or type a memory below!');
+    }
+  });
+}
+
+if (els.closeSaveHighlightBtn) {
+  els.closeSaveHighlightBtn.addEventListener('click', () => {
+    els.saveHighlightCard?.classList.add('hidden');
+  });
+}
+
+if (els.confirmSaveHighlightBtn) {
+  els.confirmSaveHighlightBtn.addEventListener('click', async () => {
+    const content = (els.hlContentInput?.value || '').trim();
+    if (!content) {
+      els.hlContentInput?.focus();
+      return;
+    }
+    els.confirmSaveHighlightBtn.disabled = true;
+    els.confirmSaveHighlightBtn.textContent = 'Saving...';
+    try {
+      const res = await fetch(`${KEVIN_OS_API}/api/memory`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: (els.hlTitleInput?.value || '').trim() || undefined,
+          content,
+          topic: els.hlTopicSelect?.value || 'facts_inventory',
+          sourceAi: 'vivaldi_copilot',
+          importance: 2,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || 'Could not save memory.');
+      }
+      els.saveHighlightCard?.classList.add('hidden');
+      showMemoryToast(`🌍 Planted "${data.memory?.title || 'memory'}" onto your Memory World!`);
+    } catch (err) {
+      showMemoryToast(`⚠️ ${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      els.confirmSaveHighlightBtn.disabled = false;
+      els.confirmSaveHighlightBtn.textContent = 'Plant Tile';
+    }
+  });
+}
+
+if (els.openMemoryWorldBtn) {
+  els.openMemoryWorldBtn.addEventListener('click', () => {
+    void rpc({ type: 'COPILOT_OPEN_URL', url: `${KEVIN_OS_API}/memory`, newTab: true });
   });
 }
 

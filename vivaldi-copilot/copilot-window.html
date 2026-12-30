@@ -35,6 +35,43 @@
         </button>
       </section>
 
+      <!-- Always-Available Shared Memory World Quick Bar (Works on Google Search AI Mode, Perplexity, Gemini, Claude, ChatGPT, any site!) -->
+      <section class="memory-quick-bar">
+        <button id="injectMemoryBtn" class="btn btn-mem btn-sm flex-1" type="button" title="Inject your pinned Core Memory Brief into the active page's chat input (and copy to clipboard)">
+          📋 Inject Core Memory
+        </button>
+        <button id="saveHighlightBtn" class="btn btn-mem-save btn-sm flex-1" type="button" title="Save highlighted text from this webpage as a new 3D tile in your Kevin-OS Memory World">
+          🧠 Save Highlight
+        </button>
+        <button id="openMemoryWorldBtn" class="btn btn-ghost btn-sm" type="button" title="Open Kevin-OS 3D Memory World (/memory)">
+          🌍
+        </button>
+      </section>
+
+      <!-- Inline Quick-Save Memory Box (opens when clicking Save Highlight) -->
+      <section id="saveHighlightCard" class="card save-highlight-card hidden">
+        <div class="row-between">
+          <span class="section-label">🧠 SAVE TO MEMORY WORLD</span>
+          <button id="closeSaveHighlightBtn" class="btn-link" type="button">Cancel</button>
+        </div>
+        <input id="hlTitleInput" class="input input-sm" type="text" placeholder="Short tile title..." />
+        <textarea id="hlContentInput" class="textarea" rows="3" placeholder="Highlighted text (or type any fact to save across all AIs)..."></textarea>
+        <div class="week-controls-row">
+          <select id="hlTopicSelect" class="select select-sm flex-1">
+            <option value="med_school">❄️ Med School &amp; Study</option>
+            <option value="projects">🌋 Kevin-OS &amp; Tech</option>
+            <option value="preferences">🔮 Preferences &amp; Style</option>
+            <option value="health">🌿 Health &amp; Fitness</option>
+            <option value="schedule_rules">🌌 Schedule &amp; Routines</option>
+            <option value="people">💎 People &amp; Network</option>
+            <option value="facts_inventory" selected>🪙 Facts &amp; Inventory</option>
+          </select>
+          <button id="confirmSaveHighlightBtn" class="btn btn-grab btn-sm" type="button">Plant Tile</button>
+        </div>
+      </section>
+
+      <div id="memoryToastBar" class="memory-toast hidden"></div>
+
       <!-- Preset Selector -->
       <section class="preset-row preset-row-5" role="tablist">
         <button class="preset-btn active" data-preset="general">🤖 Tab</button>

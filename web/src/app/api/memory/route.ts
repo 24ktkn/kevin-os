@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
+  buildCoreMemoryBrief,
   computeMemoryBankStats,
   forgetMemory,
   loadAllMemories,
@@ -25,8 +26,17 @@ export async function GET(req: NextRequest) {
   try {
     const q = req.nextUrl.searchParams.get('q')?.trim() || '';
     const topic = req.nextUrl.searchParams.get('topic')?.trim() || '';
+    const format = req.nextUrl.searchParams.get('format')?.trim() || '';
     const all = await loadAllMemories();
     const stats = computeMemoryBankStats(all);
+
+    if (format === 'brief') {
+      const briefInfo = buildCoreMemoryBrief(all, 12);
+      return NextResponse.json(
+        { success: true, ...briefInfo, totalMemories: all.length },
+        { headers: CORS_HEADERS }
+      );
+    }
 
     const memories =
       q || topic

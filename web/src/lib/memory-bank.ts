@@ -23,6 +23,9 @@ const VALID_SOURCES = new Set<MemorySourceAi>([
   'open_ultron',
   'vivaldi_copilot',
   'antigravity',
+  'gemini_web',
+  'claude',
+  'chatgpt',
   'manual',
 ]);
 
@@ -58,8 +61,39 @@ export function normalizeSource(raw?: string | null): MemorySourceAi {
   if (k.includes('ultron')) return 'open_ultron';
   if (k.includes('vivaldi') || k.includes('copilot')) return 'vivaldi_copilot';
   if (k.includes('antigravity') || k.includes('agy')) return 'antigravity';
+  if (k.includes('gemini')) return 'gemini_web';
+  if (k.includes('claude')) return 'claude';
+  if (k.includes('chatgpt') || k.includes('openai')) return 'chatgpt';
   if (k.includes('manual') || k.includes('user')) return 'manual';
   return 'kevin_os';
+}
+
+export function buildCoreMemoryBrief(memories: SharedMemoryItem[], maxItems = 12): {
+  brief: string;
+  count: number;
+  wordCount: number;
+} {
+  const sorted = [...memories]
+    .sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      if (a.importance !== b.importance) return b.importance - a.importance;
+      return b.recallCount - a.recallCount;
+    })
+    .slice(0, maxItems);
+
+  const lines = [
+    'Context about me (from my Kevin-OS Shared Memory Bank — apply these rules/preferences directly):',
+    ...sorted.map((m) => {
+      const label = MEMORY_TOPIC_MAP[m.topic]?.label || m.topic;
+      return `- [${label}] ${m.title}: ${m.content}`;
+    }),
+  ];
+  const brief = lines.join('\n');
+  return {
+    brief,
+    count: sorted.length,
+    wordCount: brief.split(/\s+/).filter(Boolean).length,
+  };
 }
 
 function buildStarterMemories(): SharedMemoryItem[] {
@@ -614,6 +648,9 @@ export function computeMemoryBankStats(memories: SharedMemoryItem[]): MemoryBank
     open_ultron: 0,
     vivaldi_copilot: 0,
     antigravity: 0,
+    gemini_web: 0,
+    claude: 0,
+    chatgpt: 0,
     manual: 0,
   };
 

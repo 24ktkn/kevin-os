@@ -12,6 +12,9 @@ export type MemorySourceAi =
   | 'open_ultron'
   | 'vivaldi_copilot'
   | 'antigravity'
+  | 'gemini_web'
+  | 'claude'
+  | 'chatgpt'
   | 'manual';
 
 export interface SharedMemoryItem {
@@ -139,6 +142,9 @@ export const MEMORY_SOURCE_LABELS: Record<MemorySourceAi, { label: string; color
   open_ultron: { label: 'OpenUltron', color: '#f43f5e' },
   vivaldi_copilot: { label: 'Vivaldi', color: '#fb923c' },
   antigravity: { label: 'Antigravity', color: '#a855f7' },
+  gemini_web: { label: 'Gemini Web', color: '#60a5fa' },
+  claude: { label: 'Claude', color: '#f59e0b' },
+  chatgpt: { label: 'ChatGPT', color: '#10b981' },
   manual: { label: 'Manual', color: '#34d399' },
 };
 

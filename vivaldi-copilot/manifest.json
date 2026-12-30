@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Kevin-OS Live Co-Pilot (Vivaldi)",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Zero-quota 1-Click Schulich Elentra / Rise 360 / Panopto grabber + Unified Kevin-OS Live Voice Assistant + Steerable Gemini Vision Co-Pilot inside Vivaldi.",
   "icons": {
     "32": "icons/icon32.png",
