@@ -29,6 +29,7 @@ import {
 import LiveWorkoutRunner from '@/components/workouts/LiveWorkoutRunner';
 import TemplateEditorModal from '@/components/workouts/TemplateEditorModal';
 import AiCoachPanel from '@/components/workouts/AiCoachPanel';
+import OpenGymSyncPanel from '@/components/workouts/OpenGymSyncPanel';
 import {
   formatDurationClock,
   loadActiveWorkoutDraftLocal,
@@ -836,6 +837,9 @@ export default function WorkoutsPage() {
               </div>
             </div>
           )}
+
+          {/* Real-Time openGym Webhook Sync + History Migration Hub */}
+          <OpenGymSyncPanel onSynced={() => fetchAll(false)} />
 
           {/* Collapsible Legacy Hevy CSV Importer Drawer */}
           <div className="rounded-2xl bg-[#121219] border border-zinc-800/80 overflow-hidden">
