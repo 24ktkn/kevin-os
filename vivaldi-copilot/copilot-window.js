@@ -719,6 +719,7 @@ async function askKevinOsFromPanel(questionText, fromVoice = false) {
         message: `${q}${tabCtx}${voiceHint}`,
         mode: osAssistantMode,
         pathname: '/vivaldi-copilot',
+        clientSource: 'vivaldi_copilot',
         history: osChatHistory.slice(-8, -1).map((m) => ({ role: m.role, text: m.text })),
       }),
     });

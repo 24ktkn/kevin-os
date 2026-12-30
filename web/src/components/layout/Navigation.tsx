@@ -8,6 +8,7 @@ import {
   BarChart3,
   BookOpen,
   Bot,
+  Brain,
   Dumbbell,
   Flame,
   GraduationCap,
@@ -45,6 +46,7 @@ const NAV_ITEMS: NavItem[] = [
   { name: 'Study Timer', shortName: 'Study', href: '/study', icon: Timer, activeMatch: (p) => p.startsWith('/study'), group: 'Core' },
   { name: 'Email Hub', shortName: 'Email', href: '/email', icon: Mail, activeMatch: (p) => p.startsWith('/email'), group: 'Core' },
   { name: 'AI Scheduler', shortName: 'AI Plan', href: '/ai', icon: Bot, activeMatch: (p) => p.startsWith('/ai'), group: 'Core' },
+  { name: 'Memory World', shortName: 'Memory', href: '/memory', icon: Brain, activeMatch: (p) => p.startsWith('/memory'), group: 'Core' },
 
   { name: 'Habit Tracker', shortName: 'Habits', href: '/habits', icon: Flame, activeMatch: (p) => p.startsWith('/habits'), group: 'Performance' },
   { name: 'Health Tracker', shortName: 'Health', href: '/health', icon: HeartPulse, activeMatch: (p) => p.startsWith('/health'), group: 'Performance' },

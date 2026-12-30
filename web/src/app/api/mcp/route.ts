@@ -14,6 +14,12 @@ import {
   searchClerkshipVault,
   searchEmails,
 } from '@/lib/kevin-os-tools';
+import {
+  forgetMemory,
+  formatMemoriesForPrompt,
+  recallMemories,
+  saveMemory,
+} from '@/lib/memory-bank';
 import { addDaysToDateStr, getTodayDateStr } from '@/lib/date-utils';
 import { CalendarName } from '@/types/task';
 
@@ -250,6 +256,61 @@ const KEVIN_OS_MCP_TOOLS: McpToolDef[] = [
       required: ['bodyText'],
     },
   },
+  {
+    name: 'kevin_os_remember',
+    description:
+      "Save or update a persistent fact, preference, rule, person, device detail, or project note in Kevin's unified Cross-AI Shared Memory Bank (instantly synced across Kevin-OS, OpenUltron, Vivaldi Co-Pilot, and Antigravity, and visualized as a 3D hex tile in Kevin-OS Memory World). Never store passwords or API keys.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Short crisp title for the memory tile.' },
+        content: { type: 'string', description: 'The exact atomic fact, rule, preference, or detail to remember.' },
+        topic: {
+          type: 'string',
+          enum: ['med_school', 'projects', 'preferences', 'health', 'schedule_rules', 'people', 'facts_inventory'],
+          description: 'Biome/topic category.',
+        },
+        subtopic: { type: 'string', description: 'Optional subtopic e.g. Cardiology, Hardware, Gym.' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Optional lowercase tags.' },
+        importance: { type: 'number', description: '1 = Soft Star, 2 = Clear Star, 3 = Radiant Core Star.' },
+        pinned: { type: 'boolean', description: 'Pin as a Core Memory always recalled by every AI.' },
+        sourceAi: {
+          type: 'string',
+          enum: ['kevin_os', 'open_ultron', 'vivaldi_copilot', 'antigravity', 'manual'],
+          description: 'Which AI client stored this memory.',
+        },
+      },
+      required: ['content'],
+    },
+  },
+  {
+    name: 'kevin_os_recall',
+    description:
+      "Recall persistent memories, preferences, rules, people, device details, or ongoing project facts from Kevin's unified Cross-AI Shared Memory Bank (shared across Kevin-OS, OpenUltron, Vivaldi Co-Pilot, and Antigravity).",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Topic, keyword, or question to search in the Shared Memory Bank. Leave blank for top pinned/core memories.' },
+        topic: {
+          type: 'string',
+          enum: ['med_school', 'projects', 'preferences', 'health', 'schedule_rules', 'people', 'facts_inventory'],
+        },
+        limit: { type: 'number', description: 'Max memories to return (default 8).' },
+      },
+    },
+  },
+  {
+    name: 'kevin_os_forget',
+    description:
+      "Delete/forget an outdated or unwanted memory from Kevin's unified Cross-AI Shared Memory Bank by id or search query.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Exact memory id (if known).' },
+        query: { type: 'string', description: 'Title or keywords matching the memory to forget.' },
+      },
+    },
+  },
 ];
 
 function stripMarkdownForVoice(md: string): string {
@@ -431,6 +492,53 @@ async function executeMcpTool(
         rationale: 'Drafted via OpenUltron / Kevin-OS MCP voice assistant',
       });
       return { text: JSON.stringify(res, null, 2) };
+    }
+
+    if (name === 'kevin_os_remember') {
+      const content = String(args.content || '').trim();
+      if (!content) return { text: 'content is required.', isError: true };
+      const { memory, updatedExisting } = await saveMemory({
+        title: args.title ? String(args.title) : undefined,
+        content,
+        topic: args.topic ? String(args.topic) : undefined,
+        subtopic: args.subtopic ? String(args.subtopic) : undefined,
+        tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
+        importance: args.importance ? Number(args.importance) : undefined,
+        pinned: typeof args.pinned === 'boolean' ? args.pinned : undefined,
+        sourceAi: args.sourceAi ? String(args.sourceAi) : 'open_ultron',
+      });
+      return {
+        text: `${updatedExisting ? 'Updated existing' : 'Saved new'} shared memory tile "${memory.title}" (${memory.topic}) — now synced across Kevin-OS, OpenUltron, Vivaldi, and Antigravity. (id: ${memory.id})`,
+      };
+    }
+
+    if (name === 'kevin_os_recall') {
+      const hits = await recallMemories({
+        query: args.query ? String(args.query) : undefined,
+        topic: args.topic ? String(args.topic) : undefined,
+        includePinned: true,
+        limit: args.limit ? Number(args.limit) : 8,
+        bumpRecallCount: true,
+      });
+      if (hits.length === 0) {
+        return { text: 'No matching memories found in Kevin-OS Shared Memory Bank.' };
+      }
+      return {
+        text: `Recalled ${hits.length} shared memories:\n${formatMemoriesForPrompt(hits)}`,
+      };
+    }
+
+    if (name === 'kevin_os_forget') {
+      const res = await forgetMemory({
+        id: args.id ? String(args.id) : undefined,
+        query: args.query ? String(args.query) : undefined,
+      });
+      if (res.deleted.length === 0) {
+        return { text: 'No matching memory found to forget.' };
+      }
+      return {
+        text: `Forgot ${res.deleted.map((d) => `"${d.title}"`).join(', ')} across all AIs (${res.remainingCount} memories remaining).`,
+      };
     }
 
     return { text: `Unknown tool: ${name}`, isError: true };

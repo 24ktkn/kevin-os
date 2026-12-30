@@ -57,6 +57,11 @@ import {
   unsuspendAnkiCards,
   writeSessionToSemesterGdoc,
 } from '@/lib/kevin-os-tools';
+import {
+  forgetMemory,
+  recallMemories,
+  saveMemory,
+} from '@/lib/memory-bank';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -1454,6 +1459,86 @@ function createKevinOsMcpServer(): McpServer {
     async (args) => {
       try {
         return jsonToolResult(await queryKevinOsTable(args));
+      } catch (err) {
+        return jsonToolResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    }
+  );
+
+  // 42. Shared Cross-AI Memory Bank: Remember / Recall / Forget
+  server.registerTool(
+    'kevin_os_remember',
+    {
+      title: 'Remember Fact in Shared AI Memory Bank',
+      description:
+        "Save or update a persistent fact, preference, rule, person, device detail, or project note in Kevin's unified Cross-AI Shared Memory Bank (synced across Kevin-OS, OpenUltron, Vivaldi, and Antigravity).",
+      inputSchema: {
+        title: z.string().optional().describe('Short crisp title for the memory tile.'),
+        content: z.string().describe('The atomic fact, preference, rule, or detail to remember.'),
+        topic: z
+          .enum(['med_school', 'projects', 'preferences', 'health', 'schedule_rules', 'people', 'facts_inventory'])
+          .optional(),
+        subtopic: z.string().optional(),
+        tags: z.array(z.string()).optional(),
+        importance: z.number().int().min(1).max(3).optional(),
+        pinned: z.boolean().optional(),
+        sourceAi: z.enum(['kevin_os', 'open_ultron', 'vivaldi_copilot', 'antigravity', 'manual']).optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        return jsonToolResult(await saveMemory(args));
+      } catch (err) {
+        return jsonToolResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    }
+  );
+
+  server.registerTool(
+    'kevin_os_recall',
+    {
+      title: 'Recall from Shared AI Memory Bank',
+      description: "Search or list persistent memories from Kevin's unified Cross-AI Shared Memory Bank.",
+      inputSchema: {
+        query: z.string().optional().describe('Keywords or topic to search (omit for pinned core memories).'),
+        topic: z
+          .enum(['med_school', 'projects', 'preferences', 'health', 'schedule_rules', 'people', 'facts_inventory'])
+          .optional(),
+        limit: z.number().int().min(1).max(30).optional(),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        const memories = await recallMemories({
+          query: args.query,
+          topic: args.topic,
+          includePinned: true,
+          limit: args.limit || 10,
+          bumpRecallCount: true,
+        });
+        return jsonToolResult({ count: memories.length, memories });
+      } catch (err) {
+        return jsonToolResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    }
+  );
+
+  server.registerTool(
+    'kevin_os_forget',
+    {
+      title: 'Forget Memory from Shared AI Memory Bank',
+      description: "Delete a memory from Kevin's unified Cross-AI Shared Memory Bank by id or query.",
+      inputSchema: {
+        id: z.string().optional(),
+        query: z.string().optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        return jsonToolResult(await forgetMemory(args));
       } catch (err) {
         return jsonToolResult({ error: err instanceof Error ? err.message : String(err) }, true);
       }

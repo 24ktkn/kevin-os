@@ -31,6 +31,12 @@ import {
   toggleGroceryItem,
 } from '@/lib/kevin-os-tools';
 import { loadStudyTimerData } from '@/lib/study-timer-store';
+import {
+  forgetMemory,
+  formatMemoriesForPrompt,
+  recallMemories,
+  saveMemory,
+} from '@/lib/memory-bank';
 import { addDaysToDateStr, getTodayDateStr, titlesMatch } from '@/lib/date-utils';
 import {
   ACTIVE_SEMESTER_KEY,
@@ -68,7 +74,9 @@ export interface UndoPayload {
     | 'delete_portfolio_entry'
     | 'delete_email_action'
     | 'delete_anki_proposal'
-    | 'delete_week_modules';
+    | 'delete_week_modules'
+    | 'delete_memory'
+    | 'restore_memory';
   data: Record<string, unknown>;
 }
 
@@ -345,6 +353,35 @@ async function executeUndoPayload(
         return {
           ok: true,
           message: `Undid ${slots.length} auto-scheduled online module timeblock(s).`,
+        };
+      }
+
+      case 'delete_memory': {
+        const memId = String(d.id || '');
+        if (!memId) return { ok: false, message: 'Missing memory ID.' };
+        const res = await forgetMemory({ id: memId });
+        return {
+          ok: res.deleted.length > 0,
+          message: `Removed memory "${String(d.title || 'item')}" from Shared Memory Bank.`,
+        };
+      }
+
+      case 'restore_memory': {
+        const content = String(d.content || '').trim();
+        if (!content) return { ok: false, message: 'Missing memory content to restore.' };
+        await saveMemory({
+          title: d.title ? String(d.title) : undefined,
+          content,
+          topic: d.topic ? String(d.topic) : undefined,
+          subtopic: d.subtopic ? String(d.subtopic) : undefined,
+          tags: Array.isArray(d.tags) ? d.tags.map(String) : undefined,
+          importance: d.importance ? Number(d.importance) : 2,
+          pinned: Boolean(d.pinned),
+          sourceAi: d.sourceAi ? String(d.sourceAi) : 'kevin_os',
+        });
+        return {
+          ok: true,
+          message: `Restored memory "${String(d.title || 'item')}" back into Shared Memory Bank.`,
         };
       }
 
@@ -692,7 +729,7 @@ function mightWantOsAction(message: string, hasImage: boolean): boolean {
       message
     );
   }
-  return /\b(schedule|book|add|create|put|set up|remind|complete|check off|mark\b.*\b(done|complete|finished|incomplete)|finish|uncheck|reschedule|move|push|shift|log\b|record|journal|diary|grocery|groceries|costco|draft\b|reply|portfolio|carms|anki\b.*\b(card|flashcard|stage|make|create|add)|stage\b|auto-?schedule|delete\b|remove\b|sync\b.*(gdoc|google doc|vault))\b/i.test(
+  return /\b(schedule|book|add|create|put|set up|remind|remember|memorize|don't forget|forget|memory|note that i|complete|check off|mark\b.*\b(done|complete|finished|incomplete)|finish|uncheck|reschedule|move|push|shift|log\b|record|journal|diary|grocery|groceries|costco|draft\b|reply|portfolio|carms|anki\b.*\b(card|flashcard|stage|make|create|add)|stage\b|auto-?schedule|delete\b|remove\b|sync\b.*(gdoc|google doc|vault))\b/i.test(
     message
   );
 }
@@ -710,7 +747,9 @@ interface PlannedOsAction {
     | 'draft_email'
     | 'stage_anki_card'
     | 'schedule_week_modules'
-    | 'sync_master_gdoc';
+    | 'sync_master_gdoc'
+    | 'remember_memory'
+    | 'forget_memory';
   params: Record<string, unknown>;
 }
 
@@ -768,7 +807,8 @@ async function planAndExecuteOsActions(
   todayStr: string,
   historyStr: string,
   quickContextSummary: string,
-  image?: ImageAttachmentInput | null
+  image?: ImageAttachmentInput | null,
+  clientSource = 'kevin_os'
 ): Promise<ExecutedActionRecord[]> {
   if (!mightWantOsAction(message, Boolean(image?.base64))) return [];
 
@@ -792,6 +832,8 @@ AVAILABLE ACTIONS (return JSON: { "actions": [ ... ] }; return { "actions": [] }
 10. "stage_anki_card": { "front": string, "extra": string, "deckName": string }
 11. "schedule_week_modules": { "startDate": "YYYY-MM-DD", "endDate": "YYYY-MM-DD", "dryRun": boolean } — set dryRun=false only when user explicitly asks to auto-schedule/commit them now.
 12. "sync_master_gdoc": { "semesterKey": "winter-2027"|"fall-2026" }
+13. "remember_memory": { "title": string, "content": string, "topic": "med_school"|"projects"|"preferences"|"health"|"schedule_rules"|"people"|"facts_inventory", "tags": string[], "importance": 1|2|3, "pinned": boolean } — Save a persistent fact, preference, rule, person, or device detail to Kevin's unified Cross-AI Shared Memory Bank (synced across Kevin-OS, OpenUltron, Vivaldi & Antigravity). Never store passwords or API keys.
+14. "forget_memory": { "query": string } — Delete/forget a specific stored memory from Kevin's Shared Memory Bank when Kevin explicitly asks to forget it.
 
 CONTEXT SNIPPET:
 ${quickContextSummary.slice(0, 3000)}
@@ -1184,6 +1226,60 @@ Respond ONLY with valid JSON: { "actions": PlannedAction[] }`;
             ok: Boolean(res?.success !== false),
             summary: `Synced Master Google Doc (${sem}) into Clerkship Vault`,
           });
+        } else if (act.tool === 'remember_memory') {
+          const content = String(p.content || '').trim();
+          if (!content) continue;
+          const { memory, updatedExisting } = await saveMemory({
+            title: p.title ? String(p.title) : undefined,
+            content,
+            topic: p.topic ? String(p.topic) : undefined,
+            subtopic: p.subtopic ? String(p.subtopic) : undefined,
+            tags: Array.isArray(p.tags) ? p.tags.map(String) : undefined,
+            importance: p.importance ? Number(p.importance) : 2,
+            pinned: Boolean(p.pinned),
+            sourceAi: clientSource,
+          });
+          results.push({
+            id: actId,
+            tool: 'remember_memory',
+            ok: true,
+            summary: `${updatedExisting ? 'Updated' : 'Saved'} memory tile "${memory.title}" (${memory.topic}) across all 4 AIs`,
+            detail: 'Visible in /memory (Memory World) & synced to OpenUltron, Vivaldi & Antigravity.',
+            undoToken: {
+              kind: 'delete_memory',
+              data: { id: memory.id, title: memory.title },
+            },
+          });
+        } else if (act.tool === 'forget_memory') {
+          const q = String(p.query || p.title || '').trim();
+          if (!q) continue;
+          const res = await forgetMemory({ query: q });
+          const removed = res.deleted[0];
+          results.push({
+            id: actId,
+            tool: 'forget_memory',
+            ok: res.deleted.length > 0,
+            summary: removed
+              ? `Forgot memory "${removed.title}" across all AIs`
+              : `No matching memory found for "${q}"`,
+            ...(removed
+              ? {
+                  undoToken: {
+                    kind: 'restore_memory',
+                    data: {
+                      title: removed.title,
+                      content: removed.content,
+                      topic: removed.topic,
+                      subtopic: removed.subtopic || '',
+                      tags: removed.tags,
+                      importance: removed.importance,
+                      pinned: removed.pinned,
+                      sourceAi: removed.sourceAi,
+                    },
+                  },
+                }
+              : {}),
+          });
         }
       } catch (toolErr: unknown) {
         results.push({
@@ -1215,6 +1311,7 @@ export async function POST(req: NextRequest) {
       mode?: AssistantMode;
       pathname?: string;
       pageContext?: string;
+      clientSource?: string;
       imageBase64?: string;
       imageMimeType?: string;
       history?: Array<{ role: 'user' | 'assistant'; text: string }>;
@@ -1611,16 +1708,32 @@ CRITICAL ZERO-HALLUCINATION RULES — FOLLOW WITHOUT EXCEPTION:
       .filter(Boolean)
       .join('\n');
 
-    const executedActions = await planAndExecuteOsActions(
-      sb,
-      message,
-      todayStr,
-      historyStr,
-      actionPlannerContext,
-      image
-    );
+    const [executedActions, recalledMemories] = await Promise.all([
+      planAndExecuteOsActions(
+        sb,
+        message,
+        todayStr,
+        historyStr,
+        actionPlannerContext,
+        image,
+        body.clientSource || 'kevin_os'
+      ),
+      recallMemories({
+        query: message,
+        includePinned: true,
+        limit: 10,
+        bumpRecallCount: true,
+      }).catch(() => []),
+    ]);
 
     const contextBlocks: string[] = [];
+
+    if (recalledMemories.length > 0) {
+      domainsAccessed.push('Memory Bank');
+      contextBlocks.push(
+        `SHARED CROSS-AI MEMORY BANK (persistent facts, preferences & rules synced across Kevin-OS, OpenUltron, Vivaldi & Antigravity):\n${formatMemoriesForPrompt(recalledMemories)}`
+      );
+    }
 
     if (body.pageContext) {
       contextBlocks.push(`CURRENT SCREEN CONTEXT:\n${body.pageContext.slice(0, 3000)}`);
